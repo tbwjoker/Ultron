@@ -52,30 +52,37 @@ import Foundation
         var listener:tailscale_listener = 0
         precondition(tailscale_listen(a,"tcp",":8081",&listener)==0)
         let ln = listener, nonce = UUID().uuidString
+        let expected = "HTTP/1.1 200 OK\r\nContent-Length: 36\r\nConnection: close\r\n\r\n"+nonce
+        let finished=DispatchSemaphore(value:0)
         DispatchQueue.global().async {
+            defer {finished.signal()}
             var fd:tailscale_conn = 0
             guard tailscale_accept(ln,&fd)==0 else { return }
             defer { close(fd) }
             var buf = [UInt8](repeating:0,count:4096)
             guard read(fd,&buf,4096)>0 else { return }
-            let reply = "HTTP/1.1 200 OK\r\nContent-Length: 36\r\nConnection: close\r\n\r\n"+nonce
-            _ = reply.withCString { write(fd,$0,reply.utf8.count) }
+            precondition(expected.withCString { write(fd,$0,expected.utf8.count) } == expected.utf8.count)
+            // Keep the socketpair alive until the client has verified the entire response.
+            precondition(read(fd,&buf,1)==1 && buf[0]==1)
         }
         for bad in ["127.0.0.1","100."+"63.255.255","100."+"128.0.0","example.com","100.64.0.1\0evil"] {
             precondition((try? PrivateSession(node:b,peer:bad,port:8081)) == nil)
         }
-        let session = try PrivateSession(node:b,peer:"100.64.0.1",port:8081)
+        let session = try PrivateSession(node:b,peer:addr,port:8081)
         try session.withConnection { fd in
             let request = "GET / HTTP/1.0\r\n\r\n"
             precondition(request.withCString { write(fd,$0,request.utf8.count) } == request.utf8.count)
             var reply = Data()
             var buf = [UInt8](repeating:0,count:4096)
-            while reply.count < 4096 {
+            while reply.count < expected.utf8.count {
                 let n = read(fd,&buf,4096)
                 if n <= 0 { break }
                 reply.append(contentsOf:buf.prefix(n))
             }
-            precondition(String(decoding:reply,as:UTF8.self).hasSuffix("\r\n\r\n"+nonce))
+            precondition(reply == Data(expected.utf8),"unexpected reply length: \(reply.count)")
+            var ack:UInt8=1
+            precondition(write(fd,&ack,1)==1)
+            precondition(finished.wait(timeout:.now()+5) == .success)
         }
         print("PASS Swift direct tsnet dial, HTTP nonce and peer limits")
         precondition(tailscale_close(b)==0)

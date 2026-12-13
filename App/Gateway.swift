@@ -21,8 +21,16 @@ enum NetworkProbe {
     private(set) var deltaCount = 0
     private var memory: Credentials?
     private var deadline: Task<Void,Never>?
+    private(set) var selected:String?
+    private var running=false
+    #if SESSION_TEST
+    var fixture: (() -> ChatSocket)?
+    #endif
     init(tail:Tailnet) {
         self.tail=tail
+        #if !SESSION_TEST
+        selected=Vault.read()?.lastSession
+        #endif
         let c = URLSessionConfiguration.ephemeral
         c.httpCookieStorage = nil
         c.urlCredentialStorage = nil
@@ -48,8 +56,9 @@ enum NetworkProbe {
         return b
     }
     private func store(_ data:Data) throws {
-        let v = try JSONDecoder().decode(Credentials.self,from:data)
+        var v = try JSONDecoder().decode(Credentials.self,from:data)
         guard v.provider == "self-hosted", !v.access_token.isEmpty, !v.refresh_token.isEmpty else { throw GateError.invalid }
+        v.lastSession=selected
         try Vault.save(v)
         memory = v
     }
@@ -59,16 +68,36 @@ enum NetworkProbe {
         let code = try await login.authorize(verifier:verifier)
         try store(await post("/auth/native/token",["code":code,"code_verifier":verifier]))
     }
+    private func select(_ id:String?) throws {
+        #if SESSION_TEST
+        if fixture != nil {selected=id;return}
+        #endif
+        guard var creds=memory ?? Vault.read() else {throw GateError.denied}
+        creds.lastSession=id
+        try Vault.save(creds)
+        memory=creds
+        selected=id
+    }
+    func newChat() throws {
+        try select(nil)
+        close()
+    }
     func forget() -> Bool {
         close()
+        selected=nil
         memory = nil
         return Vault.remove()
+    }
+    private var streaming=false
+    func interruptStream() {
+        if streaming {close()}
     }
     func close() {
         deadline?.cancel()
         socket?.close()
         socket = nil
         sessionID = nil
+        running=false
     }
     typealias Object = [String:Any]
     private func read(_ ws:ChatSocket) async throws -> Object {
@@ -84,8 +113,10 @@ enum NetworkProbe {
         try await ws.send(String(decoding:bytes,as:UTF8.self))
         return id
     }
-    private func connect() async throws -> ChatSocket {
-        if let socket, socket.running, sessionID != nil { return socket }
+    private func dial() async throws -> ChatSocket {
+        #if SESSION_TEST
+        if let fixture {return fixture()}
+        #endif
         guard let v = memory ?? Vault.read() else { throw GateError.denied }
         if v.expires_at < Date().timeIntervalSince1970+60 {
             try store(await post("/auth/native/refresh",["provider":"self-hosted","refresh_token":v.refresh_token]))
@@ -106,9 +137,15 @@ enum NetworkProbe {
             var req = URLRequest(url:url.url!)
             req.setValue("Bearer "+token,forHTTPHeaderField:"Authorization")
             let task = http.webSocketTask(with:req)
+            task.maximumMessageSize=4<<20
             task.resume()
             ws = .web(task)
         }
+        return ws
+    }
+    private func open() async throws -> ChatSocket {
+        if let socket,socket.running {return socket}
+        let ws=try await dial()
         socket = ws
         while true {
             let f = try await read(ws)
@@ -116,27 +153,67 @@ enum NetworkProbe {
             authority = (event["payload"] as? Object)?["session_authority"] as? Bool == true
             break
         }
-        let id = try await rpc(ws,"session.create",authority ? ["source":"gui"] : ["cols":96,"source":"desktop"])
+        return ws
+    }
+    private func request(_ ws:ChatSocket,_ method:String,_ params:Object) async throws -> Object {
+        let id=try await rpc(ws,method,params)
         while true {
-            let f = try await read(ws)
-            if f["id"] as? Int != id { continue }
-            guard let sid = (f["result"] as? Object)?["session_id"] as? String,!sid.isEmpty else { throw GateError.invalid }
-            sessionID = sid
-            return ws
+            let f=try await read(ws)
+            guard f["id"] as? Int == id else {continue}
+            guard let result=f["result"] as? Object else {throw GateError.invalid}
+            return result
         }
+    }
+    private func attach(_ ws:ChatSocket,stored:String?) async throws -> Transcript {
+        var params:Object=authority ? ["source":"gui"] : ["cols":96,"source":"desktop"]
+        if let stored {
+            params["session_id"]=stored
+            if authority {params["display_projection"]=true}
+            else {params["inline_images"]=false}
+        }
+        let data=try await request(ws,stored == nil ? "session.create":"session.resume",params)
+        let snapshot=try Transcript(data,requested:stored)
+        if snapshot.stored != selected { try select(snapshot.stored) }
+        sessionID=snapshot.runtime
+        running=snapshot.running
+        return snapshot
+    }
+    private func timeout(_ seconds:Int) {
+        deadline?.cancel()
+        deadline=Task { [weak self] in
+            do {try await Task.sleep(for:.seconds(seconds))} catch {return}
+            self?.close()
+        }
+    }
+    func list() async throws -> [Conversation] {
+        timeout(30)
+        defer {deadline?.cancel()}
+        do {
+            let ws=try await open()
+            let params:Object=authority ? ["scope":"stored","limit":100,"picker":true] : ["limit":100]
+            return try Conversation.list(await request(ws,"session.list",params))
+        } catch {close();throw error}
+    }
+    func resume(_ id:String) async throws -> Transcript {
+        close()
+        timeout(35)
+        defer {deadline?.cancel()}
+        do {return try await attach(open(),stored:id)}
+        catch {close();throw error}
     }
     func turn(_ text:String, update:(String)->Void) async throws {
         deltaCount = 0
-        deadline = Task { [weak self] in
-            do { try await Task.sleep(for:.seconds(120)) } catch { return }
-            self?.close()
-        }
-        defer { deadline?.cancel() }
+        timeout(120)
+        defer {deadline?.cancel()}
         do {
-            let ws = try await connect()
+            let ws=try await open()
+            if sessionID == nil { _=try await attach(ws,stored:selected) }
+            guard !running else {throw GateError.unavailable}
             guard let sid = sessionID else { throw GateError.invalid }
             var params:Object = ["session_id":sid,"text":text]
             if authority { params["submission_id"] = UUID().uuidString.lowercased() }
+            streaming=true
+            defer {streaming=false}
             let id = try await rpc(ws,"prompt.submit",params)
             var answer = ""
             while true {

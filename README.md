@@ -1,6 +1,6 @@
 # 朝夕 · Zhaoxi
 
-一个用 SwiftUI 编写的个人助理客户端，连接自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac。当前版本 0.3.0，仍处于个人测试阶段。
+一个用 SwiftUI 编写的个人助理客户端，连接自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac。当前版本 0.4.0，仍处于个人测试阶段。
 
 <img src="Preview.png" width="300" alt="朝夕的本机预览首页">
 
@@ -8,8 +8,16 @@
 
 - 打开应用即可预览。输入一条待办，或以「记住」开头添加偏好。今天和记忆页只保存在内存中，退出进程即清空。
 - 配置自己的服务后，从右上角进入连接设置。系统浏览器通过 self-hosted OIDC 登录，回环回调校验 state 和 PKCE。应用使用设备钥匙串存放登录凭据。清除本机登录不会撤销服务器授权。
-- 聊天默认使用配置的公网 HTTPS 和 WSS。点击「连接 Tailscale」，在浏览器授权后回到应用。通过节点与证书验证后，点击「仅用 Tailscale 聊天」。切换时会关闭当前连接，下一次发送创建新会话。
+- 聊天默认使用配置的公网 HTTPS 和 WSS。点击「连接 Tailscale」，在浏览器授权后回到应用。通过节点与证书验证后，点击「仅用 Tailscale 聊天」。切换时会关闭当前连接，并尝试重新附加到所选会话。
 - 私网偏好跨启动保留。令牌兑换、刷新、取票和消息经应用内 tsnet，断线不会自动降级为公网或重发消息。浏览器授权仍需访问原始 HTTPS 域名。应用不安装系统 VPN，也不能保证底层网络不受其他 VPN 影响。
+
+## 对话记录与恢复
+
+登录后点首页右上角的时钟，可以查看、筛选最近 100 条对话，重新同步当前对话或新建对话。升级自 0.3.0 后首次使用请先选择一条记录。应用把上次选择的持久化会话 ID 存在当前设备的登录钥匙串中。不会把消息正文写入本地历史库。退出登录会清除此设备的续聊指针，服务器记录保留。
+
+使用 session.list、session.resume 和原有的 WebSocket。前台恢复或网络切换后按持久化 ID 重新获取服务器快照，后续提交使用新连接返回的运行时 ID。一次同步失败最多额外重试两次，服务器仍在生成时最多再检查六次。没有收到发送确认时请先核对记录，客户端不会重发。恢复失败时可以手动同步或新建对话。
+
+支持行内 Markdown、围栏代码块和基础管道表格。长按可复制整条消息，代码可单独复制。流式生成期间显示纯文本，结束后再排版。
 
 ## 本地构建
 
@@ -43,14 +51,21 @@ root 只填写 HTTPS 源站，不加结尾斜杠。pin 为目标节点状态中 
 ```sh
 ./Scripts/check-network.sh
 ./Scripts/check-channel.sh
+./Scripts/check-sessions.sh
 # 如需在已启动的独立模拟器复测基础连接
 SIM_DEVICE=UDID ./Scripts/check-network.sh
+SIM_DEVICE=UDID ./Scripts/check-sessions.sh
 ```
 
-测试使用本地临时控制服务及两个合成节点，覆盖 PKCE、模拟授权、目标识别、探测、断线拒绝、证书不匹配、匿名拒绝、HTTPS 取票和 WebSocket 回显。测试不访问正式 Hermes。
+测试使用本地临时控制服务及两个合成节点，覆盖 PKCE、模拟授权、目标识别、探测、断线拒绝、证书不匹配、匿名拒绝、HTTPS 取票和 WebSocket 回显。会话探针使用两种协议的模拟回复，检查历史切换、流式、中断不重发、旧登录格式和 Markdown 解析。测试不访问正式 Hermes。
 
 ## 当前限制
 
-历史恢复、原生推送、后台任务管理与审批尚未实现。服务端可能持久化真实聊天并产生模型费用。聊天页按接收到的增量事件更新，设置中可查看非空增量帧数。切到后台后空闲连接会关闭。正式私网的长连接和网络切换仍需真机验证。
+原生推送、后台任务管理与审批尚未实现。服务端可能持久化真实聊天并产生模型费用。聊天页按接收到的增量事件更新，设置中可查看非空增量帧数。切到后台后空闲连接会关闭。正式私网的续聊和网络切换仍需真机验证。消息上限为单帧 4 MiB，没有实现超长记录分页。不会显示工具调用过程或推理内容。
 
 依赖包括 [libtailscale](https://github.com/tailscale/libtailscale/tree/6e39932dde8ba75d13a79281cb0792d78e74e79f)、tailscale.com v1.106.3 和 [coder/websocket](https://github.com/coder/websocket/tree/v1.8.15)。对应许可见 LICENSE.libtailscale 与 LICENSE.websocket。分发前还需核对传递依赖的许可。
+
+
+## 推送前置检查
+
+本版不会发起通知权限请求或上传设备令牌。可以用 python3 Scripts/check-push.py /path/to/signed.ipa 离线检查重签后的主程序是否带有 aps-environment。此脚本不验证团队授权、描述文件有效性或推送送达，不能替代真机注册。请勿提交签名包和密钥。还需要对应 App ID 的推送能力和服务端 APNs 授权。参见 [Apple 注册指南](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns) 与 [服务端认证](https://developer.apple.com/help/account/capabilities/communicate-with-apns-using-authentication-tokens)。

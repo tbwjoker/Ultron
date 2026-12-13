@@ -8,6 +8,7 @@ enum GateError: Error { case unavailable, denied, invalid, cancelled }
 struct Credentials: Codable {
     let access_token, refresh_token, provider: String
     let expires_at: Double
+    var lastSession: String? = nil
 }
 enum Vault {
     static var key: [String: Any] {

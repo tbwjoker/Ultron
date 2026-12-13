@@ -30,11 +30,6 @@ struct Item: Identifiable, Codable {
     var text: String
     var done = false
 }
-struct Line: Identifiable {
-    let id = UUID()
-    let mine:Bool
-    var text:String
-}
 enum SectionID:String,CaseIterable {
     case chat = "助理", day = "今天", notes = "记忆"
     var icon:String {
@@ -74,6 +69,13 @@ enum SectionID:String,CaseIterable {
     @State private var result = "尚未连接"
     @State private var deltas: Int?
     @State private var gateway = Gateway(tail:Tailnet())
+    @StateObject private var paths=PathObserver()
+    @State private var showHistory=false
+    @State private var history=[Conversation]()
+    @State private var historyError=""
+    @State private var needsSync=false
+    @State private var pendingSync=false
+    @State private var poll:Task<Void,Never>?
     @State private var editor:Item?
     @FocusState private var typing: Bool
     private var paper:Color { theme == .dark ? Color(white:0.094) : Color(red:0.981,green:0.975,blue:0.954) }
@@ -87,6 +89,20 @@ enum SectionID:String,CaseIterable {
                 Image(systemName:"sun.horizon.fill").foregroundStyle(Color.vermilion).font(.title2)
                 Text("朝夕").font(.title3.weight(.semibold)).tracking(3)
                 Spacer()
+                if live {
+                    Menu {
+                        Button("最近对话",systemImage:"clock"){showHistory=true;loadHistory()}
+                        Button("重新同步",systemImage:"arrow.clockwise"){restore()}.disabled(gateway.selected==nil)
+                        Button("新建对话",systemImage:"square.and.pencil") {
+                            do {
+                                try gateway.newChat()
+                                poll?.cancel();lines=[];draft="";status="";deltas=nil;needsSync=false
+                                section = .chat
+                            } catch {status="无法更新本机登录记录。"}
+                        }
+                    } label:{Image(systemName:"clock.arrow.circlepath").padding(9)}
+                    .accessibilityLabel("对话记录").disabled(busy)
+                }
                 Button { settings = true } label: {
                     HStack(spacing:7) {
                         Circle().fill(live ? Color.jade : .secondary.opacity(0.65)).frame(width:6,height:6)
@@ -107,7 +123,7 @@ enum SectionID:String,CaseIterable {
                     Image(systemName:busy ? "ellipsis" : section == .chat ? "arrow.up":"plus").font(.headline)
                         .foregroundStyle(.white).frame(width:42,height:42)
                         .background(Color.vermilion.opacity(busy ? 0.5:1),in:Circle())
-                }.disabled(busy || trimmed.isEmpty).accessibilityLabel("发送")
+                }.disabled(busy || trimmed.isEmpty || (live && needsSync && section == .chat)).accessibilityLabel("发送")
             }.padding(9).background(card,in:RoundedRectangle(cornerRadius:28))
                 .overlay(RoundedRectangle(cornerRadius:28).stroke(.primary.opacity(0.08)))
                 .shadow(color:.black.opacity(0.045),radius:9,y:4).padding(.horizontal,17).padding(.vertical,10)
@@ -126,10 +142,37 @@ enum SectionID:String,CaseIterable {
             }
         }.buttonStyle(.plain).frame(maxWidth:720).frame(maxWidth:.infinity).background(paper.ignoresSafeArea())
         .tint(Color.vermilion)
-        .onAppear { network=NetworkProbe.embedded();live = Vault.read() != nil }
-        .onChange(of:phase) { _,state in if state == .active && waiting && !checking { checkTail(false) }
-            if state == .background && live && !busy { gateway.close();lines=[];status="上次连接已关闭，下次发送将开启新会话。" } }
+        .onAppear {
+            network=NetworkProbe.embedded()
+            live=Vault.read() != nil
+            if live {restore()}
+        }
+        .onChange(of:phase) { _,state in
+            if state == .active {
+                if pendingSync && !busy {pendingSync=false;needsSync=true}
+                if waiting && !checking {checkTail(false)}
+                if live && needsSync {restore()}
+            }
+            if state == .background && live {
+                poll?.cancel()
+                needsSync=gateway.selected != nil
+                if !busy {gateway.close()}
+            }
+        }
+        .onChange(of:paths.revision) { _,_ in
+            if live && phase == .active && gateway.selected != nil {
+                if busy {pendingSync=true;gateway.interruptStream()}
+                else {restore()}
+            }
+        }
         .sheet(isPresented:$settings) { preferences }
+        .sheet(isPresented:$showHistory) {
+            HistoryPicker(items:history,loading:busy,error:historyError,select:{ item in
+                showHistory=false
+                section = .chat
+                restore(item.id)
+            },reload:loadHistory)
+        }
         .sheet(item:$editor) { item in
             Editor(item:item) { value in
                 if section == .notes { update(&notes,value) } else { update(&tasks,value) }
@@ -140,7 +183,7 @@ enum SectionID:String,CaseIterable {
     private var conversation:some View {
         ScrollViewReader { scroll in
             ScrollView {
-                VStack(spacing:18) {
+                LazyVStack(spacing:18) {
                     if lines.isEmpty {
                         Dawn().frame(maxWidth:365).frame(height:132).padding(.top,32)
                         Text(greeting+"。").font(.system(size: 32,weight:.medium,design:.serif)).tracking(1)
@@ -156,7 +199,7 @@ enum SectionID:String,CaseIterable {
                         HStack(alignment:.top,spacing:9) {
                             if line.mine { Spacer(minLength:38) }
                             else { Image(systemName:"sun.horizon.fill").foregroundStyle(Color.vermilion).padding(.top,3) }
-                            Text(line.text).textSelection(.enabled).lineSpacing(5)
+                            MessageBody(text:line.text,plain:line.mine || (busy && lines.last?.id == line.id))
                                 .padding(line.mine ? 13:0).background(line.mine ? Color.jade.opacity(0.12) : .clear,in:RoundedRectangle(cornerRadius:18))
                             if !line.mine { Spacer(minLength:5) }
                         }
@@ -207,9 +250,58 @@ enum SectionID:String,CaseIterable {
         guard let i=list.firstIndex(where:{$0.id==value.id}) else {return}
         if value.text.isEmpty {list.remove(at:i)} else {list[i]=value}
     }
+    private func loadHistory() {
+        guard !busy else {return}
+        busy=true;history=[];historyError=""
+        Task {
+            defer {finishOperation()}
+            do {history=try await gateway.list()}
+            catch {historyError="暂时无法读取对话。请检查连接或重新登录。"}
+        }
+    }
+    private func finishOperation() {
+        busy=false
+        if phase == .background && live {
+            gateway.close()
+            needsSync=gateway.selected != nil
+        }
+        if pendingSync && phase == .active {
+            pendingSync=false
+            restore()
+        }
+    }
+    private func restore(_ choice:String?=nil,attempt:Int=0) {
+        guard live,let id=choice ?? gateway.selected else {return}
+        guard !busy else {pendingSync=true;return}
+        poll?.cancel()
+        busy=true;needsSync=true;status="正在同步对话…"
+        Task {
+            defer {finishOperation()}
+            do {
+                let snapshot=try await gateway.resume(id)
+                if choice != nil {draft="";deltas=nil;history=[]}
+                lines=snapshot.lines
+                needsSync=snapshot.running
+                status=snapshot.running ? "服务器仍在回复，稍后同步。":""
+                if snapshot.running && attempt<6 { scheduleSync(attempt+1) }
+            } catch GateError.denied {status="请重新登录后同步。"}
+            catch {
+                status="同步失败。请在对话记录中重试或新建对话。"
+                if choice == nil && attempt<2 { scheduleSync(attempt+1) }
+                if choice != nil && gateway.selected==nil {needsSync=false}
+            }
+        }
+    }
+    private func scheduleSync(_ attempt:Int) {
+        poll?.cancel()
+        poll=Task {
+            do {try await Task.sleep(for:.seconds(min(attempt*2,10)))} catch {return}
+            if phase == .active && !busy && !showHistory && !settings {restore(attempt:attempt)}
+        }
+    }
     private func send() {
         let s=trimmed
-        guard !s.isEmpty && !busy else {return}
+        guard !s.isEmpty && !busy && !(live && needsSync && section == .chat) else {return}
         draft=""; typing=false;status=""
         if section == .notes { notes.append(Item(text:s));return }
         if section == .day {tasks.append(Item(text:s));return}
@@ -227,15 +319,19 @@ enum SectionID:String,CaseIterable {
         deltas=nil
         let i = lines.count
         Task {
-            defer {busy=false}
+            defer {finishOperation()}
             do {
                 try await gateway.turn(s) { text in
                     if lines.count==i {lines.append(Line(mine:false,text:text))} else {lines[i].text=text}
                 }
                 deltas=gateway.deltaCount
+                needsSync=false
             } catch GateError.denied { status="授权失效，请在连接设置里重新登录。" }
             catch GateError.cancelled { status="此操作需要确认，请回到 Conduit 处理。" }
-            catch { status=privateChat ? "私网请求中断，未切换公网或重发。请检查连接。" : "对话中断，请先核对服务器历史。没有自动重发。" }
+            catch {
+                needsSync=gateway.selected != nil
+                if needsSync && !pendingSync {scheduleSync(1)}
+                status=privateChat ? "私网请求中断，未切换公网或重发。请检查连接。" : "对话中断，请先核对服务器历史。没有自动重发。" }
         }
     }
     private func checkTail(_ browser:Bool) {
@@ -276,16 +372,16 @@ enum SectionID:String,CaseIterable {
                     Button(live ? "重新登录":"使用 Authentik 登录") {
                         busy=true;status=""
                         Task {
-                            defer {busy=false}
+                            defer {finishOperation()}
                             do {
                                 try await gateway.login()
-                                gateway.close();lines=[];draft="";live=true;settings=false
+                                gateway.close();lines=[];draft="";live=true;settings=false;needsSync=false;pendingSync=true
                             } catch { status="未完成登录，请检查网络和钥匙串权限。" }
                         }
                     }.disabled(busy || checking || Site.current.pin.isEmpty)
                     if live {
                         Button("清除本机登录",role:.destructive) {
-                            if gateway.forget() {live=false;lines=[];draft="";settings=false} else {status="无法移除本机凭据。"}
+                            if gateway.forget() {poll?.cancel();history=[];needsSync=false;live=false;lines=[];draft="";settings=false} else {status="无法移除本机凭据。"}
                         }.disabled(busy)
                         Text("仅移除本机凭据。服务器会话仍需在 Authentik 撤销。").font(.caption)
                     }
@@ -298,16 +394,16 @@ enum SectionID:String,CaseIterable {
                         Button(privateChat ? "切换到公网 HTTPS":"仅用 Tailscale 聊天") {
                             gateway.close()
                             privateChat.toggle()
-                            lines=[]
+                            restore()
                             deltas=nil
                             status=privateChat ? "已选择仅私网，断线不会切回公网。" : "已切换至公网 HTTPS。"
                         }.disabled(busy || checking)
                     }
                     if let deltas { LabeledContent("上次回复的增量帧",value:String(deltas)) }
-                    Text("首次发言将创建服务器会话，暂不支持恢复旧会话或处理审批。").font(.footnote)
+                    Text("自动恢复上次对话。点首页时钟可切换对话。审批仍需在其他客户端处理。").font(.footnote)
                 }
                 Section("Tailscale 私网") {
-                    Text("授权后，朝夕将作为独立设备加入你的网络。不接管系统 VPN。验证后可在上方切换通道，下次发言会新建会话。").font(.footnote)
+                    Text("授权后，朝夕将作为独立设备加入你的网络。不接管系统 VPN。验证后可在上方切换通道，下次发言沿用原会话。").font(.footnote)
                     Text(network ? result : "内置网络未就绪")
                     Button(started ? "重新检测或授权":"连接 Tailscale") {checkTail(true)}.disabled(!network || checking || busy || Site.current.pin.isEmpty)
                     if started && !privateChat {
