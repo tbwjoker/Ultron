@@ -102,6 +102,7 @@ actor Tailnet {
             case "NeedsMachineAuth": return .message("请在 Tailscale 管理页批准这台设备。")
             case "Running":
                 guard let ip=info.address(for:pin) else { return .message("已入网，未找到指定 VPS。请检查网络账号与访问规则。") }
+                if Site.current.relayPin != nil {return .message("正在验证私网路径")}
                 switch ZhaoxiPing(n,ip) {
                 case 1:return .message("VPS 已响应 · 直连")
                 case 2:return .message("VPS 已响应 · DERP")

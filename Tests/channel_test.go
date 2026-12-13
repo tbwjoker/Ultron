@@ -10,9 +10,13 @@ import (
 	"crypto/x509"
 	"fmt"
 	"github.com/coder/websocket"
+	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"tailscale.com/net/netns"
 	"tailscale.com/tsnet"
 	"tailscale.com/tstest/integration"
@@ -99,6 +103,47 @@ func TestPrivateChannel(t *testing.T) {
 		return msg
 	}
 	run(cmd, 200)
+	relay, rpin := node("relay")
+	listener, e := relay.Listen("tcp", ":8443")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer listener.Close()
+	var hits atomic.Int32
+	var down atomic.Bool
+	ip, _ := server.TailscaleIPs()
+	go func() {
+		for {
+			c, e := listener.Accept()
+			if e != nil {
+				return
+			}
+			hits.Add(1)
+			if down.Load() {
+				c.Close()
+				continue
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				dest, e := relay.Dial(ctx, "tcp", net.JoinHostPort(ip.String(), "8443"))
+				if e != nil {
+					return
+				}
+				defer dest.Close()
+				go io.Copy(dest, c)
+				io.Copy(c, dest)
+			}(c)
+		}
+	}()
+	cmd.RelayPin = rpin
+	if !strings.Contains(run(cmd, 200), `"_viaRelay":true`) || hits.Load() != 1 {
+		t.Fatal("did not prefer relay")
+	}
+	down.Store(true)
+	if !strings.Contains(run(cmd, 200), `"_viaRelay":false`) || hits.Load() != 2 {
+		t.Fatal("no fallback")
+	}
+	down.Store(false)
 	mismatch := cmd
 	mismatch.Pin = "unknown"
 	run(mismatch, -1)
@@ -118,6 +163,9 @@ func TestPrivateChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ZhaoxiEnd(1)
+	if hits.Load() != 6 {
+		t.Fatalf("expected 6 relay connections, got %d", hits.Load())
+	}
 	cmd.Stream = id
 	cmd.Path = "send"
 	cmd.Body = `{"echo":23}`

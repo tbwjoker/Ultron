@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/coder/websocket"
 	"io"
@@ -16,14 +17,16 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"tailscale.com/tsnet"
 	"time"
 )
 
 type command struct {
-	Path, Body, Bearer, Ticket, Pin string
-	Cert                            []byte
-	Stream                          int32
+	Path, Body, Bearer, Ticket, Pin, RelayPin string
+	viaRelay                                  *atomic.Bool
+	Cert                                      []byte
+	Stream                                    int32
 }
 
 var streams sync.Map
@@ -48,14 +51,20 @@ func privateHTTP(ctx context.Context, s *tsnet.Server, c command) (*http.Client,
 	if err != nil || st.BackendState != "Running" {
 		return nil, fmt.Errorf("offline")
 	}
-	target := ""
+	target, relay := "", ""
 	for _, p := range st.Peer {
-		if p == nil || p.ID == "" || fmt.Sprintf("%x", sha256.Sum256([]byte(p.ID))) != c.Pin {
+		if p == nil || p.ID == "" {
 			continue
 		}
 		for _, ip := range p.TailscaleIPs {
 			if ip.Is4() {
-				target = net.JoinHostPort(ip.String(), "8443")
+				addr := net.JoinHostPort(ip.String(), "8443")
+				switch fmt.Sprintf("%x", sha256.Sum256([]byte(p.ID))) {
+				case c.Pin:
+					target = addr
+				case c.RelayPin:
+					relay = addr
+				}
 				break
 			}
 		}
@@ -63,11 +72,38 @@ func privateHTTP(ctx context.Context, s *tsnet.Server, c command) (*http.Client,
 	if target == "" {
 		return nil, fmt.Errorf("peer unavailable")
 	}
-	t := &http.Transport{
-		DisableKeepAlives: true,
-		TLSClientConfig:   &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, ServerName: "zhaoxi.internal"},
-		DialContext:       func(ctx context.Context, _, _ string) (net.Conn, error) { return s.Dial(ctx, "tcp", target) },
+	cfg := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, ServerName: "zhaoxi.internal"}
+	// Choose a route before any HTTP headers, ticket, or request body are sent.
+	dial := func(ctx context.Context, addr string) (net.Conn, error) {
+		raw, e := s.Dial(ctx, "tcp", addr)
+		if e != nil {
+			return nil, e
+		}
+		conn := tls.Client(raw, cfg)
+		if e = conn.HandshakeContext(ctx); e != nil {
+			raw.Close()
+			return nil, e
+		}
+		return conn, nil
 	}
+	t := &http.Transport{DisableKeepAlives: true, DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if relay != "" {
+			first, stop := context.WithTimeout(ctx, 2500*time.Millisecond)
+			conn, e := dial(first, relay)
+			stop()
+			if e == nil {
+				if c.viaRelay != nil {
+					c.viaRelay.Store(true)
+				}
+				return conn, nil
+			}
+			var op *net.OpError
+			if !errors.Is(e, context.DeadlineExceeded) && !errors.Is(e, io.EOF) && !errors.Is(e, io.ErrUnexpectedEOF) && !errors.Is(e, syscall.ECONNRESET) && !(errors.As(e, &op) && op.Op == "dial") {
+				return nil, e
+			}
+		}
+		return dial(ctx, target)
+	}}
 	return &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
 }
 
@@ -95,6 +131,7 @@ func execute(s *tsnet.Server, c command) (int, string) {
 		}
 		return -1, ""
 	}
+	c.viaRelay = new(atomic.Bool)
 	client, err := privateHTTP(ctx, s, c)
 	if err != nil {
 		return -1, ""
@@ -143,6 +180,14 @@ func execute(s *tsnet.Server, c command) (int, string) {
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil || len(data) > maxBytes || !json.Valid(data) {
 		return -1, ""
+	}
+	if c.Path == "/api/status" && c.RelayPin != "" {
+		var status map[string]any
+		if json.Unmarshal(data, &status) != nil || status == nil {
+			return -1, ""
+		}
+		status["_viaRelay"] = c.viaRelay.Load()
+		data, _ = json.Marshal(status)
 	}
 	return 200, string(data)
 }

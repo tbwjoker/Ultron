@@ -363,12 +363,13 @@ enum SectionID:String,CaseIterable {
                     openURL(url)
                 case .message(let text):
                     result=text
-                    if text.hasPrefix("VPS 已响应") {
+                    if text.hasPrefix("VPS 已响应") || text=="正在验证私网路径" {
                         do {
                             let channel=try await tail.channel()
-                            try await channel.check()
+                            let relayed=try await channel.check()
                             verified=true
-                            result=text+" · Hermes TLS 已验证"
+                            let path=Site.current.relayPin == nil ? text : (relayed ? "腾讯中继":"Oracle 私网备用")
+                            result=path+" · Hermes TLS 已验证"
                         } catch { result=text+" · Hermes 私网验证失败" }
                     }
                 }

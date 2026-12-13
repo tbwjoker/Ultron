@@ -1,6 +1,6 @@
 # Ultron
 
-一个用 SwiftUI 编写的个人助理客户端，连接自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac。当前版本 0.5.1，仍处于个人测试阶段。
+一个用 SwiftUI 编写的个人助理客户端，连接自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac。当前版本 0.6.0，仍处于个人测试阶段。
 
 <img src="Preview.png" width="290" alt="Ultron 对话示例"> <img src="History.png" width="290" alt="最近对话">
 
@@ -45,6 +45,8 @@ open PersonalAssistant.xcodeproj
 ```
 
 root 只填写 HTTPS 源站，不加结尾斜杠。pin 为目标节点状态中 Self.ID 原始字符串的 SHA-256 小写十六进制，不含换行。cert 是私网 TLS 证书的 DER 字节以 Base64 编码，证书须包含 DNS SAN zhaoxi.internal。更新节点身份或证书后需重新构建。节点状态保存在本应用的 Application Support/ZhaoxiTailnet，排除系统备份。移除设备需到自己的 Tailscale 控制台撤销。
+
+可选字段 `relayPin` 使用与 pin 相同的算法标识腾讯中继。配置时每次私网建连先尝试该节点的 TCP 8443，等待 TCP 与 TLS 握手最多 2.5 秒。节点不可见、连接超时或建连中断时尝试原私网入口。证书验证失败、收到 HTTP 拒绝或请求已经发出时不重试。中继只透传到目标节点 TCP 8443，TLS 在源站终止。设置页显示本次状态请求的路径，已有 WebSocket 在重连前保持原路径。底层 Tailscale 仍可能使用 DERP。
 
 私网服务约定为目标节点的 TCP 8443、TLS 1.3、HTTP/1.1 和 WebSocket。独立代理只接受 GET /api/status、POST /auth/native/token、POST /auth/native/refresh、POST /api/auth/ws-ticket 和 GET /api/ws。取票与升级必须验证身份，代理应保留鉴权头、查询参数和升级头，关闭访问日志。只允许受信设备访问，勿开启 Funnel。客户端按节点身份选择私网地址，固定 TLS 服务名和独立信任证书，拒绝重定向。
 
