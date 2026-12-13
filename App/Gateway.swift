@@ -23,6 +23,7 @@ enum NetworkProbe {
     private var running=false
     private var openings=[String:String]()
     #if SESSION_TEST
+    var fixtureRead: ((String)throws->Object)?
     var fixture: (() -> ChatSocket)?
     #endif
     init(tail:Tailnet) {
@@ -126,17 +127,53 @@ enum NetworkProbe {
         #if SESSION_TEST
         if let fixture {return fixture()}
         #endif
-        guard let v = memory ?? Vault.read() else { throw GateError.denied }
-        if v.expires_at < Date().timeIntervalSince1970+60 {
-            try store(await post("/auth/native/refresh",["provider":"self-hosted","refresh_token":v.refresh_token]))
-        }
-        let token = (memory ?? v).access_token
+        let token=try await accessToken()
         let data = try await post("/api/auth/ws-ticket",[:],bearer:token)
         guard let ticket = (try JSONSerialization.jsonObject(with:data) as? Object)?["ticket"] as? String, !ticket.isEmpty else { throw GateError.invalid }
         let c=try await tail.channel()
         let reply=try await c.call("/api/ws",bearer:token,ticket:ticket)
         guard let id=Int32(String(decoding:reply,as:UTF8.self)),id>0 else {throw GateError.invalid}
         return .tunnel(c,id)
+    }
+    private func accessToken() async throws -> String {
+        guard let v = memory ?? Vault.read() else { throw GateError.denied }
+        if v.expires_at < Date().timeIntervalSince1970+60 {
+            try store(await post("/auth/native/refresh",["provider":"self-hosted","refresh_token":v.refresh_token]))
+        }
+        return (memory ?? v).access_token
+    }
+    private func privateRead(_ path:String) async throws -> Object {
+        #if SESSION_TEST
+        if let fixtureRead {return try fixtureRead(path)}
+        #endif
+        let token=try await accessToken()
+        let channel=try await tail.channel()
+        let bytes=try await channel.call(path,bearer:token)
+        guard let result=try JSONSerialization.jsonObject(with:bytes) as? Object else {throw GateError.invalid}
+        return result
+    }
+    func setArchived(_ id:String,_ archived:Bool) async throws {
+        timeout(35)
+        defer {deadline?.cancel()}
+        do {
+            let ws=try await open()
+            let result:Object
+            if authority {
+                let state=try await privateRead("/api/sessions/"+id+"/mutation-snapshot")
+                guard state["exists"] as? Bool == true,state["session_id"] as? String == id,
+                      let revision=state["runtime_revision"] as? Int,revision>=0 else {throw GateError.invalid}
+                result=try await request(ws,"session.mutate",["session_id":id,"request_id":UUID().uuidString,
+                    "expected_revision":revision,"operation":"archive","payload":["archived":archived]])
+                guard result["operation"] as? String=="archive",result["session_id"] as? String==id else {throw GateError.invalid}
+            } else {
+                result=try await request(ws,"session.archive",["session_id":id,"archived":archived])
+            }
+            guard result["archived"] as? Bool==archived else {throw GateError.invalid}
+            if archived {
+                openings[id]=nil
+                if selected==id {try newChat()}
+            }
+        } catch {close();throw error}
     }
     private func open() async throws -> ChatSocket {
         if let socket,socket.running {return socket}
@@ -167,7 +204,17 @@ enum NetworkProbe {
             else {params["inline_images"]=false}
         }
         let data=try await request(ws,stored == nil ? "session.create":"session.resume",params)
-        let snapshot=try Transcript(data,requested:stored)
+        var snapshot=try? Transcript(data,requested:stored)
+        if let stored,authority,snapshot?.lines.isEmpty != false {
+            let page=try await request(ws,"session.transcript",["session_id":stored,"limit":100,"order":"latest","inline_images":false])
+            guard page["session_id"] as? String==stored,let rows=page["rows"] as? [Object] else {throw GateError.invalid}
+            var filled=data
+            filled["display_messages"]=rows
+            filled["messages_omitted"]=false
+            snapshot=try Transcript(filled,requested:stored)
+        }
+        guard let snapshot else {throw GateError.invalid}
+        if stored != nil && !snapshot.running && snapshot.lines.isEmpty && (data["message_count"] as? Int ?? 0)>0 {throw GateError.invalid}
         if snapshot.stored != selected { try select(snapshot.stored) }
         if let opening=Conversation.clean(snapshot.lines.first(where:{$0.mine})?.text) {
             openings[snapshot.stored]=opening
@@ -183,7 +230,8 @@ enum NetworkProbe {
             self?.close()
         }
     }
-    func list() async throws -> [Conversation] {
+    func list(archived:Bool=false) async throws -> [Conversation] {
+        if archived {return try await Conversation.list(privateRead("/api/ultron-trash"),archived:true)}
         timeout(30)
         defer {deadline?.cancel()}
         do {

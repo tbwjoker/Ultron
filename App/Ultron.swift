@@ -51,6 +51,7 @@ enum SectionID:String,CaseIterable {
     @State private var showHistory=false
     @State private var history=[Conversation]()
     @State private var historyError=""
+    @State private var trash=false
     @State private var needsSync=false
     @State private var pendingSync=false
     @State private var poll:Task<Void,Never>?
@@ -67,7 +68,7 @@ enum SectionID:String,CaseIterable {
     }
     private func openHistory() {
         typing=false
-        if live {showHistory=true;loadHistory()} else {settings=true}
+        if live {trash=false;showHistory=true;loadHistory()} else {settings=true}
     }
     private func compose() {
         do {
@@ -183,7 +184,7 @@ enum SectionID:String,CaseIterable {
                 showHistory=false
                 section = .chat
                 restore(item.id)
-            },reload:loadHistory)
+            },reload:loadHistory,changeFolder:{ trash=$0;loadHistory() },archive:archiveConversation)
         }
         .sheet(item:$editor) { item in
             Editor(item:item) { value in
@@ -201,7 +202,7 @@ enum SectionID:String,CaseIterable {
                             Text(Date().formatted(.dateTime.month().day().weekday().locale(Locale(identifier:"zh_CN"))))
                                 .font(.subheadline).foregroundStyle(.secondary)
                             Text(greeting+"，").font(.system(size:32,weight:.medium,design:.serif))
-                            Text("今天想聊点什么？").font(.system(size:29,weight:.regular,design:.serif)).padding(.top,-12)
+                            Text(live && gateway.selected != nil ? "这条对话暂无可显示的消息":"今天想聊点什么？").font(.system(size:29,weight:.regular,design:.serif)).padding(.top,-12)
                             if !live {
                                 Button("连接我的 Hermes") {settings=true}
                                     .font(.subheadline.weight(.medium)).foregroundStyle(paper)
@@ -260,12 +261,31 @@ enum SectionID:String,CaseIterable {
         guard let i=list.firstIndex(where:{$0.id==value.id}) else {return}
         if value.text.isEmpty {list.remove(at:i)} else {list[i]=value}
     }
+    private func archiveConversation(_ item:Conversation,_ archived:Bool) {
+        guard !busy,trash != archived else {return}
+        busy=true
+        let current=gateway.selected==item.id
+        Task {
+            defer {finishOperation()}
+            do {
+                try await gateway.setArchived(item.id,archived)
+                if current && archived {
+                    poll?.cancel();pendingSync=false;needsSync=false
+                    lines=[];status="";deltas=nil
+                }
+                history=try await gateway.list(archived:trash)
+                if history.contains(where:{$0.id==item.id}) {historyError="列表尚未同步，请刷新核对。"}
+            } catch {
+                historyError="无法确认操作结果。请重新读取列表后核对。"
+            }
+        }
+    }
     private func loadHistory() {
         guard !busy else {return}
         busy=true;history=[];historyError=""
         Task {
             defer {finishOperation()}
-            do {history=try await gateway.list()}
+            do {history=try await gateway.list(archived:trash)}
             catch {historyError="暂时无法读取对话。请检查连接或重新登录。"}
         }
     }
@@ -355,7 +375,7 @@ enum SectionID:String,CaseIterable {
             do {
                 switch try await tail.check(allowBrowser:browser) {
                 case .login(let url):
-                    result="请完成浏览器授权，返回后重新检测。"
+                    result="完成浏览器授权后返回，应用会自动检测。"
                     waiting=true
                     openURL(url)
                 case .message(let text):
@@ -369,7 +389,7 @@ enum SectionID:String,CaseIterable {
                         } catch { result=text+" · Hermes 私网验证失败" }
                     }
                 }
-            } catch { result="连接失败，请断开后重新连接。" }
+            } catch { result="连接失败，请检查网络和 Tailscale 授权。" }
         }
     }
     private var preferences:some View {

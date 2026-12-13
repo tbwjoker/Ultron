@@ -15,7 +15,19 @@ struct Channel: Sendable {
             return Data(bytes:ptr,count:strlen(ptr))
         }.value
     }
+    static func verifyReady(_ operation:() async throws -> Bool) async throws -> Bool {
+        for attempt in 0..<3 {
+            do {return try await operation()}
+            catch GateError.unavailable where attempt<2 {
+                try await Task.sleep(for:.milliseconds(500*(attempt+1)))
+            }
+        }
+        throw GateError.unavailable
+    }
     func check() async throws -> Bool {
+        try await Self.verifyReady {try await checkOnce()}
+    }
+    private func checkOnce() async throws -> Bool {
         let data=try await call("/api/status")
         guard let status=try JSONSerialization.jsonObject(with:data) as? [String:Any],
               status["auth_required"] as? Bool == true,

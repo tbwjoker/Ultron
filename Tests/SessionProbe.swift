@@ -7,6 +7,8 @@ final class Fixture {
     var drop=false
     var broken=false
     var opens=0
+    var emptyProjection=false
+    var archived=false
     let canonical:Bool
     init(_ canonical:Bool){self.canonical=canonical}
     func open()->ChatSocket {
@@ -28,7 +30,7 @@ final class Fixture {
             result=["sessions":[["id":"stored1","title":"未命名对话","message_count":6,"started_at":86400.0],["id":"hidden","hidden":true],["id":"stored1"]]]
         case "session.transcript":
             precondition(canonical && params["session_id"] as? String=="stored1")
-            result=["rows":[["role":"user","text":"整理明天的安排"]]]
+            result=["session_id":"stored1","rows":[["role":"user","text":"整理明天的安排"]]]
         case "session.create":
             result=["session_id":"live1","stored_session_id":"stored1","messages":[]]
         case "session.resume":
@@ -36,6 +38,14 @@ final class Fixture {
             precondition(canonical ? params["display_projection"] as? Bool==true : params["inline_images"] as? Bool==false)
             result=["session_id":"live2","stored_session_id":"stored1","messages":[["role":"user","text":"你好"],["role":"tool","text":"不可见"],["role":"assistant","content":[["type":"text","text":"收到"],["type":"thinking","text":"内部"]]]]]
             if canonical {result["display_messages"]=result["messages"];result["messages"]=[]}
+            if emptyProjection {result["display_messages"]=[];result["message_count"]=1}
+        case "session.archive","session.mutate":
+            precondition(params["session_id"] as? String=="stored1")
+            if canonical {
+                precondition(method=="session.mutate" && params["expected_revision"] as? Int==7 && params["operation"] as? String=="archive")
+                archived=(params["payload"] as! [String:Bool])["archived"]!
+            } else {archived=params["archived"] as! Bool}
+            result=["operation":"archive","session_id":"stored1","archived":archived,"revision":8]
         case "prompt.submit":
             let sid=params["session_id"] as! String
             precondition(sid==(sent.contains("session.resume") ? "live2":"live1"))
@@ -84,10 +94,40 @@ final class Fixture {
             _=try await g.resume(g.selected!)
             do {_=try await g.resume("missing");fatalError("unexpected resume")} catch GateError.invalid {}
             precondition(g.selected=="stored1" && f.sent.filter{$0=="prompt.submit"}.count==2 && f.sent.filter{$0=="session.create"}.count==1)
+            g.fixtureRead={path in
+                if path=="/api/ultron-trash" {return ["sessions":[["id":"stored1","archived":f.archived,"message_count":2]]]}
+                precondition(path=="/api/sessions/stored1/mutation-snapshot")
+                return ["exists":true,"session_id":"stored1","runtime_revision":7]
+            }
+            if canonical {
+                f.emptyProjection=true
+                let recovered=try await g.resume("stored1")
+                precondition(recovered.lines.first?.text=="整理明天的安排")
+            }
+            try await g.setArchived("stored1",true)
+            let trash=try await g.list(archived:true)
+            precondition(g.selected==nil && trash.count==1)
+            try await g.setArchived("stored1",false)
+            let restored=try await g.list(archived:true)
+            precondition(restored.isEmpty && !f.archived)
+            print("PASS archive, clear selected, restore",canonical)
             try g.newChat()
             precondition(g.selected==nil)
             print("PASS live socket reuse, broken socket recovery, list, restore, stream, disconnect without resubmission, missing history, new chat. canonical =",canonical)
         }
+        let empty=try Conversation.list(["sessions":[["id":"zero","message_count":0],["id":"unknown"],["id":"content","message_count":0,"preview":"text"]]])
+        precondition(empty.map(\.isEmpty)==[true,false,false])
+        let nodes=TailStatus(BackendState:"Running",AuthURL:nil,Peer:["one":.init(ID:"vps",TailscaleIPs:["100.70.1.2"])],SelfNode:nil)
+        let pin=TailStatus.fingerprint("vps")
+        precondition(!Tailnet.ready(nodes,origin:pin,relay:"missing",attempt:0))
+        precondition(Tailnet.ready(nodes,origin:pin,relay:"missing",attempt:6))
+        var tries=0
+        let ok=try await Channel.verifyReady {tries+=1;if tries<3 {throw GateError.unavailable};return true}
+        precondition(ok && tries==3)
+        tries=0
+        do {_=try await Channel.verifyReady {tries+=1;throw GateError.denied};fatalError()} catch GateError.denied {}
+        precondition(tries==1)
+        print("PASS empty classification, missing projection, delayed peers, 3rd status, no auth retry")
         let rows=try Conversation.list(["sessions":[["id":"111abc","title":""],["id":"222def","preview":"你好"],["id":"333ghi","title":"周末旅行","preview":"海边散步"]]])
         precondition(Set(rows.map(\.label)).count==3 && rows[2].matches("海边") && rows[2].detail=="海边散步")
         print("PASS distinct missing titles, preview search, no attachment during listing")

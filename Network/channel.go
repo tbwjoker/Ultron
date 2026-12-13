@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,7 @@ type command struct {
 
 var streams sync.Map
 var sequence atomic.Int32
+var snapshotPath = regexp.MustCompile(`^/api/sessions/[a-zA-Z0-9_-]{1,192}/mutation-snapshot$`)
 
 const endpoint = "https://zhaoxi.internal"
 const maxBytes = 4 << 20
@@ -161,7 +163,10 @@ func execute(s *tsnet.Server, c command) (int, string) {
 		method = "GET"
 	case "/auth/native/refresh", "/auth/native/token", "/api/auth/ws-ticket":
 	default:
-		return -1, ""
+		if c.Bearer == "" || c.Body != "" || (c.Path != "/api/ultron-trash" && !snapshotPath.MatchString(c.Path)) {
+			return -1, ""
+		}
+		method = "GET"
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint+c.Path, strings.NewReader(c.Body))
 	if err != nil {

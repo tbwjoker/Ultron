@@ -65,6 +65,15 @@ func TestPrivateChannel(t *testing.T) {
 	}
 	cert := fixture(t)
 	mux := http.NewServeMux()
+	for _, path := range []string{"/api/ultron-trash", "/api/sessions/id_12-a/mutation-snapshot"} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer demo" {
+				w.WriteHeader(403)
+				return
+			}
+			fmt.Fprint(w, `{"ok":true}`)
+		})
+	}
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"auth_required":true,"auth_providers":["self-hosted"]}`)
 	})
@@ -165,6 +174,15 @@ func TestPrivateChannel(t *testing.T) {
 	defer ZhaoxiEnd(1)
 	if hits.Load() != 6 {
 		t.Fatalf("expected 6 relay connections, got %d", hits.Load())
+	}
+	read := cmd
+	for _, path := range []string{"/api/ultron-trash", "/api/sessions/id_12-a/mutation-snapshot"} {
+		read.Path = path
+		run(read, 200)
+	}
+	for _, path := range []string{"/api/ultron-trash?full=1", "/api/sessions/../mutation-snapshot", "/api/sessions"} {
+		read.Path = path
+		run(read, -1)
 	}
 	cmd.Stream = id
 	cmd.Path = "send"

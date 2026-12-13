@@ -72,12 +72,21 @@ actor Tailnet {
         node=n
         return n
     }
+    // A running backend can still be waiting for its peer map.
+    static func ready(_ info:TailStatus,origin:String,relay:String?,attempt:Int)->Bool {
+        guard info.address(for:origin) != nil else {return false}
+        guard let relay,!relay.isEmpty else {return true}
+        return info.address(for:relay) != nil || attempt>=6
+    }
     func channel() async throws -> Channel {
         guard !Site.current.cert.isEmpty else {throw GateError.unavailable}
         let n=try start()
-        for _ in 0..<20 {
+        for attempt in 0..<50 {
             guard node==n else {throw GateError.unavailable}
-            if try TailStatus.read(n).address(for:pin) != nil {return Channel(node:n)}
+            if let status=try? TailStatus.read(n) {
+                if Self.ready(status,origin:pin,relay:Site.current.relayPin,attempt:attempt) {return Channel(node:n)}
+                if status.BackendState=="NeedsLogin" && status.AuthURL != nil {throw GateError.denied}
+            }
             try await Task.sleep(for:.milliseconds(400))
         }
         throw GateError.unavailable
@@ -89,19 +98,22 @@ actor Tailnet {
     }
     func check(allowBrowser:Bool) async throws -> Result {
         let n=try start()
-        for _ in 0..<20 {
+        for attempt in 0..<50 {
             try Task.checkCancellation()
             guard node==n else {throw GateError.cancelled}
-            let info=try TailStatus.read(n)
+            guard let info=try? TailStatus.read(n) else {
+                try await Task.sleep(for:.milliseconds(400))
+                continue
+            }
             switch info.BackendState {
             case "NeedsLogin","Starting":
                 if let raw=info.AuthURL,!raw.isEmpty {
                     guard let url=TailStatus.approved(raw) else {throw GateError.invalid}
-                    return allowBrowser ? .login(url) : .message("等待授权，请在浏览器完成登录。")
+                    if allowBrowser {return .login(url)}
                 }
             case "NeedsMachineAuth": return .message("请在 Tailscale 管理页批准这台设备。")
             case "Running":
-                guard let ip=info.address(for:pin) else { return .message("已入网，未找到指定 VPS。请检查网络账号与访问规则。") }
+                guard Self.ready(info,origin:pin,relay:Site.current.relayPin,attempt:attempt),let ip=info.address(for:pin) else {break}
                 if Site.current.relayPin != nil {return .message("正在验证私网路径")}
                 switch ZhaoxiPing(n,ip) {
                 case 1:return .message("VPS 已响应 · 直连")
@@ -110,10 +122,11 @@ actor Tailnet {
                 case 0:return .message("VPS 已响应")
                 default:return .message("已入网，VPS 未响应。请稍后重新检测。")
                 }
+            case "NoState","Stopped":break
             default: throw GateError.unavailable
             }
             try await Task.sleep(for:.milliseconds(500))
         }
-        return .message("节点仍在准备，请稍后重试。")
+        return .message("私网尚未就绪，请检查授权和节点在线状态。")
     }
 }
