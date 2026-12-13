@@ -1,0 +1,56 @@
+# 朝夕 · Zhaoxi
+
+一个用 SwiftUI 编写的个人助理客户端，连接自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac。当前版本 0.3.0，仍处于个人测试阶段。
+
+<img src="Preview.png" width="300" alt="朝夕的本机预览首页">
+
+## 使用方式
+
+- 打开应用即可预览。输入一条待办，或以「记住」开头添加偏好。今天和记忆页只保存在内存中，退出进程即清空。
+- 配置自己的服务后，从右上角进入连接设置。系统浏览器通过 self-hosted OIDC 登录，回环回调校验 state 和 PKCE。应用使用设备钥匙串存放登录凭据。清除本机登录不会撤销服务器授权。
+- 聊天默认使用配置的公网 HTTPS 和 WSS。点击「连接 Tailscale」，在浏览器授权后回到应用。通过节点与证书验证后，点击「仅用 Tailscale 聊天」。切换时会关闭当前连接，下一次发送创建新会话。
+- 私网偏好跨启动保留。令牌兑换、刷新、取票和消息经应用内 tsnet，断线不会自动降级为公网或重发消息。浏览器授权仍需访问原始 HTTPS 域名。应用不安装系统 VPN，也不能保证底层网络不受其他 VPN 影响。
+
+## 本地构建
+
+开发环境采用 Apple Silicon、Xcode 27.2、Go 1.27.5。最低系统目标为 iOS 17 和 macOS 15。首次构建需要网络和足够的 Go 缓存空间。
+
+```sh
+./Scripts/build-network.sh
+open PersonalAssistant.xcodeproj
+```
+
+选择 Zhaoxi scheme。真机需配置自己的签名团队和 Bundle ID。网络脚本从固定的 libtailscale 提交导出源码，在本机缓存目录加入 Network 下的桥接代码，以 ts_omit_logtail 标签编译三个 arm64 静态库。缓存路径为 ~/Library/Caches/PersonalAssistant。首次运行会下载 Go 模块，未包含预编译二进制。
+
+## 私有配置
+
+缺少配置时仅提供本机预览。在 App/Local.json 中填写自己的公开连接参数。该文件被 Git 忽略，但会打包进应用，禁止放入密钥、口令、OAuth 客户端秘密或 Tailscale 授权密钥。
+
+```json
+{
+  "root": "https://assistant.example.org",
+  "pin": "SHA256_HEX_OF_TAILSCALE_STABLE_NODE_ID",
+  "cert": "BASE64_DER_OF_PUBLIC_SERVER_CERTIFICATE"
+}
+```
+
+root 只填写 HTTPS 源站，不加结尾斜杠。pin 为目标节点状态中 Self.ID 原始字符串的 SHA-256 小写十六进制，不含换行。cert 是私网 TLS 证书的 DER 字节以 Base64 编码，证书须包含 DNS SAN zhaoxi.internal。更新节点身份或证书后需重新构建。节点状态保存在本应用的 Application Support/ZhaoxiTailnet，排除系统备份。移除设备需到自己的 Tailscale 控制台撤销。
+
+私网服务约定为目标节点的 TCP 8443、TLS 1.3、HTTP/1.1 和 WebSocket。独立代理只接受 GET /api/status、POST /auth/native/token、POST /auth/native/refresh、POST /api/auth/ws-ticket 和 GET /api/ws。取票与升级必须验证身份，代理应保留鉴权头、查询参数和升级头，关闭访问日志。只允许受信设备访问，勿开启 Funnel。客户端按节点身份选择私网地址，固定 TLS 服务名和独立信任证书，拒绝重定向。
+
+## 验证
+
+```sh
+./Scripts/check-network.sh
+./Scripts/check-channel.sh
+# 如需在已启动的独立模拟器复测基础连接
+SIM_DEVICE=UDID ./Scripts/check-network.sh
+```
+
+测试使用本地临时控制服务及两个合成节点，覆盖 PKCE、模拟授权、目标识别、探测、断线拒绝、证书不匹配、匿名拒绝、HTTPS 取票和 WebSocket 回显。测试不访问正式 Hermes。
+
+## 当前限制
+
+历史恢复、原生推送、后台任务管理与审批尚未实现。服务端可能持久化真实聊天并产生模型费用。聊天页按接收到的增量事件更新，设置中可查看非空增量帧数。切到后台后空闲连接会关闭。正式私网的长连接和网络切换仍需真机验证。
+
+依赖包括 [libtailscale](https://github.com/tailscale/libtailscale/tree/6e39932dde8ba75d13a79281cb0792d78e74e79f)、tailscale.com v1.106.3 和 [coder/websocket](https://github.com/coder/websocket/tree/v1.8.15)。对应许可见 LICENSE.libtailscale 与 LICENSE.websocket。分发前还需核对传递依赖的许可。

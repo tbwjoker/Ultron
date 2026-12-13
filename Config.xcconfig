@@ -1,0 +1,32 @@
+SDKROOT = auto
+SUPPORTED_PLATFORMS = iphoneos iphonesimulator macosx
+ARCHS = arm64
+SWIFT_VERSION = 5.0
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+MACOSX_DEPLOYMENT_TARGET = 15.0
+TARGETED_DEVICE_FAMILY = 1,2
+PRODUCT_BUNDLE_IDENTIFIER = app.zhaoxi.personal
+PRODUCT_NAME = Zhaoxi
+GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_KEY_CFBundleDisplayName = 朝夕
+INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.productivity
+INFOPLIST_KEY_UILaunchScreen_Generation = YES
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait
+MARKETING_VERSION = 0.3.0
+CURRENT_PROJECT_VERSION = 3
+CODE_SIGN_STYLE = Automatic
+ENABLE_HARDENED_RUNTIME = YES
+ENABLE_APP_SANDBOX = YES
+ENABLE_INCOMING_NETWORK_CONNECTIONS = YES
+ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES
+TSROOT = $(HOME)/Library/Caches/PersonalAssistant/zhaoxi-net
+HEADER_SEARCH_PATHS = "$(TSROOT)"
+SWIFT_OBJC_BRIDGING_HEADER = App/Bridge.h
+TSLIB[sdk=macosx*] = libtailscale.a
+TSLIB[sdk=iphoneos*] = libtailscale_ios.a
+TSLIB[sdk=iphonesimulator*] = libtailscale_ios_sim_arm64.a
+OTHER_LDFLAGS = "$(TSROOT)/$(TSLIB)" -framework Security -framework CoreFoundation -framework SystemConfiguration -framework CoreServices
+OTHER_LDFLAGS[sdk=iphone*] = "$(TSROOT)/$(TSLIB)" -framework Security -framework CoreFoundation -framework SystemConfiguration -framework MobileCoreServices
+ALWAYS_SEARCH_USER_PATHS = NO
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight

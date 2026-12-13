@@ -1,0 +1,17 @@
+.DS_Store
+xcuserdata/
+DerivedData/
+*.xcuserstate
+*.mobileprovision
+.env*
+*.p12
+*.p8
+Releases/
+*.ipa
+*.key
+*.pem
+*.cer
+*.pfx
+*.log
+App/Local.json
+.DS_Store
