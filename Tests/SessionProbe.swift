@@ -8,6 +8,8 @@ final class Fixture {
     var broken=false
     var opens=0
     var emptyProjection=false
+    var onlyLive=false
+    var overlap=false
     var archived=false
     let canonical:Bool
     init(_ canonical:Bool){self.canonical=canonical}
@@ -26,7 +28,19 @@ final class Fixture {
         switch method {
         case "session.list":
             if broken {throw GateError.unavailable}
+            if canonical && params["scope"] as? String=="live" {
+                precondition(params["picker"] as? Bool==true && params["limit"] as? Int==100)
+                var live=[Object]()
+                if onlyLive || overlap {
+                    live=[["id":"current","message_count":10,"last_active_at":90000.0,"preview":"当前会话"],
+                          ["id":"private","hidden":true],["id":"trash","archived":true]]
+                }
+                if overlap {live.append(["id":"stored1","preview":"新摘要","message_count":8,"last_active_at":86401.0])}
+                result=["sessions":live]
+                break
+            }
             precondition(!canonical || params["scope"] as? String=="stored")
+            if onlyLive {result=["sessions":[Object]()];break}
             result=["sessions":[["id":"stored1","title":"未命名对话","message_count":6,"started_at":86400.0],["id":"hidden","hidden":true],["id":"stored1"]]]
         case "session.transcript":
             precondition(canonical && params["session_id"] as? String=="stored1")
@@ -115,6 +129,17 @@ final class Fixture {
             precondition(g.selected==nil)
             print("PASS live socket reuse, broken socket recovery, list, restore, stream, disconnect without resubmission, missing history, new chat. canonical =",canonical)
         }
+        let picker=Gateway(tail:Tailnet())
+        let sample=Fixture(true)
+        picker.fixture=sample.open
+        sample.onlyLive=true
+        let current=try await picker.list()
+        precondition(current.map(\.id)==["current"] && current[0].count==10 && !current[0].isEmpty)
+        sample.onlyLive=false;sample.overlap=true
+        let merged=try await picker.list()
+        precondition(merged.map(\.id)==["current","stored1"] && merged[1].count==8)
+        precondition(!sample.sent.contains("session.resume") && !sample.sent.contains("session.mutate"))
+        print("PASS empty stored + live only, overlapping IDs, ordering, hidden and archived excluded")
         let empty=try Conversation.list(["sessions":[["id":"zero","message_count":0],["id":"unknown"],["id":"content","message_count":0,"preview":"text"]]])
         precondition(empty.map(\.isEmpty)==[true,false,false])
         let nodes=TailStatus(BackendState:"Running",AuthURL:nil,Peer:["one":.init(ID:"vps",TailscaleIPs:["100.70.1.2"])],SelfNode:nil)

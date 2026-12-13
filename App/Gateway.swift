@@ -238,6 +238,14 @@ enum NetworkProbe {
             let ws=try await open()
             let params:Object=authority ? ["scope":"stored","limit":100,"picker":true] : ["limit":100]
             var rows=try Conversation.list(await request(ws,"session.list",params))
+            if authority {
+                // An attached conversation can disappear from stored until its last viewer closes.
+                let live=try Conversation.list(await request(ws,"session.list",["scope":"live","limit":100,"picker":true]))
+                var seen=Set<String>()
+                rows=(live+rows).filter {seen.insert($0.id).inserted}
+                    .sorted {($0.date ?? .distantPast) > ($1.date ?? .distantPast)}
+                rows=Array(rows.prefix(100))
+            }
             var remaining=8
             for index in rows.indices where rows[index].opening==nil {
                 let id=rows[index].id
