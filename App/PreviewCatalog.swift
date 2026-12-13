@@ -1,0 +1,861 @@
+import SwiftUI
+
+#if DEBUG
+enum PreviewScene: String {
+    case home
+    case chat
+    case thinking
+    case streaming
+    case offline
+    case syncing
+    case empty
+    case history
+    case settings
+    case keyboard
+    case channelEditor = "channel-editor"
+    case channelChat = "channel-chat"
+    case v1Home = "v1-home"
+    case v1ContextChip = "v1-context-chip"
+    case v1Lineage = "v1-lineage"
+    case v1Memory = "v1-memory"
+    case v1Capabilities = "v1-capabilities"
+    case v11ChatDock = "v11-chat-dock"
+    case v11ChatScrolled = "v11-chat-scrolled"
+    case v11TodayHealth = "v11-today-health"
+    case v11MemoryTab = "v11-memory-tab"
+    case v12TodayPanoramic = "v12-today-panoramic"
+    case v12TodayNoWatch = "v12-today-nowatch"
+    case v12Voice = "v12-voice"
+    case v12MemoryChip = "v12-memory-chip"
+    case v12Capabilities = "v12-capabilities"
+    case v13CollapsedChat = "v13-collapsed-chat"
+    case v13GlassMorph = "v13-glass-morph"
+    case v13SettingsMonochrome = "v13-settings-monochrome"
+    case v13SettingsRules = "v13-settings-rules"
+    case v13SettingsMTLS = "v13-settings-mtls"
+
+    static var current: PreviewScene? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let i = args.firstIndex(of: "-ultron-preview"), i + 1 < args.count else { return nil }
+        return PreviewScene(rawValue: args[i + 1])
+    }
+
+    static let primarySessionID = "demo-primary"
+    static let projectChannelSessionID = "demo-1"
+
+    static var sampleHistory: [Conversation] {
+        let now = Date()
+        return [
+            Conversation(
+                id: primarySessionID,
+                title: "明天上午的会议与写作安排",
+                opening: "帮我把明天上午的时间重新排一下，十点有个项目例会，之前留半小时准备材料。",
+                answer: "已按节奏更从容的方式为你排好了明天上午的安排。",
+                date: now.addingTimeInterval(-6 * 60),
+                count: 6
+            ),
+            Conversation(
+                id: "demo-1",
+                title: "下周东京出差行程与轻装清单",
+                opening: "帮我把周二到周五的交通、会议和晚餐顺一下，尽量留出上午专注时间。",
+                answer: "已按机场落地时间重排，周三上午保留了两小时不被打扰的窗口。",
+                date: now.addingTimeInterval(-14 * 60),
+                count: 10
+            ),
+            Conversation(
+                id: "demo-2",
+                title: "阅读笔记：设计系统的温度与克制",
+                opening: "整理一下刚才语音转文字里提到的几个核心观点",
+                answer: "提炼为三条原则：纸面优先、状态轻语、动效服务于空间感。",
+                date: now.addingTimeInterval(-3 * 3600),
+                count: 6
+            ),
+            Conversation(
+                id: "demo-3",
+                title: "家庭网络与私网路由笔记",
+                opening: "比较一下直连和中继在移动网络切网时的表现",
+                answer: "关键是把无害探活和 UI 渲染解耦，避免每次切回前台都清空画面。",
+                date: now.addingTimeInterval(-26 * 3600),
+                count: 8
+            ),
+            Conversation(
+                id: "demo-4",
+                title: nil,
+                opening: "写一封简短得体的英文邮件，礼貌推迟周五下午的设计评审到下周一",
+                answer: "Here is a concise draft keeping the tone warm and direct…",
+                date: now.addingTimeInterval(-48 * 60),
+                count: 4
+            ),
+            Conversation(
+                id: "demo-5",
+                title: "周末咖啡豆风味与手冲水温记录",
+                opening: "帮我对比一下水洗耶加雪菲和日晒瑰夏在 91°C 下的萃取差异",
+                answer: "91°C 对水洗浅烘更友好，花香和柑橘酸质会更干净通透。",
+                date: now.addingTimeInterval(-29 * 3600),
+                count: 6
+            ),
+            Conversation(
+                id: "demo-6",
+                title: "季度阅读书单与高亮摘录整理",
+                opening: "帮我把最近读完的三本设计传记按主题归类一下",
+                answer: "已按工艺哲学、交互节奏与长期主义三栏归类整理。",
+                date: now.addingTimeInterval(-52 * 3600),
+                count: 4
+            ),
+            Conversation(
+                id: "demo-7",
+                title: "家庭 NAS 定期冷备脚本核对",
+                opening: "核对一下增量快照保留策略，确保最近 14 天每天有回滚点",
+                answer: "保留 14 天日备 + 4 周周备是最稳妥也最省空间的组合。",
+                date: now.addingTimeInterval(-78 * 3600),
+                count: 8
+            ),
+            Conversation(
+                id: "demo-8",
+                title: "跑步配速与有氧心率区间复盘",
+                opening: "这周三次 5 公里轻松跑平均心率 142，配速稳住了",
+                answer: "有氧基础很扎实，下周可以保持轻松跑节奏并加一次 20 分钟节奏段。",
+                date: now.addingTimeInterval(-104 * 3600),
+                count: 5
+            ),
+            Conversation(
+                id: "demo-9",
+                title: "护照续签与签证材料核对清单",
+                opening: "列一下续签需要提前准备的原件和电子照片规格",
+                answer: "已按办理顺序整理好材料清单与预约时间提示。",
+                date: now.addingTimeInterval(-148 * 3600),
+                count: 3
+            ),
+            Conversation(
+                id: "demo-empty-1",
+                title: nil,
+                opening: nil,
+                answer: nil,
+                date: now.addingTimeInterval(-5 * 3600),
+                count: 0
+            )
+        ]
+    }
+
+    static var sampleChannels: [ChannelProfile] {
+        let now = Date()
+        return [
+            ChannelProfile(
+                id: primarySessionID,
+                name: "全部",
+                icon: "sparkles",
+                tint: .vermilion,
+                note: "日常随手问询、日程整理与灵感速记",
+                isPrimary: true,
+                updatedAt: now.addingTimeInterval(-6 * 60)
+            ),
+            ChannelProfile(
+                id: "demo-1",
+                name: "东京出差",
+                icon: "airplane",
+                tint: .slate,
+                note: "周二至周五东京差旅安排，优先给出高效交通路线与轻装建议",
+                isPrimary: false,
+                updatedAt: now.addingTimeInterval(-14 * 60)
+            ),
+            ChannelProfile(
+                id: "demo-2",
+                name: "设计系统",
+                icon: "paintbrush",
+                tint: .coral,
+                note: "纸面质感、Liquid Glass 克制原则与动效手感沉淀",
+                isPrimary: false,
+                updatedAt: now.addingTimeInterval(-3 * 3600)
+            ),
+            ChannelProfile(
+                id: "demo-3",
+                name: "私网笔记",
+                icon: "network",
+                tint: .jade,
+                note: "Tailscale 节点连通性、中继切换与本地网络排查记录",
+                isPrimary: false,
+                updatedAt: now.addingTimeInterval(-26 * 3600)
+            )
+        ]
+    }
+
+    static var sampleTrash: [Conversation] {
+        let now = Date()
+        return [
+            Conversation(
+                id: "trash-1",
+                title: "旧版接口字段核对",
+                opening: "帮我确认一下上个月草稿里的字段名",
+                answer: "已归档的早期草稿记录。",
+                date: now.addingTimeInterval(-120 * 3600),
+                count: 5
+            )
+        ]
+    }
+
+    static var sampleLongLines: [Line] {
+        [
+            Line(
+                mine: true,
+                text: "帮我把明天上午的时间重新排一下，十点有个项目例会，之前我想留半小时准备材料，之后留一段不被打扰的写作时间，顺便给我一个简洁的 Markdown 模板记录会后行动项。"
+            ),
+            Line(
+                mine: false,
+                text: """
+                好的，按节奏更从容的方式为你排好了明天上午的安排：
+
+                ## 上午时间安排
+
+                | 时段 | 事项 | 备注 |
+                | --- | --- | --- |
+                | 09:30 – 10:00 | 准备例会材料 | 核对本周核心指标 |
+                | 10:00 – 10:45 | 项目例会 | 记录关键拍板结论 |
+                | 11:00 – 12:30 | 专注写作 | 手机静音，不回消息 |
+
+                > 建议在例会结束后留出 15 分钟缓冲，喝杯水、把刚敲定的结论写进模板，再进入专注写作。
+
+                ### 轻量会后记录模板
+
+                - **本周结论**：一句话写清达成了什么共识
+                - **我的下一步**：只列 3 件以内最要紧的事
+                - **需要跟进的人**：标明截止日期，避免悬而未决
+
+                如果你习惯直接存成笔记，可以用这段结构：
+
+                ```markdown
+                # 2026-12-14 项目例会
+                1. 核心决策：保留单主舞台设计，优化切网体验
+                2. 待办：完成真机手感验证（周三前）
+                ```
+
+                需要我再根据下午的日程帮你预留一段整理收尾的时间吗？
+                """
+            ),
+            Line(
+                mine: true,
+                text: "不用了，这样很清晰。把专注写作改成 11:00 – 12:15 就行。"
+            ),
+            Line(
+                mine: false,
+                text: "已记下，专注写作调整为 **11:00 – 12:15**。明天开始前有变动随时告诉我。"
+            ),
+            Line(
+                mine: true,
+                text: "顺便帮我拟一句明天开场同步进展的话，克制一点，不要太官方。"
+            ),
+            Line(
+                mine: false,
+                text: "可以直接这样开场：\n\n> 「这周主舞台的交互骨架和离线恢复流程已经跑通，今天我们重点对齐阅读节奏和最后几个边角手感，确认完就能进真机验收。」\n\n简短、有推进感，也方便大家直接进入讨论。"
+            )
+        ]
+    }
+
+    static var sampleChannelChatLines: [Line] {
+        [
+            Line(
+                mine: true,
+                text: "周二下午两点半羽田落地，住虎之门附近。帮我把当晚和周三上午的节奏顺一下，周三下午三点在涩谷有场 90 分钟会。"
+            ),
+            Line(
+                mine: false,
+                text: """
+                按羽田落地到入住的真实通勤节奏，帮你把这两天排成最省力的一版：
+
+                ## 周二（抵达日）
+
+                - **14:30 – 15:40** 羽田入境 + 东京单轨转银座线直达虎之门（行李轻装可直接走）
+                - **16:00 – 17:30** 酒店放包、洗漱与短暂放空，避免落地就塞满安排
+                - **18:30** 步行去新桥/虎之门横丁简单吃一顿，早点休息倒状态
+
+                ## 周三（核心工作日）
+
+                | 时段 | 安排 | 说明 |
+                | --- | --- | --- |
+                | 09:00 – 11:30 | 上午专注 | 收尾汇报稿 |
+                | 12:00 – 13:30 | 午餐休整 | 步行圈内解决 |
+                | 14:15 – 14:45 | 银座线直达 | 提前 15 分钟 |
+                | 15:00 – 16:30 | 涩谷项目会 | 90 分钟对齐 |
+
+                > 轻装提醒：东京这周夜间降温，带一件可折叠防风外套即可，不用带厚大衣；转换插头日标两脚与国内通用，只带一根高功率 C-to-C 线就够了。
+                """
+            ),
+            Line(
+                mine: true,
+                text: "很顺手，顺便帮我记一下周四上午留给青山那家书店和团队午饭。"
+            ),
+            Line(
+                mine: false,
+                text: "已记在**东京出差**这条线里：周四上午留给青山书店，中午衔接团队午饭。需要我按步行顺路帮你筛两家安静的午餐小馆吗？"
+            )
+        ]
+    }
+
+    // MARK: - v1.0.0 & v1.1.0 Acceptance Preview Fixtures (Strictly In-Memory)
+
+    static var sampleHealthDigest: HealthDigest {
+        HealthDigest(
+            sleepHours: 7.4,
+            todaySteps: 6840,
+            activeKilocalories: 420,
+            restingHeartRate: 59,
+            updatedAt: Date()
+        )
+    }
+
+    static var sampleTodayHealthSnapshot: TodayBriefSnapshot {
+        let base = sampleTodayBriefSnapshot
+        return TodayBriefSnapshot(
+            todayEvents: base.todayEvents,
+            tomorrowEvents: base.tomorrowEvents,
+            pendingReminders: base.pendingReminders,
+            health: sampleHealthDigest,
+            updatedAt: base.updatedAt
+        )
+    }
+
+    static var sampleTodayBriefSnapshot: TodayBriefSnapshot {
+        let cal = Calendar.current
+        let now = Date()
+        let startOfToday = cal.startOfDay(for: now)
+        let startOfTomorrow = cal.date(byAdding: .day, value: 1, to: startOfToday)
+            ?? startOfToday.addingTimeInterval(86_400)
+
+        func todayAt(_ hour: Int, _ minute: Int) -> Date {
+            cal.date(bySettingHour: hour, minute: minute, second: 0, of: startOfToday) ?? now
+        }
+        func tomorrowAt(_ hour: Int, _ minute: Int) -> Date {
+            cal.date(bySettingHour: hour, minute: minute, second: 0, of: startOfTomorrow) ?? startOfTomorrow
+        }
+
+        let defaultAfternoon = todayAt(15, 0)
+        let afternoonStart: Date
+        let afternoonEnd: Date
+        if defaultAfternoon > now {
+            afternoonStart = defaultAfternoon
+            afternoonEnd = todayAt(16, 0)
+        } else if let candidate = cal.date(byAdding: .minute, value: 45, to: now),
+                  cal.isDateInToday(candidate) {
+            let comps = cal.dateComponents([.hour, .minute], from: candidate)
+            let roundedMin = ((comps.minute ?? 0) / 15) * 15
+            let snapped = todayAt(comps.hour ?? 20, roundedMin)
+            afternoonStart = snapped > now ? snapped : candidate
+            afternoonEnd = min(
+                afternoonStart.addingTimeInterval(45 * 60),
+                startOfTomorrow.addingTimeInterval(-60)
+            )
+        } else {
+            afternoonStart = defaultAfternoon
+            afternoonEnd = todayAt(16, 0)
+        }
+
+        return TodayBriefSnapshot(
+            todayEvents: [
+                CalendarEventDigest(
+                    id: "preview-ev-1",
+                    title: "产品与设计节奏评审",
+                    startDate: todayAt(10, 0),
+                    endDate: todayAt(10, 45)
+                ),
+                CalendarEventDigest(
+                    id: "preview-ev-2",
+                    title: "Ultron 1.0 真机手感核对",
+                    startDate: afternoonStart,
+                    endDate: afternoonEnd
+                )
+            ],
+            tomorrowEvents: [
+                CalendarEventDigest(
+                    id: "preview-ev-3",
+                    title: "周度复盘与下周排期",
+                    startDate: tomorrowAt(9, 30),
+                    endDate: tomorrowAt(10, 30)
+                )
+            ],
+            pendingReminders: [
+                ReminderDigest(
+                    id: "preview-rem-1",
+                    title: "核对重签 IPA 校验与版本说明",
+                    dueDate: todayAt(18, 0),
+                    isHighPriority: true
+                ),
+                ReminderDigest(
+                    id: "preview-rem-2",
+                    title: "整理东京差旅轻装清单",
+                    dueDate: tomorrowAt(12, 0),
+                    isHighPriority: false
+                ),
+                ReminderDigest(
+                    id: "preview-rem-3",
+                    title: "预约下周牙科复查",
+                    dueDate: nil,
+                    isHighPriority: false
+                )
+            ],
+            updatedAt: now
+        )
+    }
+
+    static var sampleMemoryEntries: [MemoryEntry] {
+        let now = Date()
+        return [
+            MemoryEntry(
+                category: .style,
+                text: "回复先给核心结论，再按要点展开，保持克制简洁，少用感叹号。",
+                enabled: true,
+                updatedAt: now.addingTimeInterval(-3600)
+            ),
+            MemoryEntry(
+                category: .schedule,
+                text: "工作日 09:00–11:30 优先保留为不被打扰的深度写作与编码时段。",
+                enabled: true,
+                updatedAt: now.addingTimeInterval(-7200)
+            ),
+            MemoryEntry(
+                category: .work,
+                text: "平时同时维护 SwiftUI 私人助理客户端与私网服务端，重视真机手感与透明边界。",
+                enabled: true,
+                updatedAt: now.addingTimeInterval(-14400)
+            ),
+            MemoryEntry(
+                category: .life,
+                text: "手冲偏爱浅烘水洗豆，晚间 10 点后不安排高强度任务。",
+                enabled: false,
+                updatedAt: now.addingTimeInterval(-28800)
+            )
+        ]
+    }
+
+    static var sampleLineageLines: [Line] {
+        let now = Date()
+        return [
+            Line(
+                mine: true,
+                text: "帮我核对一下今天下午的空档，结合我的专注偏好给出安排建议。"
+            ),
+            Line(
+                mine: false,
+                text: "今天下午 13:30–14:50 与 16:15 之后各有完整空档。结合你偏好的深度工作节奏，建议把需要连续思考的收尾核对放在 **16:15–17:30**，会前碎片时段只处理轻量清单。",
+                steps: [
+                    ActivityStep(
+                        id: "preview-step-1",
+                        title: "整理本机日程与待办摘要",
+                        detail: "识别到今日 2 场日程与 3 项未完成提醒",
+                        state: .done,
+                        timestamp: now.addingTimeInterval(-180)
+                    ),
+                    ActivityStep(
+                        id: "preview-step-2",
+                        title: "核对个人作息与沟通偏好",
+                        detail: "已应用 3 条已启用偏好约束",
+                        state: .done,
+                        timestamp: now.addingTimeInterval(-176)
+                    )
+                ]
+            ),
+            Line(
+                mine: true,
+                text: "好的，顺便把 Ultron 1.0.0 的发布说明草案写入服务端的归档目录。"
+            ),
+            Line(
+                mine: false,
+                text: "发布说明草案已整理好，包含端侧日程提醒只读桥接、透明个人偏好账本、执行轨迹胶囊与结构化审批提示。在写入归档文件前，服务端触发了安全确认。",
+                steps: [
+                    ActivityStep(
+                        id: "preview-step-3",
+                        title: "生成 v1.0.0 发布说明草案",
+                        detail: "已汇总本轮端侧桥接、记忆账本与协议轨迹更新",
+                        state: .done,
+                        timestamp: now.addingTimeInterval(-28)
+                    ),
+                    ActivityStep(
+                        id: "preview-step-4",
+                        title: "写入服务端发布归档",
+                        detail: "等待 Hermes 桌面端确认文件写入权限",
+                        state: .running,
+                        timestamp: now.addingTimeInterval(-12)
+                    )
+                ]
+            )
+        ]
+    }
+
+    static var sampleApprovalNotice: ApprovalNotice {
+        ApprovalNotice(
+            kind: .approval,
+            title: "确认写入服务端发布归档",
+            detail: "Hermes 请求将 Ultron v1.0.0 发布说明写入 releases/v1.0.0.md",
+            timestamp: Date()
+        )
+    }
+
+    // MARK: - v1.2.0 Panoramic Personal Secretary Acceptance Fixtures (Strictly In-Memory)
+
+    static var samplePanoramicHealthDigest: HealthDigest {
+        HealthDigest(
+            sleepHours: 6.1,
+            todaySteps: 6840,
+            activeKilocalories: 420,
+            restingHeartRate: 61,
+            sleep7DayAverageHours: 6.4,
+            sleepDebtHours: 2.4,
+            latestHRVMs: 42,
+            hrv7DayAverageMs: 54,
+            weeklyWorkoutCount: 3,
+            weeklyWorkoutMinutes: 135,
+            mindfulMinutes7Days: 35,
+            updatedAt: Date()
+        )
+    }
+
+    static var sampleNoWatchHealthDigest: HealthDigest {
+        HealthDigest(
+            sleepHours: nil,
+            todaySteps: 5420,
+            activeKilocalories: nil,
+            restingHeartRate: nil,
+            updatedAt: Date()
+        )
+    }
+
+    static var sampleUpcomingBirthdays: [UpcomingBirthdayDigest] {
+        [
+            UpcomingBirthdayDigest(
+                id: "preview-bday-1",
+                displayName: "妈妈",
+                organization: "家人",
+                daysUntil: 2,
+                dateLabel: "农历腊月初八",
+                isLunar: true
+            ),
+            UpcomingBirthdayDigest(
+                id: "preview-bday-2",
+                displayName: "林嘉诚",
+                organization: "设计团队",
+                daysUntil: 9,
+                dateLabel: "12月22日",
+                isLunar: false
+            )
+        ]
+    }
+
+    static var sampleAmbientCity: AmbientDigest {
+        AmbientDigest(
+            cityName: "上海",
+            timeZoneLabel: "GMT+8",
+            isLowPowerMode: false
+        )
+    }
+
+    static var samplePanoramicScheduleLoad: ScheduleLoadDigest {
+        ScheduleLoadDigest(
+            meetingMinutesToday: 165,
+            backToBackCount: 1,
+            longestFreeBlockLabel: "13:30–16:00（2.5 小时）",
+            overdueReminderCount: 1
+        )
+    }
+
+    static var sampleTodayPanoramicSnapshot: TodayBriefSnapshot {
+        let cal = Calendar.current
+        let now = Date()
+        let startOfToday = cal.startOfDay(for: now)
+        let startOfTomorrow = cal.date(byAdding: .day, value: 1, to: startOfToday)
+            ?? startOfToday.addingTimeInterval(86_400)
+        let yesterday = cal.date(byAdding: .day, value: -1, to: startOfToday)
+            ?? startOfToday.addingTimeInterval(-86_400)
+
+        func todayAt(_ hour: Int, _ minute: Int) -> Date {
+            cal.date(bySettingHour: hour, minute: minute, second: 0, of: startOfToday) ?? now
+        }
+        func tomorrowAt(_ hour: Int, _ minute: Int) -> Date {
+            cal.date(bySettingHour: hour, minute: minute, second: 0, of: startOfTomorrow) ?? startOfTomorrow
+        }
+
+        return TodayBriefSnapshot(
+            todayEvents: [
+                CalendarEventDigest(
+                    id: "v12-ev-1",
+                    title: "产品与设计节奏评审",
+                    startDate: todayAt(10, 0),
+                    endDate: todayAt(11, 0)
+                ),
+                CalendarEventDigest(
+                    id: "v12-ev-2",
+                    title: "端侧隐私边界与交互走查",
+                    startDate: todayAt(11, 10),
+                    endDate: todayAt(12, 0)
+                ),
+                CalendarEventDigest(
+                    id: "v12-ev-3",
+                    title: "Ultron 1.2 真机手感核对",
+                    startDate: todayAt(16, 0),
+                    endDate: todayAt(16, 55)
+                )
+            ],
+            tomorrowEvents: [
+                CalendarEventDigest(
+                    id: "v12-ev-4",
+                    title: "周度复盘与下周排期",
+                    startDate: tomorrowAt(9, 30),
+                    endDate: tomorrowAt(10, 30)
+                )
+            ],
+            pendingReminders: [
+                ReminderDigest(
+                    id: "v12-rem-1",
+                    title: "确认家人周末聚餐地点与订座",
+                    dueDate: yesterday,
+                    isHighPriority: true
+                ),
+                ReminderDigest(
+                    id: "v12-rem-2",
+                    title: "核对 Ultron 1.2.0 个人重签与说明",
+                    dueDate: todayAt(18, 0),
+                    isHighPriority: true
+                ),
+                ReminderDigest(
+                    id: "v12-rem-3",
+                    title: "准备东京差旅轻装清单",
+                    dueDate: tomorrowAt(12, 0),
+                    isHighPriority: false
+                )
+            ],
+            health: samplePanoramicHealthDigest,
+            scheduleLoad: samplePanoramicScheduleLoad,
+            upcomingBirthdays: sampleUpcomingBirthdays,
+            ambient: sampleAmbientCity,
+            updatedAt: now
+        )
+    }
+
+    static var sampleTodayNoWatchSnapshot: TodayBriefSnapshot {
+        let base = sampleTodayPanoramicSnapshot
+        return TodayBriefSnapshot(
+            todayEvents: base.todayEvents,
+            tomorrowEvents: base.tomorrowEvents,
+            pendingReminders: base.pendingReminders,
+            health: sampleNoWatchHealthDigest,
+            scheduleLoad: samplePanoramicScheduleLoad,
+            upcomingBirthdays: [],
+            ambient: sampleAmbientCity,
+            updatedAt: base.updatedAt
+        )
+    }
+
+    static var sampleSleepSchedule: SleepSchedule {
+        SleepSchedule(
+            bedtimeMinutes: 23 * 60 + 30,
+            wakeMinutes: 7 * 60 + 30,
+            gentleReminderEnabled: true
+        )
+    }
+
+    static var samplePanoramicLifeSignals: [LifeSignal] {
+        let cal = Calendar.current
+        let startOfToday = cal.startOfDay(for: Date())
+        func todayAt(_ hour: Int, _ minute: Int) -> Date {
+            cal.date(bySettingHour: hour, minute: minute, second: 0, of: startOfToday) ?? startOfToday
+        }
+        return [
+            LifeSignal(
+                kind: .focusChanged,
+                label: "深度工作",
+                note: "系统专注模式已开启",
+                timestamp: todayAt(9, 15),
+                isLateNight: false
+            ),
+            LifeSignal(
+                kind: .wokeUp,
+                label: "关闭起床闹钟",
+                note: "自动打开今日晨报",
+                timestamp: todayAt(7, 38),
+                isLateNight: false
+            )
+        ]
+    }
+
+    static var sampleNoWatchLifeSignals: [LifeSignal] {
+        let cal = Calendar.current
+        let startOfToday = cal.startOfDay(for: Date())
+        func todayAt(_ hour: Int, _ minute: Int) -> Date {
+            cal.date(bySettingHour: hour, minute: minute, second: 0, of: startOfToday) ?? startOfToday
+        }
+        return [
+            LifeSignal(
+                kind: .focusChanged,
+                label: "专注处理",
+                note: "系统专注模式已开启",
+                timestamp: todayAt(9, 30),
+                isLateNight: false
+            ),
+            LifeSignal(
+                kind: .wokeUp,
+                label: "早晨起床",
+                note: nil,
+                timestamp: todayAt(8, 22),
+                isLateNight: false
+            ),
+            LifeSignal(
+                kind: .appOpened,
+                label: "小红书",
+                note: "快捷指令静默记录晚睡锚点",
+                timestamp: todayAt(1, 12),
+                isLateNight: true
+            )
+        ]
+    }
+
+    static var sampleVoiceTranscript: String {
+        "明天上午十点前帮我把设计评审材料过一遍，下午一点半到四点尽量别排会"
+    }
+
+    static var sampleMemoryChipLines: [Line] {
+        [
+            Line(
+                mine: true,
+                text: "以后周三下午尽量别给我排超过半小时的会，我要留时间写代码。"
+            ),
+            Line(
+                mine: false,
+                text: "好的，周三下午会优先为你守住连续的编码时段，如果有需要沟通的事项我会建议压缩在半小时以内或调整到其他半天。"
+            )
+        ]
+    }
+
+    static var sampleMemoryCandidate: MemoryCandidate {
+        MemoryCandidate(
+            category: .schedule,
+            text: "周三下午尽量不排超过半小时的会，留时间写代码"
+        )
+    }
+
+    // MARK: - v1.3.0 Acceptance Preview Fixtures (Strictly In-Memory, Zero Disk/Keychain Pollution)
+
+    static let v13DesignChannelSessionID = "demo-2"
+
+    static var sampleV13Channels: [ChannelProfile] {
+        let now = Date()
+        return [
+            ChannelProfile(
+                id: primarySessionID,
+                name: "全部",
+                icon: "sparkles",
+                tint: .vermilion,
+                note: "日常随手问询、日程整理与灵感速记",
+                isPrimary: true,
+                updatedAt: now.addingTimeInterval(-6 * 60)
+            ),
+            ChannelProfile(
+                id: "demo-1",
+                name: "东京出差",
+                icon: "airplane",
+                tint: .slate,
+                note: "周二至周五东京差旅安排，优先给出高效交通路线与轻装建议",
+                isPrimary: false,
+                updatedAt: now.addingTimeInterval(-14 * 60)
+            ),
+            ChannelProfile(
+                id: v13DesignChannelSessionID,
+                name: "设计系统",
+                icon: "paintbrush",
+                tint: .blush,
+                note: "纸面质感、Liquid Glass 克制原则与动效手感沉淀",
+                isPrimary: false,
+                updatedAt: now.addingTimeInterval(-2 * 60)
+            ),
+            ChannelProfile(
+                id: "demo-3",
+                name: "私网笔记",
+                icon: "network",
+                tint: .jade,
+                note: "HTTPS + mTLS 直连与 Tailscale 中继排查记录",
+                isPrimary: false,
+                updatedAt: now.addingTimeInterval(-26 * 60)
+            )
+        ]
+    }
+
+    static var sampleV13CollapsedChatLines: [Line] {
+        let morningPrompt = """
+        请结合我本机脱敏的全景近况，帮我整理一份简洁克制的「今日晨报」。请先用一句话判断今天整体的精力与节奏，再挑出今天最要紧的 2–3 件事与可用来深度工作的空档。
+
+        [本机脱敏全景上下文]
+        今日日程：10:00–11:00 产品与设计节奏评审；16:00–16:55 Ultron 1.3 真机手感核对
+        待办提醒：核对 1.3.0 发布说明（今日 18:00 · 高优）
+        身体恢复：昨夜睡眠 7.4 小时，步数 6,840
+
+        [我的个人偏好]
+        - [沟通风格] 回复先给核心结论，再按要点展开，保持克制简洁。
+        """
+
+        let manualContextPrompt = """
+        结合下午空档和我的专注习惯，帮我重新排一下 13:30 之后的走查顺序。
+
+        [本机脱敏全景上下文]
+        今日空档：13:30–16:00（2.5 小时完整窗口）
+        高优待办：核对 1.3.0 个人重签与验收截图
+
+        [我的个人偏好]
+        - [作息与日程] 深度编码与评审准备优先安排在连续 90 分钟以上的整块时段。
+        [请遵守以下规则]
+        - 周末不要安排工作与日程
+        """
+
+        let quotedReplyPrompt = """
+        [引用消息]
+        > 13:30–15:10 留给主舞台交互收口，15:20 再开始整理评审要点。
+
+        好，就按这个节奏来，顺便帮我拟一句克制的评审开场。
+        """
+
+        return [
+            Line(mine: true, text: morningPrompt),
+            Line(
+                mine: false,
+                text: "今天上午节奏紧凑但下午完整：**13:30–15:10 留给主舞台交互收口，15:20 再开始整理评审要点。**"
+            ),
+            Line(mine: true, text: manualContextPrompt),
+            Line(mine: true, text: quotedReplyPrompt),
+            Line(
+                mine: false,
+                text: "已按你的节奏排顺，评审开场可以直接说：「1.3.0 的双通道直连与液态玻璃微交互已经合入，今天我们重点核对真机手感与边界细节。」"
+            )
+        ]
+    }
+
+    static var sampleV13MemoryEntriesWithRules: [MemoryEntry] {
+        let now = Date()
+        return sampleMemoryEntries + [
+            MemoryEntry(
+                category: .rule,
+                text: "周末不要安排工作与日程",
+                enabled: true,
+                updatedAt: now.addingTimeInterval(-1800)
+            ),
+            MemoryEntry(
+                category: .rule,
+                text: "拒绝日程或邀约前先问我",
+                enabled: true,
+                updatedAt: now.addingTimeInterval(-5400)
+            )
+        ]
+    }
+
+    static var sampleV13MTLSConfiguration: MTLSConfiguration {
+        MTLSConfiguration(
+            mode: .directMTLS,
+            endpoint: "https://hermes.example.internal",
+            serverCertSHA256Pin: ""
+        )
+    }
+
+    static var sampleV13MTLSIdentity: MTLSIdentitySummary {
+        MTLSIdentitySummary(
+            commonName: "ultron-iphone-16",
+            sha256Prefix: "A4F9 3C81 7E2D 09B4",
+            expiresAt: Date().addingTimeInterval(240 * 86_400),
+            installedAt: Date().addingTimeInterval(-12 * 86_400)
+        )
+    }
+}
+#endif

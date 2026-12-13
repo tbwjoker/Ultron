@@ -8,55 +8,208 @@ enum NetworkProbe {
         let ok = tailscale_set_logfd(node, -1) == 0 && tailscale_set_ephemeral(node,1) == 0 && tailscale_set_hostname(node,"zhaoxi-preview") == 0
         return tailscale_close(node) == 0 && ok
     }
+    static func embeddedAsync() async -> Bool {
+        await Task.detached(priority: .utility) { embedded() }.value
+    }
 }
 @MainActor final class Gateway {
     static let root = Site.current.root
     let tail: Tailnet
     private var socket: ChatSocket?
+    private var directChannel: DirectMTLSChannel?
+    private var directChannelConfig: MTLSConfiguration?
     private var sessionID: String?
     private var authority = false
     private var count = 0
     private(set) var deltaCount = 0
     private var memory: Credentials?
     private var deadline: Task<Void,Never>?
+    private var refreshTask: Task<String, Error>?
+    private var refreshSequence = 0
+    private var credentialGeneration = 0
+    private var lastSocketActivity: ContinuousClock.Instant?
+    private(set) var lastDiagnosticNote: String?
     private(set) var selected:String?
     private var running=false
     private var openings=[String:String]()
     #if SESSION_TEST
     var fixtureRead: ((String)throws->Object)?
     var fixture: (() -> ChatSocket)?
+    var fixtureHTTP: ((_ path: String, _ body: String, _ bearer: String, _ ticket: String) async throws -> Data)?
+    var fixtureCredentials: Credentials? {
+        get { memory }
+        set {
+            credentialGeneration += 1
+            refreshTask?.cancel()
+            refreshTask = nil
+            memory = newValue
+            selected = newValue?.lastSession
+        }
+    }
+    var idleProbeThreshold: Duration = .seconds(20)
+    #else
+    private let idleProbeThreshold: Duration = .seconds(20)
     #endif
+    private static let diagnosticFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+    private func recordDiagnostic(_ stage: String) {
+        let stamp = Self.diagnosticFormatter.string(from: Date())
+        lastDiagnosticNote = "\(stamp) · \(stage)"
+    }
+    private static func errorCode(_ error: Error) -> String {
+        switch error {
+        case GateError.unavailable: return "unavailable"
+        case GateError.denied: return "denied"
+        case GateError.tailnetNeedsLogin: return "tailnet_login"
+        case GateError.mtlsNotConfigured: return "mtls_unconfigured"
+        case GateError.invalid: return "invalid"
+        case GateError.cancelled: return "cancelled"
+        default: return "error"
+        }
+    }
+    var transportMode: TransportRouteMode { MTLSConfigStore.currentMode }
+    var hasCredentials: Bool { memory != nil }
+    private func resolvedDirectChannel() throws -> DirectMTLSChannel {
+        let cfg = MTLSConfigStore.load()
+        if let existing = directChannel, directChannelConfig == cfg, MTLSIdentityVault.hasIdentity() {
+            return existing
+        }
+        resetDirectChannel()
+        let created = try DirectMTLSChannel(configuration: cfg)
+        directChannel = created
+        directChannelConfig = cfg
+        return created
+    }
+    private func resetDirectChannel() {
+        directChannel?.invalidate()
+        directChannel = nil
+        directChannelConfig = nil
+    }
+    /// Closes active sockets and reloads the transport layer after a route/certificate change.
+    /// Stops Tailscale completely when switching to `.directMTLS`.
+    func reloadTransport(stopTailnetIfDirect: Bool = true) async {
+        close()
+        resetDirectChannel()
+        if transportMode == .directMTLS {
+            if stopTailnetIfDirect {
+                _ = await tail.stop()
+            }
+            recordDiagnostic("transport.direct_mtls")
+        } else {
+            await tail.resetTransport()
+            recordDiagnostic("transport.tailscale")
+        }
+    }
+    /// Probes the currently saved direct mTLS endpoint & certificate (even before switching active mode).
+    func probeDirectMTLS() async throws -> Int {
+        let probe = try DirectMTLSChannel(configuration: MTLSConfigStore.load())
+        defer { probe.invalidate() }
+        do {
+            let latency = try await probe.probeLatencyMs()
+            recordDiagnostic("mtls.probe.ok")
+            return latency
+        } catch {
+            recordDiagnostic("mtls.probe.\(Self.errorCode(error))")
+            throw error
+        }
+    }
+    private func loadStoredCredentials() -> Credentials? {
+        if let memory { return memory }
+        #if SESSION_TEST
+        if fixtureHTTP != nil || fixture != nil || fixtureRead != nil { return nil }
+        #endif
+        return Vault.read()
+    }
+    private func canAttemptSilentRefresh() -> Bool {
+        guard let v = loadStoredCredentials() else { return false }
+        return !v.refresh_token.isEmpty
+    }
     init(tail:Tailnet) {
         self.tail=tail
         #if !SESSION_TEST
-        selected=Vault.read()?.lastSession
+        if let creds=Vault.read() {
+            memory=creds
+            selected=creds.lastSession
+        }
         #endif
     }
-    private func post(_ path:String, _ body:[String:String], bearer:String? = nil) async throws -> Data {
-        let c=try await tail.channel()
+    private func post(
+        _ path:String,
+        _ body:[String:String],
+        bearer:String? = nil,
+        channel:Channel? = nil,
+        direct: DirectMTLSChannel? = nil
+    ) async throws -> Data {
         let json=String(decoding:try JSONEncoder().encode(body),as:UTF8.self)
-        return try await c.call(path,body:json,bearer:bearer ?? "")
+        #if SESSION_TEST
+        if let fixtureHTTP {
+            return try await fixtureHTTP(path, json, bearer ?? "", "")
+        }
+        #endif
+        if let direct {
+            return try await direct.call(path, body: json, bearer: bearer ?? "")
+        }
+        if transportMode == .directMTLS {
+            let activeDirect = try resolvedDirectChannel()
+            return try await activeDirect.call(path, body: json, bearer: bearer ?? "")
+        }
+        let c: Channel
+        if let channel { c = channel } else { c = try await tail.channel() }
+        do {
+            return try await c.call(path,body:json,bearer:bearer ?? "")
+        } catch GateError.unavailable {
+            await tail.invalidateReadyCache()
+            throw GateError.unavailable
+        }
     }
     private func store(_ data:Data) throws {
         var v = try JSONDecoder().decode(Credentials.self,from:data)
         guard v.provider == "self-hosted", !v.access_token.isEmpty, !v.refresh_token.isEmpty else { throw GateError.invalid }
         v.lastSession=selected
+        #if SESSION_TEST
+        if fixtureHTTP == nil {
+            try Vault.save(v)
+        }
+        #else
         try Vault.save(v)
+        #endif
         memory = v
     }
     func login() async throws {
+        if transportMode == .directMTLS {
+            let direct = try resolvedDirectChannel()
+            _ = try await direct.probeLatencyMs()
+            let login = Login()
+            let verifier = PKCE.random()
+            let code = try await login.authorize(verifier: verifier)
+            credentialGeneration += 1
+            refreshTask?.cancel()
+            refreshTask = nil
+            try store(await post("/auth/native/token", ["code": code, "code_verifier": verifier], channel: nil, direct: direct))
+            recordDiagnostic("auth.login.mtls_ok")
+            return
+        }
         let channel=try await tail.channel()
-        _ = try await channel.check()
+        let relayed = try await channel.check()
+        await tail.recordVerifiedRoute(viaRelay: relayed)
         let login = Login()
         let verifier = PKCE.random()
         let code = try await login.authorize(verifier:verifier)
-        try store(await post("/auth/native/token",["code":code,"code_verifier":verifier]))
+        credentialGeneration += 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        try store(await post("/auth/native/token",["code":code,"code_verifier":verifier],channel:channel))
+        recordDiagnostic("auth.login.ok")
     }
     private func select(_ id:String?) throws {
         #if SESSION_TEST
-        if fixture != nil {selected=id;return}
+        if fixture != nil || fixtureHTTP != nil {selected=id;return}
         #endif
-        guard var creds=memory ?? Vault.read() else {throw GateError.denied}
+        guard var creds=loadStoredCredentials() else {throw GateError.denied}
         creds.lastSession=id
         try Vault.save(creds)
         memory=creds
@@ -67,15 +220,30 @@ enum NetworkProbe {
         close()
     }
     func forget() -> Bool {
+        credentialGeneration += 1
+        refreshTask?.cancel()
+        refreshTask = nil
         close()
         openings.removeAll()
         selected=nil
         memory = nil
+        recordDiagnostic("auth.forget")
         return Vault.remove()
     }
     private var streaming=false
     private var grace:Task<Void,Never>?
     func networkChangedDuringOperation() {
+        if transportMode == .directMTLS {
+            if streaming {
+                directChannel?.detachForNetworkChange()
+                directChannel = nil
+                directChannelConfig = nil
+            } else {
+                resetDirectChannel()
+            }
+        } else {
+            Task { await tail.resetTransport() }
+        }
         guard streaming, grace == nil else {return}
         grace=Task { [weak self] in
             do {try await Task.sleep(for:.seconds(5))} catch {return}
@@ -91,15 +259,27 @@ enum NetworkProbe {
     func stillConnected() async -> Bool {
         guard !streaming,!running,sessionID != nil,let ws=socket,ws.running else {return false}
         #if !SESSION_TEST
-        guard let v=memory ?? Vault.read(),v.expires_at > Date().timeIntervalSince1970+60 else {return false}
+        guard let v=loadStoredCredentials(),v.expires_at > Date().timeIntervalSince1970+60 else {return false}
         #endif
         timeout(2)
         defer {deadline?.cancel()}
         do {
             let params:Object=authority ? ["scope":"stored","limit":1,"picker":true] : ["limit":1]
             _=try Conversation.list(await request(ws,"session.list",params))
-            return socket != nil
-        } catch {close();return false}
+            if socket != nil {
+                lastSocketActivity = ContinuousClock().now
+                return true
+            }
+            return false
+        } catch {
+            close()
+            if transportMode == .directMTLS {
+                resetDirectChannel()
+            } else {
+                await tail.invalidateReadyCache()
+            }
+            return false
+        }
     }
     func close() {
         clearGrace()
@@ -108,11 +288,13 @@ enum NetworkProbe {
         socket = nil
         sessionID = nil
         running=false
+        lastSocketActivity = nil
     }
     typealias Object = [String:Any]
     private func read(_ ws:ChatSocket) async throws -> Object {
         let data = try await ws.read()
         guard let frame = try JSONSerialization.jsonObject(with:data) as? Object else { throw GateError.invalid }
+        lastSocketActivity = ContinuousClock().now
         return frame
     }
     private func rpc(_ ws:ChatSocket,_ method:String,_ params:Object) async throws -> Int {
@@ -121,36 +303,264 @@ enum NetworkProbe {
         let body:Object = ["id":id,"jsonrpc":"2.0","method":method,"params":params]
         let bytes = try JSONSerialization.data(withJSONObject:body)
         try await ws.send(String(decoding:bytes,as:UTF8.self))
+        lastSocketActivity = ContinuousClock().now
         return id
     }
     private func dial() async throws -> ChatSocket {
         #if SESSION_TEST
         if let fixture {return fixture()}
         #endif
-        let token=try await accessToken()
-        let data = try await post("/api/auth/ws-ticket",[:],bearer:token)
-        guard let ticket = (try JSONSerialization.jsonObject(with:data) as? Object)?["ticket"] as? String, !ticket.isEmpty else { throw GateError.invalid }
-        let c=try await tail.channel()
-        let reply=try await c.call("/api/ws",bearer:token,ticket:ticket)
-        guard let id=Int32(String(decoding:reply,as:UTF8.self)),id>0 else {throw GateError.invalid}
-        return .tunnel(c,id)
-    }
-    private func accessToken() async throws -> String {
-        guard let v = memory ?? Vault.read() else { throw GateError.denied }
-        if v.expires_at < Date().timeIntervalSince1970+60 {
-            try store(await post("/auth/native/refresh",["provider":"self-hosted","refresh_token":v.refresh_token]))
+        guard loadStoredCredentials() != nil else { throw GateError.denied }
+        #if SESSION_TEST
+        if fixtureHTTP != nil {
+            do {
+                return try await dialWithAutoRefresh(on: nil, direct: nil)
+            } catch GateError.unavailable {
+                await tail.invalidateReadyCache()
+                recordDiagnostic("dial.unavailable")
+                throw GateError.unavailable
+            } catch GateError.denied {
+                recordDiagnostic("dial.denied")
+                throw GateError.denied
+            }
         }
-        return (memory ?? v).access_token
+        #endif
+
+        if transportMode == .directMTLS {
+            do {
+                let direct = try resolvedDirectChannel()
+                return try await dialWithAutoRefresh(on: nil, direct: direct)
+            } catch GateError.mtlsNotConfigured {
+                recordDiagnostic("dial.mtls_unconfigured")
+                throw GateError.mtlsNotConfigured
+            } catch GateError.unavailable {
+                resetDirectChannel()
+                recordDiagnostic("dial.unavailable")
+                throw GateError.unavailable
+            } catch GateError.denied {
+                recordDiagnostic("dial.denied")
+                throw GateError.denied
+            }
+        }
+
+        let c = try await tail.channel()
+        do {
+            return try await dialWithAutoRefresh(on: c, direct: nil)
+        } catch GateError.unavailable {
+            await tail.invalidateReadyCache()
+            recordDiagnostic("dial.unavailable")
+            throw GateError.unavailable
+        } catch GateError.tailnetNeedsLogin {
+            recordDiagnostic("dial.tailnet_login")
+            throw GateError.tailnetNeedsLogin
+        } catch GateError.denied {
+            recordDiagnostic("dial.denied")
+            throw GateError.denied
+        }
     }
+    private func dialWithAutoRefresh(on c: Channel?, direct: DirectMTLSChannel? = nil) async throws -> ChatSocket {
+        var token = try await accessToken(channel: c, direct: direct)
+        for attempt in 0..<2 {
+            do {
+                let data = try await post("/api/auth/ws-ticket", [:], bearer: token, channel: c, direct: direct)
+                guard let ticket = (try JSONSerialization.jsonObject(with: data) as? Object)?["ticket"] as? String,
+                      !ticket.isEmpty else { throw GateError.invalid }
+                if let direct {
+                    let ws = try await direct.openWebSocket(bearer: token, ticket: ticket)
+                    recordDiagnostic("dial.mtls_ok")
+                    return .direct(ws)
+                }
+                let reply: Data
+                let tunnelChannel: Channel
+                #if SESSION_TEST
+                if let fixtureHTTP {
+                    reply = try await fixtureHTTP("/api/ws", "", token, ticket)
+                    tunnelChannel = c ?? Channel(node: -1)
+                } else if let c {
+                    reply = try await c.call("/api/ws", bearer: token, ticket: ticket)
+                    tunnelChannel = c
+                } else {
+                    throw GateError.unavailable
+                }
+                #else
+                guard let c else { throw GateError.unavailable }
+                reply = try await c.call("/api/ws", bearer: token, ticket: ticket)
+                tunnelChannel = c
+                #endif
+                guard let id = Int32(String(decoding: reply, as: UTF8.self)), id > 0 else {
+                    throw GateError.invalid
+                }
+                recordDiagnostic("dial.ok")
+                return .tunnel(tunnelChannel, id)
+            } catch GateError.denied where attempt == 0 && canAttemptSilentRefresh() {
+                recordDiagnostic("dial.401_retry")
+                token = try await accessToken(channel: c, direct: direct, forceRefresh: true, replacing: token)
+            }
+        }
+        throw GateError.denied
+    }
+    private func accessToken(
+        channel: Channel? = nil,
+        direct: DirectMTLSChannel? = nil,
+        forceRefresh: Bool = false,
+        replacing failedToken: String? = nil,
+        leadTime: TimeInterval = 300
+    ) async throws -> String {
+        if let existing = refreshTask {
+            return try await existing.value
+        }
+        guard let v = loadStoredCredentials() else { throw GateError.denied }
+        let now = Date().timeIntervalSince1970
+        if forceRefresh {
+            if let failedToken, v.access_token != failedToken, v.expires_at >= now + leadTime {
+                return v.access_token
+            }
+        } else if v.expires_at >= now + leadTime {
+            return v.access_token
+        }
+        guard !v.refresh_token.isEmpty else { throw GateError.denied }
+        let id = refreshSequence + 1
+        refreshSequence = id
+        let gen = credentialGeneration
+        let refreshToken = v.refresh_token
+        let task = Task<String, Error> { @MainActor [weak self] in
+            guard let self else { throw GateError.cancelled }
+            defer {
+                if self.refreshSequence == id {
+                    self.refreshTask = nil
+                }
+            }
+            do {
+                let data = try await self.post(
+                    "/auth/native/refresh",
+                    ["provider": "self-hosted", "refresh_token": refreshToken],
+                    channel: channel,
+                    direct: direct
+                )
+                guard self.credentialGeneration == gen else { throw GateError.cancelled }
+                try self.store(data)
+                guard let updated = self.memory else { throw GateError.invalid }
+                self.recordDiagnostic("auth.refresh.ok")
+                return updated.access_token
+            } catch {
+                self.recordDiagnostic("auth.refresh.\(Self.errorCode(error))")
+                throw error
+            }
+        }
+        refreshTask = task
+        return try await task.value
+    }
+    /// Silently refreshes the access token if it expires within 10 minutes (or is already expired).
+    /// Shares the single-flight refresh lock; never throws and never clears stored credentials.
+    func ensureFreshTokenSilently() async {
+        guard let v = loadStoredCredentials(), !v.refresh_token.isEmpty else { return }
+        let remaining = v.expires_at - Date().timeIntervalSince1970
+        guard remaining < 600 else { return }
+        do {
+            _ = try await accessToken(channel: nil, forceRefresh: false, leadTime: 600)
+        } catch {
+            recordDiagnostic("auth.prewarm.\(Self.errorCode(error))")
+        }
+    }
+    #if SESSION_TEST
+    func testAccessToken(forceRefresh: Bool = false) async throws -> String {
+        try await accessToken(channel: nil, forceRefresh: forceRefresh)
+    }
+    func testDialStreamID() async throws -> Int32 {
+        let ws = try await dial()
+        switch ws {
+        case .tunnel(_, let id): return id
+        case .direct: return -2
+        case .test: return 0
+        }
+    }
+    func testMarkSocketIdle(secondsAgo: Int) {
+        lastSocketActivity = ContinuousClock().now - .seconds(secondsAgo)
+    }
+    #endif
     private func privateRead(_ path:String) async throws -> Object {
         #if SESSION_TEST
         if let fixtureRead {return try fixtureRead(path)}
         #endif
-        let token=try await accessToken()
-        let channel=try await tail.channel()
-        let bytes=try await channel.call(path,bearer:token)
-        guard let result=try JSONSerialization.jsonObject(with:bytes) as? Object else {throw GateError.invalid}
-        return result
+        guard loadStoredCredentials() != nil else { throw GateError.denied }
+        #if SESSION_TEST
+        if fixtureHTTP != nil {
+            do {
+                return try await privateReadWithAutoRefresh(path, on: nil, direct: nil)
+            } catch GateError.unavailable {
+                await tail.invalidateReadyCache()
+                recordDiagnostic("read.unavailable")
+                throw GateError.unavailable
+            } catch GateError.denied {
+                recordDiagnostic("read.denied")
+                throw GateError.denied
+            }
+        }
+        #endif
+
+        if transportMode == .directMTLS {
+            do {
+                let direct = try resolvedDirectChannel()
+                return try await privateReadWithAutoRefresh(path, on: nil, direct: direct)
+            } catch GateError.mtlsNotConfigured {
+                recordDiagnostic("read.mtls_unconfigured")
+                throw GateError.mtlsNotConfigured
+            } catch GateError.unavailable {
+                resetDirectChannel()
+                recordDiagnostic("read.unavailable")
+                throw GateError.unavailable
+            } catch GateError.denied {
+                recordDiagnostic("read.denied")
+                throw GateError.denied
+            }
+        }
+
+        let channel = try await tail.channel()
+        do {
+            return try await privateReadWithAutoRefresh(path, on: channel, direct: nil)
+        } catch GateError.unavailable {
+            await tail.invalidateReadyCache()
+            recordDiagnostic("read.unavailable")
+            throw GateError.unavailable
+        } catch GateError.tailnetNeedsLogin {
+            recordDiagnostic("read.tailnet_login")
+            throw GateError.tailnetNeedsLogin
+        } catch GateError.denied {
+            recordDiagnostic("read.denied")
+            throw GateError.denied
+        }
+    }
+    private func privateReadWithAutoRefresh(_ path: String, on channel: Channel?, direct: DirectMTLSChannel? = nil) async throws -> Object {
+        var token = try await accessToken(channel: channel, direct: direct)
+        for attempt in 0..<2 {
+            do {
+                let bytes: Data
+                if let direct {
+                    bytes = try await direct.call(path, bearer: token)
+                } else {
+                    #if SESSION_TEST
+                    if let fixtureHTTP {
+                        bytes = try await fixtureHTTP(path, "", token, "")
+                    } else if let channel {
+                        bytes = try await channel.call(path, bearer: token)
+                    } else {
+                        throw GateError.unavailable
+                    }
+                    #else
+                    guard let channel else { throw GateError.unavailable }
+                    bytes = try await channel.call(path, bearer: token)
+                    #endif
+                }
+                guard let result = try JSONSerialization.jsonObject(with: bytes) as? Object else {
+                    throw GateError.invalid
+                }
+                return result
+            } catch GateError.denied where attempt == 0 && canAttemptSilentRefresh() {
+                recordDiagnostic("read.401_retry")
+                token = try await accessToken(channel: channel, direct: direct, forceRefresh: true, replacing: token)
+            }
+        }
+        throw GateError.denied
     }
     func setArchived(_ id:String,_ archived:Bool) async throws {
         timeout(35)
@@ -176,7 +586,10 @@ enum NetworkProbe {
         } catch {close();throw error}
     }
     private func open() async throws -> ChatSocket {
-        if let socket,socket.running {return socket}
+        if let socket {
+            if socket.running { return socket }
+            close()
+        }
         let ws=try await dial()
         socket = ws
         while true {
@@ -185,6 +598,7 @@ enum NetworkProbe {
             authority = (event["payload"] as? Object)?["session_authority"] as? Bool == true
             break
         }
+        lastSocketActivity = ContinuousClock().now
         return ws
     }
     private func request(_ ws:ChatSocket,_ method:String,_ params:Object) async throws -> Object {
@@ -230,51 +644,127 @@ enum NetworkProbe {
             self?.close()
         }
     }
+    private func isSocketIdle(now: ContinuousClock.Instant = ContinuousClock().now) -> Bool {
+        guard let last = lastSocketActivity else { return true }
+        return last.duration(to: now) > idleProbeThreshold
+    }
+    private func fetchActiveList() async throws -> [Conversation] {
+        let ws=try await open()
+        let params:Object=authority ? ["scope":"stored","limit":100,"picker":true] : ["limit":100]
+        var rows=try Conversation.list(await request(ws,"session.list",params))
+        if authority {
+            // An attached conversation can disappear from stored until its last viewer closes.
+            let live=try Conversation.list(await request(ws,"session.list",["scope":"live","limit":100,"picker":true]))
+            var seen=Set<String>()
+            rows=(live+rows).filter {seen.insert($0.id).inserted}
+                .sorted {($0.date ?? .distantPast) > ($1.date ?? .distantPast)}
+            rows=Array(rows.prefix(100))
+        }
+        var remaining=8
+        for index in rows.indices where rows[index].opening==nil {
+            let id=rows[index].id
+            rows[index].opening=openings[id]
+            guard authority,remaining>0,rows[index].title==nil,rows[index].opening==nil else {continue}
+            remaining-=1
+            // Read only the opening rows. Never resume a conversation just to label it.
+            guard let result=try? await request(ws,"session.transcript",["session_id":id,"order":"oldest","limit":3,"inline_images":false]),
+                  let messages=result["rows"] as? [Object] else {break}
+            let first=messages.first{$0["role"] as? String=="user"}
+            rows[index].opening=Conversation.clean(first?["text"]) ?? Conversation.clean(first?["content"])
+        }
+        return rows
+    }
     func list(archived:Bool=false) async throws -> [Conversation] {
         if archived {return try await Conversation.list(privateRead("/api/ultron-trash"),archived:true)}
         timeout(30)
         defer {deadline?.cancel()}
+        let reused = (socket != nil)
         do {
-            let ws=try await open()
-            let params:Object=authority ? ["scope":"stored","limit":100,"picker":true] : ["limit":100]
-            var rows=try Conversation.list(await request(ws,"session.list",params))
-            if authority {
-                // An attached conversation can disappear from stored until its last viewer closes.
-                let live=try Conversation.list(await request(ws,"session.list",["scope":"live","limit":100,"picker":true]))
-                var seen=Set<String>()
-                rows=(live+rows).filter {seen.insert($0.id).inserted}
-                    .sorted {($0.date ?? .distantPast) > ($1.date ?? .distantPast)}
-                rows=Array(rows.prefix(100))
+            return try await fetchActiveList()
+        } catch {
+            close()
+            if reused, case GateError.unavailable = error {
+                recordDiagnostic("list.retry")
+                timeout(30)
+                do { return try await fetchActiveList() }
+                catch {
+                    close()
+                    recordDiagnostic("list.\(Self.errorCode(error))")
+                    throw error
+                }
             }
-            var remaining=8
-            for index in rows.indices where rows[index].opening==nil {
-                let id=rows[index].id
-                rows[index].opening=openings[id]
-                guard authority,remaining>0,rows[index].title==nil,rows[index].opening==nil else {continue}
-                remaining-=1
-                // Read only the opening rows. Never resume a conversation just to label it.
-                guard let result=try? await request(ws,"session.transcript",["session_id":id,"order":"oldest","limit":3,"inline_images":false]),
-                      let messages=result["rows"] as? [Object] else {break}
-                let first=messages.first{$0["role"] as? String=="user"}
-                rows[index].opening=Conversation.clean(first?["text"]) ?? Conversation.clean(first?["content"])
-            }
-            return rows
-        } catch {close();throw error}
+            recordDiagnostic("list.\(Self.errorCode(error))")
+            throw error
+        }
     }
     func resume(_ id:String) async throws -> Transcript {
-        close()
+        let reuseUnattached = (sessionID == nil && socket?.running == true)
+        if !reuseUnattached {
+            close()
+        }
         timeout(35)
         defer {deadline?.cancel()}
-        do {return try await attach(open(),stored:id)}
-        catch {close();throw error}
+        do {
+            return try await attach(open(),stored:id)
+        } catch {
+            close()
+            if reuseUnattached, case GateError.unavailable = error {
+                recordDiagnostic("resume.retry")
+                do {return try await attach(open(),stored:id)}
+                catch {
+                    close()
+                    recordDiagnostic("resume.\(Self.errorCode(error))")
+                    throw error
+                }
+            }
+            recordDiagnostic("resume.\(Self.errorCode(error))")
+            throw error
+        }
     }
-    func turn(_ text:String, update:(String)->Void) async throws {
+    private func prepareSocketForTurn() async throws -> ChatSocket {
+        if let existing = socket {
+            if !existing.running {
+                recordDiagnostic("turn.dead_reopen")
+                close()
+            } else if isSocketIdle() {
+                // Non-mutating health check before prompt.submit with a tight deadline.
+                timeout(4)
+                do {
+                    let params: Object = authority ? ["scope": "stored", "limit": 1, "picker": true] : ["limit": 1]
+                    _ = try Conversation.list(await request(existing, "session.list", params))
+                    timeout(120)
+                } catch {
+                    recordDiagnostic("turn.idle_reopen")
+                    close()
+                    timeout(120)
+                }
+            }
+        }
+        let reusedUnattached = (socket != nil && sessionID == nil)
+        var ws = try await open()
+        if sessionID == nil {
+            do {
+                _ = try await attach(ws, stored: selected)
+            } catch GateError.unavailable where reusedUnattached {
+                recordDiagnostic("turn.attach_retry")
+                close()
+                ws = try await open()
+                _ = try await attach(ws, stored: selected)
+            }
+        }
+        return ws
+    }
+    func turn(
+        _ text: String,
+        update: (String) -> Void,
+        onActivity: ((ActivityStep) -> Void)? = nil,
+        onApproval: ((ApprovalNotice) -> Void)? = nil
+    ) async throws {
         deltaCount = 0
         timeout(120)
         defer {deadline?.cancel()}
         do {
-            let ws=try await open()
-            if sessionID == nil { _=try await attach(ws,stored:selected) }
+            let ws = try await prepareSocketForTurn()
             guard !running else {throw GateError.unavailable}
             guard let sid = sessionID else { throw GateError.invalid }
             var params:Object = ["session_id":sid,"text":text]
@@ -282,15 +772,18 @@ enum NetworkProbe {
             if let key=selected,openings[key]==nil,let summary=Conversation.clean(text) {openings[key]=summary}
             streaming=true
             defer {clearGrace();streaming=false}
+            // Point of no return: never retry after prompt.submit has been written.
             let id = try await rpc(ws,"prompt.submit",params)
             var answer = ""
+            var tracker = ActivityTracker()
             while true {
                 let f = try await read(ws)
                 if f["id"] as? Int == id && f["error"] != nil { throw GateError.invalid }
                 guard f["method"] as? String == "event",let e = f["params"] as? Object,e["session_id"] as? String == sid else { continue }
                 let payload = e["payload"] as? Object
                 let fragment = payload?["text"] as? String ?? ""
-                switch e["type"] as? String {
+                let eventType = e["type"] as? String ?? ""
+                switch eventType {
                 case "message.delta":
                     guard !fragment.isEmpty else { continue }
                     clearGrace()
@@ -302,12 +795,395 @@ enum NetworkProbe {
                     guard payload?["error"] == nil || payload?["error"] is NSNull else { throw GateError.invalid }
                     guard !fragment.isEmpty || !answer.isEmpty else { throw GateError.invalid }
                     update(fragment.isEmpty ? answer : fragment)
+                    recordDiagnostic("turn.ok")
                     return
-                case "approval.request","clarify.request": throw GateError.cancelled
+                case "approval.request", "clarify.request":
+                    if let onApproval {
+                        let kind: ApprovalNotice.Kind = (eventType == "clarify.request") ? .clarify : .approval
+                        onApproval(Self.parseApprovalNotice(kind: kind, payload: payload))
+                    }
+                    throw GateError.cancelled
                 case "error": throw GateError.invalid
-                default: break
+                default:
+                    if let step = tracker.consume(type: eventType, event: e, payload: payload) {
+                        clearGrace()
+                        if let onActivity {
+                            onActivity(step)
+                            await Task.yield()
+                        }
+                    }
                 }
             }
-        } catch { close(); throw error }
+        } catch {
+            recordDiagnostic("turn.\(Self.errorCode(error))")
+            close()
+            throw error
+        }
+    }
+
+    private static let redactionPatterns: [NSRegularExpression] = [
+        #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
+        #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"#,
+        #"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"#,
+        #"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#,
+        #"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pou]_[A-Za-z0-9]{20,}|tskey-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})\b"#,
+        #"(?i)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|password|passwd|authorization|cookie)\s*[:=]\s*\S+"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    private static func sanitizeDisplayText(_ value: Any?, limit: Int) -> String? {
+        guard let raw = value as? String, limit > 0 else { return nil }
+        var text = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !text.isEmpty else { return nil }
+        for regex in redactionPatterns {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "[已隐藏]")
+        }
+        text = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !text.isEmpty, text != "[已隐藏]" else { return nil }
+        if text.count > limit {
+            return limit > 1 ? String(text.prefix(limit - 1)) + "…" : String(text.prefix(limit))
+        }
+        return text
+    }
+
+    private static func extractNestedLabel(_ value: Any?, limit: Int) -> String? {
+        if let text = sanitizeDisplayText(value, limit: limit) { return text }
+        guard let nested = value as? Object else { return nil }
+        for key in ["label", "title", "name"] {
+            if let text = sanitizeDisplayText(nested[key], limit: limit) { return text }
+        }
+        return nil
+    }
+
+    private static func parseApprovalNotice(kind: ApprovalNotice.Kind, payload: Object?) -> ApprovalNotice {
+        let titleCandidates: [String?] = [
+            sanitizeDisplayText(payload?["title"], limit: 240),
+            sanitizeDisplayText(payload?["action"], limit: 240),
+            extractNestedLabel(payload?["tool"], limit: 240),
+            sanitizeDisplayText(payload?["summary"], limit: 240),
+            sanitizeDisplayText(payload?["prompt"], limit: 240),
+            sanitizeDisplayText(payload?["message"], limit: 240)
+        ]
+        let fallbackTitle = (kind == .clarify) ? "需要补充说明" : "需要确认操作"
+        let title = titleCandidates.compactMap { $0 }.first ?? fallbackTitle
+
+        let detailCandidates: [String?] = [
+            sanitizeDisplayText(payload?["summary"], limit: 240),
+            sanitizeDisplayText(payload?["prompt"], limit: 240),
+            sanitizeDisplayText(payload?["message"], limit: 240),
+            sanitizeDisplayText(payload?["action"], limit: 240),
+            extractNestedLabel(payload?["tool"], limit: 240),
+            sanitizeDisplayText(payload?["title"], limit: 240)
+        ]
+        let detail = detailCandidates.compactMap { $0 }.first {
+            $0.caseInsensitiveCompare(title) != .orderedSame
+        }
+        return ApprovalNotice(kind: kind, title: title, detail: detail, timestamp: Date())
+    }
+
+    @MainActor private struct ActivityTracker {
+        private struct RunningEntry {
+            let id: String
+            var title: String
+            var keys: Set<String>
+        }
+
+        private static let excludedTokens = [
+            "thinking", "reasoning", "thought", "scratchpad", "chain_of_thought", "internal"
+        ]
+        private static let excludedLabels: Set<String> = [
+            "thinking", "thinking...", "thinking…",
+            "reasoning", "reasoning...", "reasoning…",
+            "thought", "internal_thought", "chain_of_thought", "scratchpad"
+        ]
+        private static let doneStatusWords: Set<String> = [
+            "done", "complete", "completed", "finish", "finished", "success", "succeeded", "ok"
+        ]
+        private static let failedStatusWords: Set<String> = [
+            "error", "fail", "failed", "failure", "cancelled", "canceled", "timeout", "denied"
+        ]
+        private static let runningStatusWords: Set<String> = [
+            "running", "started", "start", "in_progress", "pending", "working", "executing"
+        ]
+        private static let bareStateWords: Set<String> = doneStatusWords
+            .union(failedStatusWords)
+            .union(runningStatusWords)
+
+        private var titlesByID: [String: String] = [:]
+        private var prettyTitleIDs: Set<String> = []
+        private var runningEntries: [RunningEntry] = []
+        private var nextSequence = 0
+
+        mutating func consume(type rawType: String, event: Object, payload: Object?) -> ActivityStep? {
+            let type = rawType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !type.isEmpty, !Self.isExcludedEventType(type) else { return nil }
+            guard let baseState = Self.baseState(for: type) else { return nil }
+            guard !Self.isExcludedPayload(payload) else { return nil }
+
+            let state = Self.resolvedState(base: baseState, payload: payload)
+            let isStatusEvent = ["status", "progress", "agent.status", "agent.progress"].contains(type)
+            let explicitID = Self.extractID(event: event, payload: payload)
+            let parsed = Self.extractTitleInfo(payload: payload, allowMessageFallback: isStatusEvent)
+
+            if let candidate = parsed.title, Self.isExcludedLabel(candidate) { return nil }
+            if parsed.keys.contains(where: { Self.isExcludedLabel($0) }) { return nil }
+
+            let id: String
+            let title: String
+
+            if let explicitID {
+                id = explicitID
+                if let pretty = parsed.prettyTitle {
+                    title = pretty
+                    titlesByID[id] = pretty
+                    prettyTitleIDs.insert(id)
+                } else if prettyTitleIDs.contains(id), let existing = titlesByID[id] {
+                    title = existing
+                } else if let raw = parsed.title {
+                    title = raw
+                    titlesByID[id] = raw
+                } else if let existing = titlesByID[id] {
+                    title = existing
+                } else {
+                    return nil
+                }
+                if state == .running {
+                    upsertRunning(id: id, title: title, keys: parsed.keys)
+                } else {
+                    runningEntries.removeAll { $0.id == id }
+                }
+            } else if state == .running {
+                guard let rawTitle = parsed.title else { return nil }
+                if isStatusEvent, let idx = matchRunningIndex(keys: parsed.keys) {
+                    id = runningEntries[idx].id
+                    title = parsed.prettyTitle ?? runningEntries[idx].title
+                    runningEntries[idx].title = title
+                    runningEntries[idx].keys.formUnion(parsed.keys)
+                    titlesByID[id] = title
+                } else {
+                    nextSequence += 1
+                    id = "step-\(nextSequence)"
+                    title = rawTitle
+                    titlesByID[id] = title
+                    if parsed.prettyTitle != nil { prettyTitleIDs.insert(id) }
+                    upsertRunning(id: id, title: title, keys: parsed.keys)
+                }
+            } else {
+                if let idx = matchRunningIndex(keys: parsed.keys) {
+                    let matched = runningEntries.remove(at: idx)
+                    id = matched.id
+                    title = parsed.prettyTitle ?? matched.title
+                    titlesByID[id] = title
+                    if parsed.prettyTitle != nil { prettyTitleIDs.insert(id) }
+                } else if let rawTitle = parsed.title {
+                    nextSequence += 1
+                    id = "step-\(nextSequence)"
+                    title = rawTitle
+                    titlesByID[id] = title
+                    if parsed.prettyTitle != nil { prettyTitleIDs.insert(id) }
+                } else if let latest = runningEntries.popLast() {
+                    id = latest.id
+                    title = latest.title
+                } else {
+                    return nil
+                }
+            }
+
+            let detail = Self.extractDetail(payload: payload, title: title, state: state)
+            return ActivityStep(id: id, title: title, detail: detail, state: state, timestamp: Date())
+        }
+
+        private mutating func upsertRunning(id: String, title: String, keys: Set<String>) {
+            var mergedKeys = keys
+            mergedKeys.insert(title.lowercased())
+            if let idx = runningEntries.firstIndex(where: { $0.id == id }) {
+                runningEntries[idx].title = title
+                runningEntries[idx].keys.formUnion(mergedKeys)
+            } else {
+                runningEntries.append(RunningEntry(id: id, title: title, keys: mergedKeys))
+            }
+        }
+
+        private func matchRunningIndex(keys: Set<String>) -> Int? {
+            guard !keys.isEmpty else { return nil }
+            return runningEntries.lastIndex { !$0.keys.isDisjoint(with: keys) }
+        }
+
+        private static func isExcludedEventType(_ type: String) -> Bool {
+            excludedTokens.contains { type.contains($0) }
+        }
+
+        private static func isExcludedPayload(_ payload: Object?) -> Bool {
+            guard let payload else { return false }
+            for key in ["kind", "type", "phase", "stage", "category", "role"] {
+                if let value = payload[key] as? String {
+                    let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if excludedTokens.contains(where: { lower.contains($0) }) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        private static func isExcludedLabel(_ label: String) -> Bool {
+            let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return excludedLabels.contains(lower)
+        }
+
+        private static func baseState(for type: String) -> ActivityStep.State? {
+            switch type {
+            case "tool.start", "tool.call", "tool.use", "tool.started", "tool.invoke", "tool.running", "tool.progress",
+                 "tool_call", "tool_call.start",
+                 "step.start", "step.started", "step.progress",
+                 "status", "progress", "agent.status", "agent.progress",
+                 "task.start", "task.progress":
+                return .running
+            case "tool.end", "tool.result", "tool.complete", "tool.completed", "tool.done", "tool.finish", "tool.finished",
+                 "tool_call.end", "tool_call.result", "tool_call.complete",
+                 "step.end", "step.complete", "step.completed", "step.done",
+                 "task.complete", "task.done":
+                return .done
+            case "tool.error", "tool.fail", "tool.failed",
+                 "tool_call.error", "tool_call.failed",
+                 "step.error", "step.failed",
+                 "task.error", "task.failed":
+                return .failed
+            default:
+                return nil
+            }
+        }
+
+        private static func boolValue(_ value: Any?) -> Bool? {
+            if let num = value as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return num.boolValue
+            }
+            return nil
+        }
+
+        private static func resolvedState(base: ActivityStep.State, payload: Object?) -> ActivityStep.State {
+            guard let payload else { return base }
+            if boolValue(payload["is_error"]) == true || boolValue(payload["ok"]) == false || boolValue(payload["success"]) == false {
+                return .failed
+            }
+            if let err = payload["error"], !(err is NSNull) {
+                if let num = err as? NSNumber {
+                    if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                        if num.boolValue { return .failed }
+                    } else if num.intValue != 0 {
+                        return .failed
+                    }
+                } else if let s = err as? String {
+                    if !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .failed }
+                } else if let obj = err as? Object {
+                    if !obj.isEmpty { return .failed }
+                } else {
+                    return .failed
+                }
+            }
+            for key in ["state", "status"] {
+                if let raw = payload[key] as? String {
+                    let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if failedStatusWords.contains(lower) { return .failed }
+                    if base == .running && doneStatusWords.contains(lower) { return .done }
+                }
+            }
+            if base == .running && (boolValue(payload["done"]) == true || boolValue(payload["completed"]) == true) {
+                return .done
+            }
+            return base
+        }
+
+        private static func cleanID(_ value: Any?) -> String? {
+            if let s = value as? String {
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, trimmed.count <= 120 else { return nil }
+                return trimmed
+            }
+            if let num = value as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+                return num.stringValue
+            }
+            return nil
+        }
+
+        private static func extractID(event: Object, payload: Object?) -> String? {
+            if let payload {
+                for key in ["call_id", "tool_call_id", "step_id", "task_id", "id"] {
+                    if let id = cleanID(payload[key]) { return id }
+                }
+            }
+            for key in ["call_id", "tool_call_id", "step_id", "task_id"] {
+                if let id = cleanID(event[key]) { return id }
+            }
+            return nil
+        }
+
+        private static func extractTitleInfo(
+            payload: Object?,
+            allowMessageFallback: Bool
+        ) -> (prettyTitle: String?, title: String?, keys: Set<String>) {
+            guard let payload else { return (nil, nil, []) }
+            let pretty = [
+                Gateway.sanitizeDisplayText(payload["label"], limit: 80),
+                Gateway.sanitizeDisplayText(payload["title"], limit: 80)
+            ].compactMap { $0 }.first
+
+            let toolNames = [
+                Gateway.sanitizeDisplayText(payload["tool_name"], limit: 80),
+                Gateway.extractNestedLabel(payload["tool"], limit: 80),
+                Gateway.sanitizeDisplayText(payload["name"], limit: 80),
+                Gateway.sanitizeDisplayText(payload["step_name"], limit: 80),
+                Gateway.extractNestedLabel(payload["step"], limit: 80),
+                Gateway.sanitizeDisplayText(payload["action"], limit: 80)
+            ].compactMap { $0 }
+
+            let statusFallback: String? = {
+                guard let status = Gateway.sanitizeDisplayText(payload["status"], limit: 80) else { return nil }
+                return bareStateWords.contains(status.lowercased()) ? nil : status
+            }()
+
+            let messageFallback: String? = allowMessageFallback ? [
+                Gateway.sanitizeDisplayText(payload["summary"], limit: 80),
+                Gateway.sanitizeDisplayText(payload["message"], limit: 80)
+            ].compactMap { $0 }.first : nil
+
+            let resolved = pretty ?? toolNames.first ?? statusFallback ?? messageFallback
+            var keys = Set<String>()
+            if let pretty { keys.insert(pretty.lowercased()) }
+            for name in toolNames { keys.insert(name.lowercased()) }
+            if let resolved { keys.insert(resolved.lowercased()) }
+            return (pretty, resolved, keys)
+        }
+
+        private static func extractDetail(
+            payload: Object?,
+            title: String,
+            state: ActivityStep.State
+        ) -> String? {
+            guard let payload else { return nil }
+            var candidates: [String?] = [
+                Gateway.sanitizeDisplayText(payload["summary"], limit: 120),
+                Gateway.sanitizeDisplayText(payload["detail"], limit: 120),
+                Gateway.sanitizeDisplayText(payload["description"], limit: 120),
+                Gateway.sanitizeDisplayText(payload["message"], limit: 120),
+                Gateway.sanitizeDisplayText(payload["subtitle"], limit: 120),
+                Gateway.sanitizeDisplayText(payload["display"], limit: 120)
+            ]
+            if state == .failed {
+                candidates.append(Gateway.sanitizeDisplayText(payload["error_message"], limit: 120))
+                if let errStr = Gateway.sanitizeDisplayText(payload["error"], limit: 120) {
+                    candidates.append(errStr)
+                } else if let errObj = payload["error"] as? Object {
+                    candidates.append(Gateway.sanitizeDisplayText(errObj["message"], limit: 120))
+                }
+            }
+            for candidate in candidates.compactMap({ $0 }) {
+                if candidate.caseInsensitiveCompare(title) == .orderedSame { continue }
+                if bareStateWords.contains(candidate.lowercased()) { continue }
+                if isExcludedLabel(candidate) { continue }
+                return candidate
+            }
+            return nil
+        }
     }
 }

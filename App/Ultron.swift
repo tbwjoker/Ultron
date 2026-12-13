@@ -1,451 +1,8333 @@
 import SwiftUI
-
-extension Color {
-    static let vermilion = Color(red:0.77,green:0.296,blue:0.18)
-    static let jade = Color(red:0.23,green:0.43,blue:0.395)
-}
+#if os(iOS)
+import UIKit
+import SafariServices
+#endif
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
 
 struct Item: Identifiable, Codable {
     var id = UUID()
     var text: String
     var done = false
 }
-enum SectionID:String,CaseIterable {
-    case chat = "助理", day = "今天", notes = "记忆"
-    var icon:String {
-        switch self { case .chat:"bubble.left"; case .day:"checklist"; case .notes:"bookmark" }
+
+enum SyncFailure: Equatable {
+    case authExpired
+    case tailnetNeedsLogin
+    case mtlsNotConfigured
+    case invalidResponse
+    case network(String)
+    case approvalUnsupported
+}
+
+enum SyncState: Equatable {
+    case idle
+    case syncing(silent: Bool)
+    case serverRunning
+    case failed(SyncFailure)
+
+    var isSyncing: Bool {
+        if case .syncing = self { return true }
+        return false
+    }
+
+    var isSilentSyncing: Bool {
+        if case .syncing(let silent) = self { return silent }
+        return false
+    }
+
+    var isForegroundSyncing: Bool {
+        if case .syncing(let silent) = self { return !silent }
+        return false
+    }
+
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
     }
 }
+
+private enum DeliveryReceipt: Equatable {
+    case sending
+    case deliveredThinking
+    case read
+    case needsVerification
+}
+
+private enum ComposerActionState: Equatable {
+    case voice
+    case empty
+    case ready
+    case queueReady
+    case needsSync
+    case sending
+}
+
+private struct ToastNotice: Identifiable, Equatable {
+    let id = UUID()
+    let icon: String
+    let iconColor: Color
+    let text: String
+    let actionTitle: String?
+    let action: (() -> Void)?
+
+    static func == (lhs: ToastNotice, rhs: ToastNotice) -> Bool {
+        lhs.id == rhs.id
+    }
+}
+
+private struct ReplyQuoteContext: Equatable {
+    let lineID: UUID
+    let senderLabel: String
+    let previewText: String
+}
+
+private struct InAppBrowserItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct ScrollBottomMetrics: Equatable {
+    let offsetYBucket: Int
+    let distanceBucket: Int
+    let safeViewportBucket: Int
+    let isNearBottom: Bool
+    let isFarFromBottom: Bool
+    let canScroll: Bool
+}
+
+private enum MainTab: String, CaseIterable, Identifiable, Hashable {
+    case chat
+    case today
+    case memory
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .chat: return "对话"
+        case .today: return "今天"
+        case .memory: return "记忆"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .chat: return "bubble.left"
+        case .today: return "sun.horizon"
+        case .memory: return "sparkles.rectangle.stack"
+        }
+    }
+
+    var activeIcon: String {
+        switch self {
+        case .chat: return "bubble.left.fill"
+        case .today: return "sun.horizon.fill"
+        case .memory: return "sparkles.rectangle.stack.fill"
+        }
+    }
+}
+
+private struct PendingChannel: Equatable {
+    var name: String
+    var icon: String
+    var tint: ChannelTint
+    var note: String
+    var isPrimary: Bool
+}
+
+private enum ChannelEditorTarget: Identifiable {
+    case create
+    case editPending(PendingChannel)
+    case editSession(conversation: Conversation, existing: ChannelProfile?)
+
+    var id: String {
+        switch self {
+        case .create:
+            return "create"
+        case .editPending(let pending):
+            return "pending-\(pending.name)-\(pending.icon)"
+        case .editSession(let conversation, let existing):
+            return "session-\(conversation.id)-\(existing?.updatedAt.timeIntervalSince1970 ?? 0)"
+        }
+    }
+}
+
+private enum CapabilitiesSheetTarget: String, Identifiable {
+    case bridge
+    case memory
+
+    var id: String { rawValue }
+}
+
+private enum ContextChipPreviewTarget: String, Identifiable {
+    case schedule
+    case memory
+
+    var id: String { rawValue }
+}
+
 @main struct UltronApp: App {
+    @AppStorage(UltronSettingsKeys.appearance) private var appearanceMode = "system"
+
+    private var preferredColorSchemeOverride: ColorScheme? {
+        #if DEBUG
+        if PreviewScene.current != nil {
+            return nil
+        }
+        #endif
+        switch appearanceMode {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
+
     var body: some Scene {
-        WindowGroup { Home().frame(minWidth:300,minHeight:420) }
+        WindowGroup {
+            Home()
+                .preferredColorScheme(preferredColorSchemeOverride)
+                .frame(minWidth: 320, minHeight: 460)
+        }
         #if os(macOS)
-        .defaultSize(width:510,height:790)
-        .commands { CommandGroup(replacing:.newItem) {} }
+        .defaultSize(width: 560, height: 820)
+        .commands { CommandGroup(replacing: .newItem) {} }
         #endif
     }
 }
 
 @MainActor struct Home: View {
-    @Environment(\.colorScheme) var theme
-    @Environment(\.scenePhase) var phase
-    @State private var section = SectionID.chat
-    @State private var draft = ""
-    @State private var lines:[Line] = []
-    @State private var tasks:[Item] = []
-    @State private var notes:[Item] = []
-    @State private var busy = false
-    @State private var settings = false
-    @State private var live = false
-    @State private var status = ""
-    @State private var network = false
+    @Environment(\.colorScheme) private var theme
+    @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var openURL
-    private var tail:Tailnet {gateway.tail}
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @AppStorage(UltronSettingsKeys.speakReplies) private var speakReplies = false
+    @AppStorage(UltronSettingsKeys.linksMode) private var linksMode = "inApp"
+
+    @Namespace private var headerGlassNS
+    @Namespace private var dockGlassNS
+    @Namespace private var dockSegmentNS
+
+    // Primary tab & scroll-morphing bottom Liquid Glass Dock state
+    @State private var selectedTab: MainTab
+    @State private var dockCollapsedByScroll: Bool
+    @State private var dockLastOffsetY: CGFloat? = nil
+    @State private var dockDeltaAccumulator: CGFloat = 0
+    @State private var dockMorphSuppressUntil: Date = .distantPast
+    @State private var scrollPhaseActive = false
+    @State private var memoryAddTrigger = 0
+
+    // Conversation state
+    @State private var draft = ""
+    @State private var draftsBySession: [String: String] = [:]
+    @State private var lines: [Line] = []
+    @State private var lineTimestamps: [UUID: Date] = [:]
+    @State private var currentTitle: String?
+    @State private var currentSessionDate: Date?
+    @State private var switchingToSessionID: String?
+    @State private var confirmedEmpty = false
+    @State private var isSending = false
+    @State private var syncState: SyncState = .idle
+    @State private var needsSync = false
+    @State private var pendingSync = false
+    @State private var silentRetryPending = false
+    @State private var silentRetrySessionID: String?
+    @State private var lastFailedNewChatDraft: String?
+    @State private var pendingChoice: String?
+    @State private var poll: Task<Void, Never>?
+    @State private var syncTask: Task<Void, Never>?
+    @State private var syncGeneration = 0
+    @State private var probing = false
+
+    #if DEBUG
+    @State private var previewSessionID: String?
+    @State private var previewMTLSConfiguration: MTLSConfiguration?
+    @State private var previewMTLSIdentity: MTLSIdentitySummary?
+    #endif
+
+    // Channel metadata & staging state (real Hermes session ID -> lightweight local appearance)
+    @StateObject private var channels: ChannelStore
+    @State private var pendingChannel: PendingChannel?
+    @State private var channelEditorTarget: ChannelEditorTarget?
+    @State private var channelEditorInitialExpanded = false
+    @State private var channelEditorInitialFocusInstructions = false
+
+    // On-device read-only context bridge, transparent personal memory, life rhythm, voice engine, speech & 0ms snapshot cache
+    @StateObject private var contextBridge: LocalContextBridge
+    @StateObject private var memoryStore: MemoryStore
+    @StateObject private var lifeRhythm: LifeRhythmStore
+    @StateObject private var voiceEngine: VoiceCaptureEngine
+    @StateObject private var snapshotCache: SnapshotCache
+    @StateObject private var replySpeaker = ReplySpeechSpeaker()
+    @State private var attachLocalSchedule = false
+    @State private var attachPersonalMemory = false
+    @State private var capabilitiesSheet: CapabilitiesSheetTarget?
+    @State private var capabilitiesShortcutsInitialExpanded = false
+    @State private var contextPreviewTarget: ContextChipPreviewTarget?
+    @State private var isEveningUnloadMode = false
+    @State private var voiceDraftPrefix = ""
+    @State private var draftUsedVoiceCapture = false
+    @State private var pendingMemoryCandidate: MemoryCandidate?
+
+    // Truthful protocol-backed delivery/read micro-status, activity lineage, context disclosure, quote reply & PromptQueue
+    @State private var pendingUserLineID: UUID?
+    @State private var acknowledgedUserLineID: UUID?
+    @State private var expandedLineageLineIDs: Set<UUID> = []
+    @State private var expandedContextLineIDs: Set<UUID> = []
+    @State private var activeApprovalNotice: ApprovalNotice?
+    @State private var activeReplyQuote: ReplyQuoteContext?
+    @State private var queuedPrompts: [String] = []
+    @State private var queueDrainTask: Task<Void, Never>?
+    @State private var timestampRevealOffset: CGFloat = 0
+    @State private var isDraggingTimestamps = false
+    @State private var newReplyDividerBeforeLineID: UUID?
+    @State private var pendingNewReplyDividerForSessionID: String?
+    @State private var lastSeenSessionUpdatedAt: [String: Date] = [:]
+    @State private var lastSeenSessionCount: [String: Int] = [:]
+
+    // Connection & auth state
+    @State private var gateway = Gateway(tail: Tailnet())
+    @StateObject private var paths = PathObserver()
+    @State private var live = false
+    @State private var network = false
     @State private var checking = false
     @State private var waiting = false
     @State private var started = false
+    @State private var tailnetReady = false
     @State private var result = "尚未连接"
+    @State private var directMTLSLatencyMs: Int?
+    @State private var authBusy = false
+    @State private var authStatus = ""
     @State private var deltas: Int?
-    @State private var gateway = Gateway(tail:Tailnet())
-    @StateObject private var paths=PathObserver()
-    @State private var showHistory=false
-    @State private var history=[Conversation]()
-    @State private var historyError=""
-    @State private var trash=false
-    @State private var needsSync=false
-    @State private var pendingSync=false
-    @State private var poll:Task<Void,Never>?
-    @State private var editor:Item?
+
+    // History drawer & archive state
+    @State private var showHistory = false
+    @State private var drawerDragOffset: CGFloat = 0
+    @State private var drawerDragAnchorX: CGFloat = 0
+    @State private var isDraggingDrawer = false
+    @State private var drawerDragRejected = false
+    @State private var history: [Conversation] = []
+    @State private var trashHistory: [Conversation] = []
+    @State private var historyLoading = false
+    @State private var historyIsSilent = false
+    @State private var historyTask: Task<Void, Never>?
+    @State private var cleanupHistoryTask: Task<Void, Never>?
+    @State private var historyTaskGeneration = 0
+    @State private var trashLoading = false
+    @State private var historyError = ""
+    @State private var trashError = ""
+
+    // Sheets, alerts & lightweight UX feedback
+    @State private var settings = false
+    @State private var settingsInitialDestination: SettingsView.InitialDestination = .root
+    @State private var inAppBrowserItem: InAppBrowserItem?
+    @State private var confirmArchiveCurrent = false
+    @State private var toastNotice: ToastNotice?
+    @State private var toastTask: Task<Void, Never>?
+
+    // Scroll & physical micro-motion state
+    @State private var pinnedToBottom = true
+    @State private var showScrollToBottom = false
+    @State private var hasUnreadBelowBottom = false
+    @State private var scrollDebounceTask: Task<Void, Never>?
+    @State private var userDragging = false
+    @State private var programmaticScrollUntil: Date = .distantPast
+    @State private var latestScrollMetrics = ScrollBottomMetrics(
+        offsetYBucket: 0,
+        distanceBucket: 0,
+        safeViewportBucket: 0,
+        isNearBottom: true,
+        isFarFromBottom: false,
+        canScroll: false
+    )
+    @State private var homeRevealed = false
+    @State private var sendPopScale: CGFloat = 1.0
+    @State private var hasAppeared = false
+
+    // Subordinate local-only prototype memory (explicitly separated from Hermes)
+    @State private var tasks: [Item] = []
+    @State private var notes: [Item] = []
+
     @FocusState private var typing: Bool
-    private var paper:Color { theme == .dark ? Color(white:0.094) : Color(red:0.982,green:0.981,blue:0.974) }
-    private var card:Color { theme == .dark ? Color(white:0.15) : .white }
-    private var greeting:String {
-        switch Calendar.current.component(.hour, from:Date()) { case 5..<11:"早上好";case 11..<14:"中午好";case 14..<18:"下午好";default:"晚上好" }
-    }
-    private var pill:some View {
-        Capsule().fill(card).overlay(Capsule().stroke(.primary.opacity(0.06)))
-            .shadow(color:.black.opacity(0.06),radius:8,y:3)
-    }
-    private func openHistory() {
-        typing=false
-        if live {trash=false;showHistory=true;loadHistory()} else {settings=true}
-    }
-    private func compose() {
-        do {
-            if live {try gateway.newChat()}
-            poll?.cancel();lines=[];draft="";status="";deltas=nil;needsSync=false
-            section = .chat
-            typing=true
-        } catch {status="无法更新本机登录记录。"}
-    }
-    private var header:some View {
-        ZStack {
-            HStack {
-                Button(action:openHistory) {
-                    Image(systemName:"line.3.horizontal").font(.body.weight(.medium)).frame(width:44,height:44).background(pill)
-                }.accessibilityLabel("最近对话").disabled(busy)
-                Spacer()
-                Button {settings=true} label:{
-                    Image(systemName:"person").font(.body.weight(.medium)).frame(width:44,height:44).background(pill)
-                        .overlay(alignment:.bottomTrailing){
-                            if live {Circle().fill(Color.jade).frame(width:9,height:9).padding(2).background(card,in:Circle())}
-                        }
-                }.accessibilityLabel("连接设置")
+
+    init() {
+        #if DEBUG
+        let scene = PreviewScene.current
+        let inMemory = scene != nil
+        let initialTab: MainTab = {
+            switch scene {
+            case .v11TodayHealth, .v12TodayPanoramic, .v12TodayNoWatch: return .today
+            case .v11MemoryTab: return .memory
+            default: return .chat
             }
-            if section == .chat {
-                Button {if live && gateway.selected != nil {restore()} else {settings=true}} label:{
-                    AssistantMark().frame(width:36,height:36).padding(5).background(pill)
-                }.disabled(busy).accessibilityLabel("同步当前对话")
-            } else {Text(section.rawValue).font(.headline)}
-        }.padding(.horizontal,18).padding(.vertical,10)
+        }()
+        _selectedTab = State(initialValue: initialTab)
+        _dockCollapsedByScroll = State(initialValue: scene == .v11ChatScrolled || scene == .v13GlassMorph)
+        _showHistory = State(initialValue: scene == .history)
+        _homeRevealed = State(initialValue: inMemory)
+        #else
+        let inMemory = false
+        _selectedTab = State(initialValue: .chat)
+        _dockCollapsedByScroll = State(initialValue: false)
+        #endif
+        _channels = StateObject(wrappedValue: ChannelStore(inMemory: inMemory))
+        _contextBridge = StateObject(wrappedValue: LocalContextBridge(inMemory: inMemory))
+        _memoryStore = StateObject(wrappedValue: MemoryStore(inMemory: inMemory))
+        _lifeRhythm = StateObject(wrappedValue: LifeRhythmStore(inMemory: inMemory))
+        _voiceEngine = StateObject(wrappedValue: VoiceCaptureEngine(inMemory: inMemory))
+        _snapshotCache = StateObject(wrappedValue: SnapshotCache(inMemory: inMemory))
     }
-    private var dock:some View {
-        HStack(spacing:12) {
-            HStack(spacing:0) {
-                ForEach(SectionID.allCases,id:\.self) {page in
-                    Button {
-                        if section != page {section=page;draft="";status=""}
-                    } label:{
-                        Image(systemName:page.icon+(section==page && page != .day ? ".fill":""))
-                            .font(.system(size:19,weight:.medium)).foregroundStyle(section==page ? Color.primary:Color.secondary)
-                            .frame(maxWidth:.infinity,minHeight:43)
-                            .background(Color.primary.opacity(section==page ? 0.065:0),in:Capsule())
-                    }.accessibilityLabel(page.rawValue).accessibilityAddTraits(section==page ? .isSelected:[])
+
+    private var tail: Tailnet { gateway.tail }
+    private var palette: UltronPalette { UltronPalette(scheme: theme) }
+    private var configured: Bool { !Site.current.pin.isEmpty }
+    private var trimmed: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    #if DEBUG
+    private var isPreviewMode: Bool { PreviewScene.current != nil }
+    #else
+    private var isPreviewMode: Bool { false }
+    #endif
+
+    private var activeSessionID: String? {
+        #if DEBUG
+        if isPreviewMode { return previewSessionID }
+        #endif
+        return switchingToSessionID ?? gateway.selected
+    }
+
+    private var activeChannelProfile: ChannelProfile? {
+        guard let sid = activeSessionID else { return nil }
+        return channels.profile(for: sid)
+    }
+
+    private var activeChannelTint: ChannelTint {
+        if let profile = activeChannelProfile {
+            return profile.tint
+        }
+        if let pending = pendingChannel {
+            return pending.tint
+        }
+        return .vermilion
+    }
+
+    private var activeCustomChannelAppearance: (name: String, icon: String, tint: ChannelTint)? {
+        if let profile = activeChannelProfile {
+            guard !profile.isPrimary else { return nil }
+            let resolvedName = profile.trimmedName.isEmpty ? activeTitleText : profile.trimmedName
+            return (resolvedName, profile.icon, profile.tint)
+        }
+        if let pending = pendingChannel, !pending.isPrimary {
+            return (pending.name, pending.icon, pending.tint)
+        }
+        return nil
+    }
+
+    private var hasOtherUnreadChannels: Bool {
+        channels.unreadChannelIDs.contains { $0 != activeSessionID }
+    }
+
+    private var shouldRestrictDrawerToLeftEdge: Bool {
+        selectedTab == .chat && !lines.isEmpty
+    }
+
+    private var resolvedPreviewMTLSConfiguration: MTLSConfiguration? {
+        #if DEBUG
+        return previewMTLSConfiguration
+        #else
+        return nil
+        #endif
+    }
+
+    private var resolvedPreviewMTLSIdentity: MTLSIdentitySummary? {
+        #if DEBUG
+        return previewMTLSIdentity
+        #else
+        return nil
+        #endif
+    }
+
+    private var currentDraftKey: String {
+        if let sid = activeSessionID {
+            return "session:\(sid)"
+        }
+        if let pending = pendingChannel {
+            return "pending:\(pending.name):\(pending.icon)"
+        }
+        return "home:new"
+    }
+
+    private var resolvedConversationDate: Date? {
+        if let sid = activeSessionID,
+           let matchDate = history.first(where: { $0.id == sid })?.date {
+            return matchDate
+        }
+        return currentSessionDate
+    }
+
+    private var conversationDateLabel: String? {
+        guard let date = resolvedConversationDate else { return nil }
+        let cal = Calendar.current
+        if cal.isDateInToday(date) { return "今天" }
+        if cal.isDateInYesterday(date) { return "昨天" }
+        if cal.isDate(date, equalTo: Date(), toGranularity: .year) {
+            let md = date.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))
+            let wd = date.formatted(.dateTime.weekday().locale(Locale(identifier: "zh_CN")))
+            return "\(md) · \(wd)"
+        }
+        return date.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh_CN")))
+    }
+
+    private var composerPlaceholder: String {
+        if !live { return "本机预览 · 输入试试看…" }
+        if let pending = pendingChannel, !pending.name.isEmpty {
+            return "在「\(pending.name)」中发消息"
+        }
+        if let profile = activeChannelProfile, !profile.isPrimary, !profile.trimmedName.isEmpty {
+            return "在「\(profile.trimmedName)」中发消息"
+        }
+        return "给 Ultron 发消息"
+    }
+
+    private var hasActiveConversation: Bool {
+        !lines.isEmpty || activeSessionID != nil || pendingChannel != nil || isSending || confirmedEmpty || syncState.isSyncing || {
+            if case .failed = syncState { return true }
+            return false
+        }()
+    }
+
+    private var gatewayBusy: Bool {
+        isSending || syncState.isSyncing || historyLoading || trashLoading || authBusy || probing
+    }
+
+    private var isVoiceActive: Bool {
+        voiceEngine.state == .listening || voiceEngine.state == .requesting
+    }
+
+    private var requiresExplicitSyncBeforeSend: Bool {
+        live && needsSync && !isPreviewMode && (syncState == .serverRunning || syncState.isFailed)
+    }
+
+    private var canSendNow: Bool {
+        !trimmed.isEmpty && !isSending && !probing && !syncState.isForegroundSyncing && !requiresExplicitSyncBeforeSend
+    }
+
+    private var composerActionState: ComposerActionState {
+        if isSending {
+            return trimmed.isEmpty ? .sending : .queueReady
+        }
+        if requiresExplicitSyncBeforeSend && !trimmed.isEmpty { return .needsSync }
+        if canSendNow { return .ready }
+        if trimmed.isEmpty && !requiresExplicitSyncBeforeSend && !probing && !syncState.isForegroundSyncing {
+            return .voice
+        }
+        return .empty
+    }
+
+    private var assistantActivityStatus: String? {
+        if isSending {
+            if let last = lines.last, !last.mine {
+                if !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return "正在撰写"
                 }
-            }.padding(5).background(pill)
-            Button(action:compose) {
-                Image(systemName:"square.and.pencil").font(.title3).frame(width:53,height:53).background(pill)
-            }.accessibilityLabel("新建对话").disabled(busy)
-        }.padding(.horizontal,20).padding(.bottom,8)
-    }
-    private var composer:some View {
-        HStack(alignment:.bottom,spacing:10) {
-            Menu {
-                Button("最近对话",systemImage:"clock",action:openHistory)
-                Button("新建对话",systemImage:"square.and.pencil",action:compose)
-                Button("重新同步",systemImage:"arrow.clockwise"){restore()}.disabled(gateway.selected==nil)
-            } label:{Image(systemName:"plus").frame(width:34,height:38).foregroundStyle(.secondary)}
-            .disabled(busy)
-            TextField(section == .chat ? (live ? "发消息…" : "添加待办，或输入「记住 …」") : (section == .notes ? "记下偏好…" : "添加今天的事…"),text:$draft,axis:.vertical)
-                .lineLimit(1...5).textFieldStyle(.plain).focused($typing).padding(.vertical,9).onSubmit(send)
-            Button(action:send) {
-                Image(systemName:busy ? "ellipsis" : section == .chat ? "arrow.up":"plus").font(.headline)
-                    .foregroundStyle(paper).frame(width:37,height:37)
-                    .background(Color.primary.opacity(trimmed.isEmpty ? 0.22:1),in:Circle())
-            }.disabled(busy || trimmed.isEmpty || (live && needsSync && section == .chat)).accessibilityLabel("发送")
-        }.padding(8).background(card,in:RoundedRectangle(cornerRadius:27))
-            .overlay(RoundedRectangle(cornerRadius:27).stroke(.primary.opacity(0.075)))
-            .shadow(color:.black.opacity(0.04),radius:7,y:3).padding(.horizontal,16).padding(.vertical,13)
-    }
-    var body:some View {
-        VStack(spacing:0) {
-            header
-            if section == .chat { conversation }
-            else { checklist }
-            if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary).padding(.horizontal).padding(.vertical,5) }
-            composer
-            if !typing {dock}
-        }.buttonStyle(.plain).frame(maxWidth:720).frame(maxWidth:.infinity).background(paper.ignoresSafeArea())
-        .tint(Color.vermilion)
-        .onAppear {
-            network=NetworkProbe.embedded()
-            live=Vault.read() != nil
-            if live {restore()}
-        }
-        .onChange(of:phase) { _,state in
-            if state == .active {
-                if pendingSync && !busy {pendingSync=false;needsSync=true}
-                if waiting && !checking {checkTail(false)}
-                if live && needsSync {restore()}
+                if !last.steps.isEmpty {
+                    return "正在处理"
+                }
             }
-            if state == .background && live {
-                poll?.cancel()
-                needsSync=gateway.selected != nil
-                if !busy {gateway.close()}
+            return "正在仔细思考"
+        }
+        if case .serverRunning = syncState {
+            return "正在续写…"
+        }
+        return nil
+    }
+
+    private var centerMarkMode: MarkMode {
+        if isSending {
+            let hasReplyText = (lines.last?.mine == false) && !(lines.last?.text.isEmpty ?? true)
+            return hasReplyText ? .streaming : .thinking
+        }
+        switch syncState {
+        case .syncing(let silent) where !silent:
+            return .thinking
+        case .serverRunning:
+            return .thinking
+        default:
+            return .idle
+        }
+    }
+
+    private var realTodaySnapshot: TodayBriefSnapshot? {
+        guard contextBridge.hasAnyAuthorization,
+              let snap = contextBridge.snapshot,
+              snap.hasAnyData else { return nil }
+        return snap
+    }
+
+    private var showScheduleContextChip: Bool {
+        guard attachLocalSchedule && contextBridge.hasAnyAuthorization else { return false }
+        if let snap = contextBridge.snapshot {
+            return snap.hasAnyData || contextBridge.isRefreshing
+        }
+        return contextBridge.isRefreshing
+    }
+
+    private var showMemoryContextChip: Bool {
+        attachPersonalMemory && !memoryStore.enabledEntries.isEmpty
+    }
+
+    private var hasActiveContextChips: Bool {
+        showScheduleContextChip || showMemoryContextChip
+    }
+
+    private var shouldShowQuietCapabilitiesEntry: Bool {
+        live && !contextBridge.hasAnyAuthorization && memoryStore.entries.isEmpty
+    }
+
+    private var greeting: String {
+        switch Calendar.current.component(.hour, from: Date()) {
+        case 5..<11: return "早上好"
+        case 11..<14: return "中午好"
+        case 14..<18: return "下午好"
+        default: return "晚上好"
+        }
+    }
+
+    private var todayLabel: String {
+        let md = Date().formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))
+        let wd = Date().formatted(.dateTime.weekday().locale(Locale(identifier: "zh_CN")))
+        return "\(md) · \(wd)"
+    }
+
+    private var recentQuickItems: [Conversation] {
+        Array(history.filter { !$0.isEmpty }.prefix(2))
+    }
+
+    private var headerSubtitle: (text: String, color: Color, pulse: Bool)? {
+        // Custom channels render their breathing status inline inside the center channel capsule.
+        guard activeCustomChannelAppearance == nil else { return nil }
+        guard let status = assistantActivityStatus else { return nil }
+        return (status, .vermilion, true)
+    }
+
+    private var connectionDotColor: Color? {
+        if !live { return nil }
+        if case .failed(let failure) = syncState, failure != .approvalUnsupported { return .amberWarm }
+        return .jade
+    }
+
+    private var usesModernScrollTracking: Bool {
+        if #available(iOS 18.0, macOS 15.0, *) { return true }
+        return false
+    }
+
+    private var isDockExpanded: Bool {
+        if selectedTab == .chat && (typing || isVoiceActive) { return false }
+        return !dockCollapsedByScroll
+    }
+
+    private var isChatScrollCollapsedMorph: Bool {
+        selectedTab == .chat && !isDockExpanded && !typing && !isVoiceActive
+    }
+
+    // MARK: - Transitions
+
+    private var dockRowTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .move(edge: .bottom)
+            .combined(with: .opacity)
+            .combined(with: .scale(scale: 0.92, anchor: .bottom))
+    }
+
+    private var homeExitTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .asymmetric(
+            insertion: .opacity,
+            removal: .offset(y: -18)
+                .combined(with: .scale(scale: 0.96, anchor: .top))
+                .combined(with: .opacity)
+        )
+    }
+
+    private func messageRowTransition(mine: Bool) -> AnyTransition {
+        if reduceMotion { return .opacity }
+        return .asymmetric(
+            insertion: .move(edge: .bottom)
+                .combined(with: .opacity)
+                .combined(with: .scale(scale: 0.96, anchor: mine ? .bottomTrailing : .bottomLeading)),
+            removal: .opacity
+        )
+    }
+
+    private var scrollButtonTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .scale(scale: 0.78)
+            .combined(with: .offset(y: 10))
+            .combined(with: .opacity)
+    }
+
+    private var toastTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .move(edge: .top)
+            .combined(with: .scale(scale: 0.94, anchor: .top))
+            .combined(with: .opacity)
+    }
+
+    private var rightClusterTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .scale(scale: 0.90).combined(with: .opacity)
+    }
+
+    // MARK: - Root Body (Claude Duet Interactive Swipe Drawer + Main Stage)
+
+    var body: some View {
+        drawerStageContainer
+            .tint(Color.vermilion)
+            .onAppear(perform: bootstrap)
+            .onReceive(NotificationCenter.default.publisher(for: UltronIntentActionBridge.didReceiveActionNotification)) { _ in
+                handlePendingIntentAction()
+            }
+            .onChange(of: voiceEngine.transcript) { _, newText in
+                guard voiceEngine.isListening else { return }
+                syncLiveVoiceTranscript(newText)
+            }
+            .onChange(of: voiceEngine.state) { oldState, newState in
+                handleVoiceEngineStateChange(oldState: oldState, newState: newState)
+            }
+            .onChange(of: phase) { _, state in
+                handleScenePhaseChange(state)
+            }
+            .onChange(of: paths.revision) { _, _ in
+                handlePathRevisionChange()
+            }
+            .onChange(of: speakReplies) { _, enabled in
+                if !enabled {
+                    replySpeaker.stop()
+                }
+            }
+            .onChange(of: memoryStore.autoExtractCandidates) { _, enabled in
+                if !enabled && pendingMemoryCandidate != nil {
+                    UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                        pendingMemoryCandidate = nil
+                    }
+                }
+            }
+            .onChange(of: draft) { _, newValue in
+                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isVoiceActive {
+                    draftUsedVoiceCapture = false
+                }
+            }
+            .onChange(of: contextBridge.hasAnyAuthorization) { _, authorized in
+                if !authorized {
+                    attachLocalSchedule = false
+                }
+            }
+            .onChange(of: settings) { _, isPresented in
+                if isPresented && isVoiceActive {
+                    finishVoiceCapture()
+                }
+            }
+            .onChange(of: memoryStore.enabledEntries.count) { _, count in
+                if count == 0 {
+                    attachPersonalMemory = false
+                }
+            }
+            .sheet(isPresented: $settings, onDismiss: {
+                if !isPreviewMode {
+                    settingsInitialDestination = .root
+                }
+            }) {
+                settingsSheetView
+            }
+            .sheet(item: $capabilitiesSheet, onDismiss: {
+                capabilitiesShortcutsInitialExpanded = false
+            }) { target in
+                capabilitiesSheetView(for: target)
+            }
+            .sheet(item: $contextPreviewTarget) { target in
+                contextChipPreviewSheet(for: target)
+            }
+            .sheet(item: $channelEditorTarget, onDismiss: {
+                channelEditorInitialExpanded = false
+                channelEditorInitialFocusInstructions = false
+            }) { target in
+                channelEditorSheet(for: target)
+            }
+            #if os(iOS)
+            .sheet(item: $inAppBrowserItem) { item in
+                InAppSafariView(url: item.url)
+                    .ignoresSafeArea()
+            }
+            #endif
+            .alert("移入垃圾桶？", isPresented: $confirmArchiveCurrent) {
+                Button("取消", role: .cancel) {}
+                Button("移入垃圾桶", role: .destructive) {
+                    if let id = activeSessionID {
+                        let item = history.first(where: { $0.id == id })
+                            ?? Conversation(id: id, title: currentTitle, opening: lines.first(where: { $0.mine })?.text, answer: nil, date: currentSessionDate, count: lines.count)
+                        archiveConversation(item, true)
+                    }
+                }
+            } message: {
+                Text("当前对话会在 Hermes 服务器上归档，你可以随时在垃圾桶中恢复。")
+            }
+    }
+
+    private var drawerStageContainer: some View {
+        GeometryReader { geo in
+            let drawerWidth = max(260, min(330, floor(geo.size.width * 0.82)))
+            let rawOffset = (showHistory ? drawerWidth : 0) + drawerDragOffset
+            let drawerOffset = min(drawerWidth, max(0, rawOffset))
+            let progress = drawerWidth > 0 ? drawerOffset / drawerWidth : 0
+            let drawerActive = showHistory || progress > 0.002
+            let stageRadius: CGFloat = reduceMotion ? 0 : (28 * progress)
+
+            ZStack(alignment: .leading) {
+                palette.paper.ignoresSafeArea()
+
+                // Left slide-out Channel & History Drawer
+                if live && drawerActive {
+                    HistoryPicker(
+                        items: history,
+                        trashItems: trashHistory,
+                        current: activeSessionID,
+                        loading: historyLoading,
+                        trashLoading: trashLoading,
+                        error: historyError,
+                        trashError: trashError,
+                        channels: channels,
+                        select: { item in
+                            selectConversation(item)
+                        },
+                        newChat: compose,
+                        reload: { loadHistory(silent: false) },
+                        loadTrash: loadTrash,
+                        archive: archiveConversation,
+                        createChannel: openCreateChannelFromDrawer,
+                        editChannel: openEditChannelFromDrawer,
+                        setPrimary: setPrimaryFromDrawer,
+                        isDrawer: true,
+                        onClose: closeDrawer,
+                        onEditInstructions: openEditChannelInstructionsFromDrawer,
+                        onCustomizeChannel: openCustomizeChannelFromDrawer,
+                        unreadIDs: channels.unreadChannelIDs
+                    )
+                    .frame(width: drawerWidth)
+                    .offset(x: reduceMotion ? 0 : (-drawerWidth * 0.24 * (1 - progress)))
+                    .opacity(0.35 + 0.65 * progress)
+                    .allowsHitTesting(showHistory && !isDraggingDrawer)
+                    .accessibilityHidden(!showHistory)
+                    .simultaneousGesture(drawerHeaderCloseGesture(width: drawerWidth))
+                }
+
+                // Main Stage (对话 / 今天 / 记忆 + Persistent Liquid Glass Top & Bottom Chrome)
+                ZStack(alignment: .top) {
+                    mainStage
+                        .environment(\.openURL, OpenURLAction { url in
+                            handleConversationLink(url)
+                        })
+
+                    if let toastNotice {
+                        toastPill(toastNotice)
+                            .padding(.top, (selectedTab == .chat && headerSubtitle != nil) ? 98 : 72)
+                            .transition(toastTransition)
+                            .zIndex(20)
+                    }
+
+                    // Always-mounted dim scrim so open/close springs never tear or desync from the stage
+                    Color.black
+                        .opacity((palette.isDark ? 0.28 : 0.10) * progress)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .allowsHitTesting(showHistory)
+                        .accessibilityHidden(!showHistory)
+                        .onTapGesture { closeDrawer() }
+                        .modifier(LegacyCloseDrawerScrimModifier(
+                            closeGesture: closeDrawerGesture(width: drawerWidth)
+                        ))
+                        .zIndex(30)
+                }
+                .modifier(DrawerStagePanModifier(
+                    canOpen: live && !showHistory && !typing && !isVoiceActive && !isDraggingTimestamps,
+                    isOpen: showHistory,
+                    restrictToLeftEdge: shouldRestrictDrawerToLeftEdge,
+                    onBegan: handleNativeDrawerPanBegan,
+                    onChanged: { tx in
+                        handleNativeDrawerPanChanged(tx, width: drawerWidth)
+                    },
+                    onEnded: { tx, vx in
+                        handleNativeDrawerPanEnded(translationX: tx, velocityX: vx, width: drawerWidth)
+                    },
+                    legacyOpenGesture: openDrawerGesture(width: drawerWidth, height: geo.size.height)
+                ))
+                .background {
+                    RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
+                        .fill(palette.paper)
+                        .ignoresSafeArea()
+                }
+                .mask {
+                    RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
+                        .ignoresSafeArea()
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
+                        .stroke(palette.hairline.opacity(0.75 * progress), lineWidth: 0.7)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+                .shadow(
+                    color: palette.isDark
+                        ? Color.black.opacity(0.45 * progress)
+                        : Color(red: 0.18, green: 0.13, blue: 0.10).opacity(0.14 * progress),
+                    radius: 22 * progress,
+                    x: -4,
+                    y: 0
+                )
+                .offset(x: drawerOffset)
+                .animation(
+                    isDraggingDrawer
+                        ? nil
+                        : UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion),
+                    value: showHistory
+                )
+            }
+            .coordinateSpace(name: "ultron-root")
+        }
+    }
+
+    private var settingsSheetView: some View {
+        let onAppearSync: (() -> Void)? = isPreviewMode ? nil : { syncTailnetSnapshot() }
+        let diagnostic: String? = isPreviewMode ? "12:04:18 · dial.ok" : gateway.lastDiagnosticNote
+        let tailnetFlag: Bool? = (gateway.transportMode == .tailscale || isPreviewMode) ? tailnetReady : nil
+        let onModeChanged: ((TransportRouteMode) -> Void)? = isPreviewMode ? nil : { mode in
+            handleTransportModeChanged(mode)
+        }
+        let onProbe: (() async throws -> Int) = isPreviewMode
+            ? { 64 }
+            : {
+                let ms = try await gateway.probeDirectMTLS()
+                directMTLSLatencyMs = ms
+                return ms
+            }
+        return SettingsView(
+            live: live,
+            configured: configured,
+            networkReady: network,
+            checkingTail: checking,
+            tailStarted: started,
+            tailResult: result,
+            authBusy: authBusy,
+            authStatus: authStatus,
+            deltas: deltas,
+            onCheckTail: { checkTail(true) },
+            onLogin: performLogin,
+            onForget: performForget,
+            tasks: $tasks,
+            notes: $notes,
+            contextBridge: contextBridge,
+            memoryStore: memoryStore,
+            snapshotCache: snapshotCache,
+            lifeRhythm: lifeRhythm,
+            voiceEngine: voiceEngine,
+            initialDestination: settingsInitialDestination,
+            onAppearSyncTailnet: onAppearSync,
+            diagnosticNote: diagnostic,
+            tailnetConnected: tailnetFlag,
+            onTransportModeChanged: onModeChanged,
+            onProbeDirectMTLS: onProbe,
+            initialDirectMTLSLatencyMs: directMTLSLatencyMs,
+            previewMTLSConfiguration: resolvedPreviewMTLSConfiguration,
+            previewMTLSIdentity: resolvedPreviewMTLSIdentity
+        )
+    }
+
+    private func handleVoiceEngineStateChange(
+        oldState: VoiceCaptureEngine.CaptureState,
+        newState: VoiceCaptureEngine.CaptureState
+    ) {
+        switch newState {
+        case .error(let message):
+            showToast(message)
+            voiceDraftPrefix = ""
+            if trimmed.isEmpty {
+                isEveningUnloadMode = false
+            }
+        case .idle:
+            if oldState == .listening && !voiceEngine.transcript.isEmpty {
+                syncLiveVoiceTranscript(voiceEngine.transcript)
+            }
+            voiceDraftPrefix = ""
+        case .listening, .requesting:
+            break
+        }
+    }
+
+    private func handleScenePhaseChange(_ state: ScenePhase) {
+        if state == .background {
+            replySpeaker.stop()
+            isDraggingDrawer = false
+            drawerDragRejected = false
+            drawerDragOffset = 0
+            drawerDragAnchorX = 0
+            isDraggingTimestamps = false
+            timestampRevealOffset = 0
+            if isVoiceActive {
+                finishVoiceCapture()
             }
         }
-        .onChange(of:paths.revision) { _,_ in
-            if live && phase == .active && gateway.selected != nil {
-                if busy {
-                    gateway.networkChangedDuringOperation()
-                } else if !needsSync {
-                    busy=true
+        guard !isPreviewMode else { return }
+        if state == .active {
+            lifeRhythm.reloadFromStorage()
+            recordNightActiveAnchorIfNeeded(label: "夜间打开 Ultron")
+            handlePendingIntentAction()
+            if gateway.transportMode == .tailscale {
+                if configured {
+                    tail.warmUp()
+                }
+                syncTailnetSnapshot()
+                if waiting && !checking { checkTail(false) }
+            }
+            if live {
+                Task { await gateway.ensureFreshTokenSilently() }
+            }
+            if pendingSync && !isSending && !syncState.isSyncing {
+                pendingSync = false
+                needsSync = true
+            }
+            if live && (needsSync || silentRetryPending) {
+                restore(silentRetrySessionID)
+            }
+            Task(priority: .utility) {
+                await contextBridge.refreshAllStatuses()
+                if contextBridge.hasAnyAuthorization {
+                    let needsRefresh = contextBridge.snapshot.map { Date().timeIntervalSince($0.updatedAt) > 300 } ?? true
+                    if needsRefresh {
+                        await contextBridge.refreshSnapshot()
+                    }
+                }
+            }
+        }
+        if state == .background && live {
+            poll?.cancel()
+            syncTask?.cancel()
+            queueDrainTask?.cancel()
+            cancelSilentHistoryPrewarm()
+            needsSync = gateway.selected != nil
+            if !isSending { gateway.close() }
+            if gateway.transportMode == .tailscale {
+                Task { await tail.resetTransport() }
+            }
+        }
+    }
+
+    private func handlePathRevisionChange() {
+        guard !isPreviewMode else { return }
+        if live && phase == .active {
+            gateway.networkChangedDuringOperation()
+            if gateway.selected != nil {
+                if isSending {
+                    // Gateway grace period handles mid-stream transitions without premature teardown.
+                } else if silentRetryPending || needsSync {
+                    if !gatewayBusy {
+                        restore(silentRetrySessionID)
+                    }
+                } else if !gatewayBusy {
+                    // Probe quietly without blocking the user interface.
+                    probing = true
                     Task {
-                        let usable=await gateway.stillConnected()
-                        if !usable {pendingSync=true}
-                        finishOperation()
-                    }
-                } else {restore()}
-            }
-        }
-        .sheet(isPresented:$settings) { preferences }
-        .sheet(isPresented:$showHistory) {
-            HistoryPicker(items:history,current:gateway.selected,loading:busy,error:historyError,select:{ item in
-                showHistory=false
-                section = .chat
-                restore(item.id)
-            },reload:loadHistory,changeFolder:{ trash=$0;loadHistory() },archive:archiveConversation)
-        }
-        .sheet(item:$editor) { item in
-            Editor(item:item) { value in
-                if section == .notes { update(&notes,value) } else { update(&tasks,value) }
-            }
-        }
-    }
-    private var trimmed:String { draft.trimmingCharacters(in:.whitespacesAndNewlines) }
-    private var conversation:some View {
-        ScrollViewReader { scroll in
-            ScrollView {
-                LazyVStack(spacing:18) {
-                    if lines.isEmpty && !busy {
-                        VStack(spacing:16) {
-                            Text(Date().formatted(.dateTime.month().day().weekday().locale(Locale(identifier:"zh_CN"))))
-                                .font(.subheadline).foregroundStyle(.secondary)
-                            Text(greeting+"，").font(.system(size:32,weight:.medium,design:.serif))
-                            Text(live && gateway.selected != nil ? "这条对话暂无可显示的消息":"今天想聊点什么？").font(.system(size:29,weight:.regular,design:.serif)).padding(.top,-12)
-                            if !live {
-                                Button("连接我的 Hermes") {settings=true}
-                                    .font(.subheadline.weight(.medium)).foregroundStyle(paper)
-                                    .padding(.vertical,13).padding(.horizontal,23).background(Color.primary,in:Capsule()).padding(.top,8)
-                                Text("本机预览 · 仅保留到退出").font(.caption).foregroundStyle(.secondary)
-                            } else {
-                                Button(action:openHistory) {
-                                    Label("继续之前的对话",systemImage:"clock.arrow.circlepath")
-                                        .font(.subheadline).padding(.vertical,13).padding(.horizontal,20).background(pill)
-                                }.padding(.top,8)
-                            }
-                        }.padding(.top,100)
-                    }
-                    ForEach(lines) { line in
-                        HStack(alignment:.top) {
-                            if line.mine {Spacer(minLength:35)}
-                            MessageBody(text:line.text,plain:line.mine || (busy && lines.last?.id == line.id))
-                                .padding(.horizontal,15).padding(.vertical,12)
-                                .background(line.mine ? Color.primary:Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:20))
-                                .foregroundStyle(line.mine ? paper:Color.primary)
-                            if !line.mine {Spacer(minLength:8)}
+                        defer { probing = false }
+                        let usable = await gateway.stillConnected()
+                        if !usable {
+                            pendingSync = true
+                            needsSync = true
+                        }
+                        if pendingSync && phase == .active && !isSending && !syncState.isSyncing {
+                            pendingSync = false
+                            restore()
                         }
                     }
-                    if busy && !settings { ProgressView().controlSize(.small) }
-                    Color.clear.frame(height:1).id("end")
-                }.padding(.horizontal,22).padding(.top,10)
-            }.scrollDismissesKeyboard(.interactively)
-            .onChange(of:lines.last?.text) { _,_ in scroll.scrollTo("end",anchor:.bottom) }
-            .onTapGesture { typing = false }
-        }
-    }
-    private var checklist:some View {
-        ScrollView {
-            VStack(alignment:.leading,spacing:16) {
-                Text(section == .day ? Date().formatted(.dateTime.month().day().weekday().locale(Locale(identifier:"zh_CN"))) : "只留值得记住的事").foregroundStyle(.secondary)
-                Text(section.rawValue).font(.largeTitle.bold())
-                Text("原型数据仅保留到关闭应用，不会同步到 Hermes。").font(.footnote).foregroundStyle(.secondary)
-                let items = section == .day ? tasks : notes
-                if items.isEmpty { Text(section == .day ? "暂时没有待办。" : "还没有保存偏好。").padding(.top,48).foregroundStyle(.secondary) }
-                ForEach(items) { item in
-                    HStack {
-                        if section == .day {
-                            Button { if let i=tasks.firstIndex(where:{$0.id==item.id}) { tasks[i].done.toggle() } } label:{
-                                Image(systemName:item.done ? "checkmark.circle.fill":"circle").font(.title2).foregroundStyle(Color.jade)
-                            }.accessibilityLabel(item.done ? "恢复待办":"完成待办")
-                        }
-                        Button {editor=item} label:{
-                            HStack {Text(item.text).strikethrough(item.done).multilineTextAlignment(.leading);Spacer();Image(systemName:"pencil").foregroundStyle(.secondary)}.contentShape(Rectangle())
-                        }
-                    }.padding(16).background(card,in:RoundedRectangle(cornerRadius:18))
                 }
-            }.frame(maxWidth:.infinity,alignment:.leading).padding(22)
-        }.onTapGesture { typing=false }
+            }
+        }
     }
-    private func update(_ list:inout [Item],_ value:Item) {
-        guard let i=list.firstIndex(where:{$0.id==value.id}) else {return}
-        if value.text.isEmpty {list.remove(at:i)} else {list[i]=value}
-    }
-    private func archiveConversation(_ item:Conversation,_ archived:Bool) {
-        guard !busy,trash != archived else {return}
-        busy=true
-        let current=gateway.selected==item.id
-        Task {
-            defer {finishOperation()}
-            do {
-                try await gateway.setArchived(item.id,archived)
-                if current && archived {
-                    poll?.cancel();pendingSync=false;needsSync=false
-                    lines=[];status="";deltas=nil
+
+    // MARK: - Full-Screen Interactive Swipe Drawer Gestures (iOS 18+ UIPan + iOS 17/macOS Fallback)
+
+    private func handleNativeDrawerPanBegan() {
+        if !showHistory {
+            typing = false
+            if history.isEmpty && !isPreviewMode {
+                let cached = snapshotCache.loadConversations()
+                if !cached.isEmpty {
+                    history = cached
                 }
-                history=try await gateway.list(archived:trash)
-                if history.contains(where:{$0.id==item.id}) {historyError="列表尚未同步，请刷新核对。"}
-            } catch {
-                historyError="无法确认操作结果。请重新读取列表后核对。"
             }
         }
+        isDraggingDrawer = true
     }
-    private func loadHistory() {
-        guard !busy else {return}
-        busy=true;history=[];historyError=""
-        Task {
-            defer {finishOperation()}
-            do {history=try await gateway.list(archived:trash)}
-            catch {historyError="暂时无法读取对话。请检查连接或重新登录。"}
+
+    private func handleNativeDrawerPanChanged(_ translationX: CGFloat, width: CGFloat) {
+        if !showHistory {
+            drawerDragOffset = min(width, max(0, translationX))
+        } else {
+            drawerDragOffset = max(-width, min(0, translationX))
         }
     }
-    private func finishOperation() {
-        busy=false
-        if phase == .background && live {
-            gateway.close()
-            needsSync=gateway.selected != nil
-        }
-        if pendingSync && phase == .active {
-            pendingSync=false
-            restore()
-        }
-    }
-    private func restore(_ choice:String?=nil,attempt:Int=0) {
-        guard live,let id=choice ?? gateway.selected else {return}
-        guard !busy else {pendingSync=true;return}
-        poll?.cancel()
-        busy=true;needsSync=true;status="正在同步对话…"
-        Task {
-            defer {finishOperation()}
-            do {
-                let snapshot=try await gateway.resume(id)
-                if choice != nil {draft="";deltas=nil;history=[]}
-                lines=snapshot.lines
-                needsSync=snapshot.running
-                status=snapshot.running ? "服务器仍在回复，稍后同步。":""
-                if snapshot.running && attempt<6 { scheduleSync(attempt+1) }
-            } catch GateError.denied {status="请重新登录后同步。"}
-            catch {
-                status="同步失败。请在对话记录中重试或新建对话。"
-                if choice == nil && attempt<2 { scheduleSync(attempt+1) }
-                if choice != nil && gateway.selected==nil {needsSync=false}
-            }
-        }
-    }
-    private func scheduleSync(_ attempt:Int) {
-        poll?.cancel()
-        poll=Task {
-            do {try await Task.sleep(for:.seconds(min(attempt*2,10)))} catch {return}
-            if phase == .active && !busy && !showHistory && !settings {restore(attempt:attempt)}
-        }
-    }
-    private func send() {
-        let s=trimmed
-        guard !s.isEmpty && !busy && !(live && needsSync && section == .chat) else {return}
-        draft=""; typing=false;status=""
-        if section == .notes { notes.append(Item(text:s));return }
-        if section == .day {tasks.append(Item(text:s));return}
-        lines.append(Line(mine:true,text:s))
-        if !live {
-            let remember = s.hasPrefix("记住")
-            let value = String(s.dropFirst(remember ? 2:0)).trimmingCharacters(in:.whitespacesAndNewlines)
-            if !value.isEmpty {
-                if remember {notes.append(Item(text:value))} else {tasks.append(Item(text:value))}
-            }
-            lines.append(Line(mine:false,text:value.isEmpty ? "想让我记住什么？" : (remember ? "已放入本机记忆。":"已添加到今天的待办。")))
+
+    private func handleNativeDrawerPanEnded(translationX: CGFloat, velocityX: CGFloat, width: CGFloat) {
+        let wasDragging = isDraggingDrawer
+        isDraggingDrawer = false
+        drawerDragRejected = false
+        drawerDragAnchorX = 0
+        guard wasDragging else {
+            drawerDragOffset = 0
             return
         }
-        busy=true
-        deltas=nil
-        let i = lines.count
-        Task {
-            defer {finishOperation()}
-            do {
-                try await gateway.turn(s) { text in
-                    if lines.count==i {lines.append(Line(mine:false,text:text))} else {lines[i].text=text}
+
+        let projected = translationX + velocityX * 0.18
+        if !showHistory {
+            let shouldOpen = translationX > width * 0.28 || projected > width * 0.40
+            if shouldOpen {
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                    showHistory = true
+                    drawerDragOffset = 0
                 }
-                deltas=gateway.deltaCount
-                needsSync=false
-            } catch GateError.denied { status="授权失效，请在连接设置里重新登录。" }
-            catch GateError.cancelled { status="此操作需要确认，当前版本暂不支持审批。" }
-            catch {
-                needsSync=gateway.selected != nil
-                if needsSync && !pendingSync {scheduleSync(1)}
-                status="私网请求中断，未切换公网或重发。请检查连接。" }
+                if !isPreviewMode {
+                    loadHistory(silent: !history.isEmpty)
+                }
+            } else {
+                UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                    drawerDragOffset = 0
+                }
+            }
+        } else {
+            let shouldClose = -translationX > width * 0.24 || -projected > width * 0.36
+            if shouldClose {
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                    showHistory = false
+                    drawerDragOffset = 0
+                }
+            } else {
+                UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                    drawerDragOffset = 0
+                }
+            }
         }
     }
-    private func checkTail(_ browser:Bool) {
-        guard !checking else {return}
-        started=true
-        waiting=false
-        checking=true
-        result="正在检测…"
+
+    private func openDrawerGesture(width: CGFloat, height: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .named("ultron-root"))
+            .onChanged { value in
+                guard live && !showHistory && !typing else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if !isDraggingDrawer {
+                    if drawerDragRejected { return }
+                    if shouldRestrictDrawerToLeftEdge && value.startLocation.x > 36 {
+                        drawerDragRejected = true
+                        return
+                    }
+                    let inSafeVerticalBand = value.startLocation.y >= 54 && value.startLocation.y <= max(140, height - 76)
+                    guard inSafeVerticalBand else {
+                        drawerDragRejected = true
+                        return
+                    }
+                    if dx < -4 || (abs(dy) > 10 && abs(dy) * 1.35 >= abs(dx)) {
+                        drawerDragRejected = true
+                        return
+                    }
+                    guard dx > 12 && abs(dx) > abs(dy) * 1.35 else { return }
+                    typing = false
+                    if history.isEmpty && !isPreviewMode {
+                        let cached = snapshotCache.loadConversations()
+                        if !cached.isEmpty {
+                            history = cached
+                        }
+                    }
+                    drawerDragAnchorX = dx
+                    isDraggingDrawer = true
+                }
+                drawerDragOffset = min(width, max(0, dx - drawerDragAnchorX))
+            }
+            .onEnded { value in
+                let wasDragging = isDraggingDrawer
+                let anchor = drawerDragAnchorX
+                isDraggingDrawer = false
+                drawerDragRejected = false
+                drawerDragAnchorX = 0
+                guard wasDragging else { return }
+
+                let dx = max(0, value.translation.width - anchor)
+                let predicted = max(0, value.predictedEndTranslation.width - anchor)
+                let shouldOpen = dx > width * 0.26 || predicted > width * 0.38
+                if shouldOpen {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                        showHistory = true
+                        drawerDragOffset = 0
+                    }
+                    if !isPreviewMode {
+                        loadHistory(silent: !history.isEmpty)
+                    }
+                } else {
+                    UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                        drawerDragOffset = 0
+                    }
+                }
+            }
+    }
+
+    private func closeDrawerGesture(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .named("ultron-root"))
+            .onChanged { value in
+                guard showHistory else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if !isDraggingDrawer {
+                    if drawerDragRejected { return }
+                    if abs(dy) > abs(dx) * 0.95 || dx > 4 {
+                        drawerDragRejected = true
+                        return
+                    }
+                    guard dx < -6 && abs(dx) > abs(dy) * 1.2 else { return }
+                    drawerDragAnchorX = dx
+                    isDraggingDrawer = true
+                }
+                drawerDragOffset = max(-width, min(0, dx - drawerDragAnchorX))
+            }
+            .onEnded { value in
+                finishCloseDrawerDrag(value: value, width: width)
+            }
+    }
+
+    /// Allows dragging left from the drawer header / search strip (above the List)
+    /// without ever interfering with List vertical scrolling or row trailing `.swipeActions`.
+    private func drawerHeaderCloseGesture(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .named("ultron-root"))
+            .onChanged { value in
+                guard showHistory else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if !isDraggingDrawer {
+                    if drawerDragRejected { return }
+                    guard value.startLocation.y < 118 else {
+                        drawerDragRejected = true
+                        return
+                    }
+                    if abs(dy) > abs(dx) * 0.9 || dx > 4 {
+                        drawerDragRejected = true
+                        return
+                    }
+                    guard dx < -8 && abs(dx) > abs(dy) * 1.35 else { return }
+                    drawerDragAnchorX = dx
+                    isDraggingDrawer = true
+                }
+                drawerDragOffset = max(-width, min(0, dx - drawerDragAnchorX))
+            }
+            .onEnded { value in
+                finishCloseDrawerDrag(value: value, width: width)
+            }
+    }
+
+    private func finishCloseDrawerDrag(value: DragGesture.Value, width: CGFloat) {
+        let wasDragging = isDraggingDrawer
+        let anchor = drawerDragAnchorX
+        isDraggingDrawer = false
+        drawerDragRejected = false
+        drawerDragAnchorX = 0
+        guard wasDragging else { return }
+
+        let dx = min(0, value.translation.width - anchor)
+        let predicted = min(0, value.predictedEndTranslation.width - anchor)
+        let shouldClose = -dx > width * 0.24 || -predicted > width * 0.36
+        if shouldClose {
+            Haptics.soft()
+            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                showHistory = false
+                drawerDragOffset = 0
+            }
+        } else {
+            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                drawerDragOffset = 0
+            }
+        }
+    }
+
+    // MARK: - Top Bar (Claude Duet 3-Point Balanced Liquid Glass + Channel Identity)
+
+    private var topBar: some View {
+        UltronGlassContainer(spacing: 10) {
+            VStack(spacing: 5) {
+                ZStack {
+                    HStack(spacing: 10) {
+                        Button(action: openHistory) {
+                            Image(systemName: "line.3.horizontal")
+                                .font(.system(size: 15.5, weight: .medium))
+                                .foregroundStyle(palette.ink)
+                                .floatingCircleSurface(palette)
+                                .overlay(alignment: .topTrailing) {
+                                    if hasOtherUnreadChannels {
+                                        Circle()
+                                            .fill(Color.vermilion)
+                                            .frame(width: 7, height: 7)
+                                            .padding(1)
+                                            .background(palette.paper, in: Circle())
+                                            .offset(x: 1, y: -1)
+                                            .transition(.scale.combined(with: .opacity))
+                                    }
+                                }
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.92))
+                        .ultronGlassID("top-history", in: headerGlassNS)
+                        .accessibilityLabel(hasOtherUnreadChannels ? "频道与对话记录（有新回复）" : "频道与对话记录")
+
+                        Spacer(minLength: 8)
+
+                        if selectedTab == .chat {
+                            rightTopControlCluster
+                        } else {
+                            topSettingsOnlyButton
+                        }
+                    }
+
+                    if selectedTab == .chat {
+                        centerBrandEmblem
+                    } else {
+                        hubTopTitlePill
+                    }
+                }
+
+                if selectedTab == .chat, let sub = headerSubtitle {
+                    HStack(spacing: 4.5) {
+                        if sub.pulse {
+                            PulseDot(color: sub.color, size: 4.5, active: true)
+                        } else {
+                            Circle().fill(sub.color).frame(width: 4.5, height: 4.5)
+                        }
+                        Text(sub.text)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(sub.color)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 9.5)
+                    .padding(.vertical, 3.5)
+                    .ultronGlass(.regular, in: Capsule(), interactive: false, palette: palette)
+                    .ultronGlassID("top-status-pill", in: headerGlassNS)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .top)))
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+        .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: selectedTab)
+        .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: hasActiveConversation)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: headerSubtitle?.text)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: assistantActivityStatus)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: hasOtherUnreadChannels)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: activeCustomChannelAppearance?.icon)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: activeCustomChannelAppearance?.tint)
+    }
+
+    private var hubTopTitlePill: some View {
+        Text(selectedTab.title)
+            .font(.system(size: 15.5, weight: .semibold, design: .serif))
+            .foregroundStyle(palette.ink)
+            .contentTransition(.opacity)
+            .padding(.horizontal, 18)
+            .frame(height: 40)
+            .ultronGlass(.regular, in: Capsule(), interactive: false, palette: palette)
+            .ultronGlassID("top-center", in: headerGlassNS)
+            .ultronGlassTransition(.matchedGeometry)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private var topSettingsOnlyButton: some View {
+        Button {
+            Haptics.tap()
+            typing = false
+            settings = true
+        } label: {
+            settingsAvatarIcon
+                .floatingCircleSurface(palette)
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.92))
+        .ultronGlassID("top-right-cluster", in: headerGlassNS)
+        .ultronGlassTransition(.matchedGeometry)
+        .transition(rightClusterTransition)
+        .accessibilityLabel("连接与设置")
+    }
+
+    @ViewBuilder
+    private var centerBrandEmblem: some View {
+        if let custom = activeCustomChannelAppearance {
+            Button {
+                Haptics.tap()
+                if pendingChannel != nil {
+                    openEditPendingChannel()
+                } else {
+                    openEditCurrentChannel()
+                }
+            } label: {
+                customChannelTopCapsule(custom)
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.95))
+            .contextMenu {
+                if live && activeSessionID != nil {
+                    Button {
+                        openEditCurrentChannel(focusInstructions: true)
+                    } label: {
+                        Label("频道说明与指令", systemImage: "text.alignleft")
+                    }
+                    .disabled(isSending)
+
+                    Button {
+                        openEditCurrentChannel(expandPicker: true)
+                    } label: {
+                        Label("自定义频道", systemImage: "slider.horizontal.3")
+                    }
+                    .disabled(isSending)
+
+                    Button {
+                        setCurrentAsPrimary()
+                    } label: {
+                        Label("设为主频道", systemImage: "star")
+                    }
+                    .disabled(isSending)
+
+                    Button {
+                        if isPreviewMode {
+                            showToast("对话已是最新状态")
+                        } else {
+                            restore()
+                        }
+                    } label: {
+                        Label("重新同步", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(isSending)
+
+                    Button(role: .destructive) {
+                        confirmArchiveCurrent = true
+                    } label: {
+                        Label("移入垃圾桶", systemImage: "archivebox")
+                    }
+                    .disabled(isSending)
+                } else if pendingChannel != nil {
+                    Button {
+                        openEditPendingChannel()
+                    } label: {
+                        Label("编辑频道", systemImage: "slider.horizontal.3")
+                    }
+                }
+            }
+            .ultronGlassID("top-center", in: headerGlassNS)
+            .ultronGlassTransition(.matchedGeometry)
+            .accessibilityLabel("当前频道：\(custom.name)")
+            .accessibilityHint("轻点编辑频道设置")
+        } else if hasActiveConversation {
+            Menu {
+                Section(centerMenuTitle) {
+                    if live && activeSessionID != nil {
+                        Button {
+                            openEditCurrentChannel()
+                        } label: {
+                            Label(
+                                activeChannelProfile == nil ? "设为频道" : "编辑频道",
+                                systemImage: activeChannelProfile == nil ? "folder.badge.plus" : "slider.horizontal.3"
+                            )
+                        }
+                        .disabled(isSending)
+
+                        if activeChannelProfile?.isPrimary != true {
+                            Button {
+                                setCurrentAsPrimary()
+                            } label: {
+                                Label("设为主频道", systemImage: "star")
+                            }
+                            .disabled(isSending)
+                        }
+                    } else if pendingChannel != nil {
+                        Button {
+                            openEditPendingChannel()
+                        } label: {
+                            Label("编辑频道", systemImage: "slider.horizontal.3")
+                        }
+                        .disabled(isSending)
+                    }
+
+                    if live && activeSessionID != nil {
+                        Button {
+                            if isPreviewMode {
+                                showToast("对话已是最新状态")
+                            } else {
+                                restore()
+                            }
+                        } label: {
+                            Label("重新同步", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(isSending)
+                    }
+
+                    Button {
+                        compose()
+                    } label: {
+                        Label("新建对话", systemImage: "square.and.pencil")
+                    }
+                    .disabled(isSending)
+                }
+
+                if live && activeSessionID != nil {
+                    Section {
+                        Button(role: .destructive) {
+                            confirmArchiveCurrent = true
+                        } label: {
+                            Label("移入垃圾桶", systemImage: "archivebox")
+                        }
+                        .disabled(isSending)
+                    }
+                }
+            } label: {
+                centerEmblemVisual
+            }
+            #if os(macOS)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            #endif
+            .ultronGlassID("top-center", in: headerGlassNS)
+            .accessibilityLabel("当前频道或对话：\(activeTitleText)")
+        } else {
+            Button {
+                Haptics.soft()
+                if live && gateway.selected != nil { restore() }
+                else { settings = true }
+            } label: {
+                centerEmblemVisual
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.92))
+            .ultronGlassID("top-center", in: headerGlassNS)
+            .accessibilityLabel("Ultron")
+        }
+    }
+
+    private func customChannelTopCapsule(_ custom: (name: String, icon: String, tint: ChannelTint)) -> some View {
+        let tintColor = custom.tint.foreground(for: theme)
+        return HStack(spacing: 8) {
+            ChannelIconBadge(
+                icon: custom.icon,
+                tint: custom.tint,
+                size: 28,
+                emphasized: centerMarkMode != .idle,
+                isCircular: true,
+                useBubbleWash: true
+            )
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: custom.name)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+
+                if let status = assistantActivityStatus {
+                    HStack(spacing: 4) {
+                        PulseDot(color: tintColor, size: 3.5, active: true)
+                            .frame(width: 8, height: 8)
+                        Text(status)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(tintColor)
+                            .lineLimit(1)
+                            .contentTransition(.opacity)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+        }
+        .padding(.leading, 7)
+        .padding(.trailing, 13)
+        .frame(height: 44)
+        .frame(maxWidth: 206)
+        .ultronGlass(
+            .regular,
+            in: Capsule(),
+            interactive: true,
+            palette: palette
+        )
+        .overlay {
+            Capsule()
+                .stroke(
+                    custom.tint.stroke(for: theme, emphasized: centerMarkMode != .idle),
+                    lineWidth: 0.75
+                )
+                .allowsHitTesting(false)
+        }
+        .contentShape(Capsule())
+    }
+
+    @ViewBuilder
+    private var centerEmblemVisual: some View {
+        AssistantMark(mode: centerMarkMode)
+            .frame(width: 28, height: 28)
+            .frame(width: 46, height: 46)
+            .ultronGlass(.regular, in: Circle(), interactive: true, palette: palette)
+            .contentShape(Circle())
+    }
+
+    private var centerMenuTitle: String {
+        if activeChannelProfile?.isPrimary == true {
+            return "\(activeTitleText) · 主频道"
+        }
+        return activeTitleText
+    }
+
+    @ViewBuilder
+    private var rightTopControlCluster: some View {
+        if hasActiveConversation {
+            HStack(spacing: 0) {
+                Button(action: compose) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.90))
+                .disabled(isSending)
+                .opacity(isSending ? 0.45 : 1)
+                .accessibilityLabel("新建对话")
+
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(width: 0.6, height: 16)
+
+                Button {
+                    Haptics.tap()
+                    typing = false
+                    settings = true
+                } label: {
+                    settingsAvatarIcon
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.90))
+                .accessibilityLabel("连接与设置")
+            }
+            .padding(.horizontal, 2)
+            .frame(height: 40)
+            .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
+            .ultronGlassID("top-right-cluster", in: headerGlassNS)
+            .ultronGlassTransition(.matchedGeometry)
+            .transition(rightClusterTransition)
+        } else {
+            Button {
+                Haptics.tap()
+                typing = false
+                settings = true
+            } label: {
+                settingsAvatarIcon
+                    .floatingCircleSurface(palette)
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.92))
+            .ultronGlassID("top-right-cluster", in: headerGlassNS)
+            .ultronGlassTransition(.matchedGeometry)
+            .transition(rightClusterTransition)
+            .accessibilityLabel("连接与设置")
+        }
+    }
+
+    private var settingsAvatarIcon: some View {
+        Image(systemName: "person")
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(palette.ink)
+            .overlay(alignment: .bottomTrailing) {
+                if let dot = connectionDotColor {
+                    Circle()
+                        .fill(dot)
+                        .frame(width: 7.5, height: 7.5)
+                        .padding(1.5)
+                        .background(palette.paper, in: Circle())
+                        .offset(x: 4.5, y: 3.5)
+                }
+            }
+    }
+
+    private var activeTitleText: String {
+        if let profile = activeChannelProfile, !profile.trimmedName.isEmpty {
+            return profile.trimmedName
+        }
+        if let pending = pendingChannel, !pending.name.isEmpty {
+            return pending.name
+        }
+        if let title = currentTitle, !title.isEmpty { return title }
+        if let first = lines.first(where: { $0.mine })?.text,
+           let clean = Conversation.clean(first) {
+            return String(clean.prefix(24))
+        }
+        return "Ultron"
+    }
+
+    // MARK: - Main Multi-Tab Stage (Persistent Liquid Glass Top Bar & Scroll-Morphing Dock)
+
+    private var mainStage: some View {
+        Group {
+            switch selectedTab {
+            case .chat:
+                conversationStage
+            case .today:
+                TodayHubView(
+                    bridge: contextBridge,
+                    memory: memoryStore,
+                    rhythm: lifeRhythm,
+                    onStartMorningBrief: triggerMorningBriefFromHub,
+                    onStartEveningUnload: startEveningUnloadFromHub,
+                    onDraftBirthdayWish: draftBirthdayWishFromHub,
+                    onOpenCapabilities: {
+                        typing = false
+                        capabilitiesShortcutsInitialExpanded = false
+                        capabilitiesSheet = .bridge
+                    },
+                    scrollDisabled: isDraggingDrawer,
+                    onScrollMetricsChange: handleHubScrollMetrics,
+                    isBusy: isSending || syncState.isSyncing || (historyLoading && !historyIsSilent)
+                )
+            case .memory:
+                MemoryHubView(
+                    memory: memoryStore,
+                    addRequestTrigger: memoryAddTrigger,
+                    scrollDisabled: isDraggingDrawer,
+                    onScrollMetricsChange: handleHubScrollMetrics
+                )
+            }
+        }
+        .ultronSafeAreaBar(edge: .top, spacing: 0, palette: palette) {
+            topBar
+                .frame(maxWidth: 740)
+        }
+        .ultronSafeAreaBar(edge: .bottom, spacing: 0, palette: palette) {
+            bottomStageChrome
+                .frame(maxWidth: 740)
+        }
+    }
+
+    private func selectTab(_ tab: MainTab) {
+        guard selectedTab != tab else {
+            if dockCollapsedByScroll {
+                setDockCollapsed(false)
+            }
+            return
+        }
+        Haptics.soft()
+        if tab != .chat {
+            typing = false
+            if isVoiceActive {
+                finishVoiceCapture()
+            }
+        }
+        dockLastOffsetY = nil
+        dockDeltaAccumulator = 0
+        dockMorphSuppressUntil = Date().addingTimeInterval(0.32)
+        UltronMotion.perform(UltronMotion.dockTab, reduceMotion: reduceMotion) {
+            selectedTab = tab
+            dockCollapsedByScroll = false
+        }
+        if tab == .today && !isPreviewMode {
+            lifeRhythm.reloadFromStorage()
+            Task(priority: .utility) {
+                await contextBridge.refreshAllStatuses()
+                if contextBridge.hasAnyAuthorization {
+                    let stale = contextBridge.snapshot.map { Date().timeIntervalSince($0.updatedAt) > 300 } ?? true
+                    if stale {
+                        await contextBridge.refreshSnapshot()
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Full-Canvas Continuous Conversation Stage
+
+    private var conversationStage: some View {
+        ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    if lines.isEmpty {
+                        emptyOrStateCanvas
+                            .transition(homeExitTransition)
+                    } else {
+                        if let dateLabel = conversationDateLabel {
+                            conversationDateDivider(dateLabel)
+                                .transition(.opacity)
+                        }
+
+                        ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
+                            VStack(alignment: .leading, spacing: 14) {
+                                if newReplyDividerBeforeLineID == line.id {
+                                    newReplyWavyDivider
+                                        .transition(.opacity)
+                                }
+                                messageRow(line, index: index)
+                            }
+                            .id(line.id)
+                            .transition(messageRowTransition(mine: line.mine))
+                        }
+
+                        if isSending && (lines.last?.mine == true) {
+                            thinkingIndicator
+                                .transition(
+                                    reduceMotion
+                                        ? .opacity
+                                        : .opacity.combined(with: .offset(y: 6))
+                                )
+                        } else if case .serverRunning = syncState {
+                            serverRunningIndicator
+                                .transition(
+                                    reduceMotion
+                                        ? .opacity
+                                        : .opacity.combined(with: .offset(y: 6))
+                                )
+                        }
+                    }
+
+                    Color.clear
+                        .frame(height: 24)
+                        .id("bottom-anchor")
+                        .onAppear { handleLegacyBottomAppear() }
+                        .onDisappear { handleLegacyBottomDisappear() }
+                }
+                .frame(maxWidth: 740, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollDisabled(isDraggingDrawer || isDraggingTimestamps)
+            .ultronScrollEdgeSoft(.vertical)
+            .modifier(TimestampRevealPanModifier(
+                enabled: !showHistory && !lines.isEmpty && !isDraggingDrawer,
+                onChanged: { offset in
+                    isDraggingTimestamps = true
+                    timestampRevealOffset = offset
+                },
+                onEnded: {
+                    isDraggingTimestamps = false
+                    UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                        timestampRevealOffset = 0
+                    }
+                }
+            ))
+            .modifier(ScrollBottomTracker(
+                hasLines: !lines.isEmpty,
+                onUpdate: { metrics in
+                    let previousViewport = latestScrollMetrics.safeViewportBucket
+                    let viewportShrank = previousViewport > 0 && metrics.safeViewportBucket < previousViewport
+                    if viewportShrank && pinnedToBottom && !userDragging && !lines.isEmpty {
+                        latestScrollMetrics = metrics
+                        scrollDebounceTask?.cancel()
+                        scrollDebounceTask = nil
+                        programmaticScrollUntil = Date().addingTimeInterval(0.45)
+                        if showScrollToBottom {
+                            setScrollToBottomVisible(false)
+                        }
+                        DispatchQueue.main.async {
+                            if pinnedToBottom && !userDragging && !lines.isEmpty {
+                                scrollToBottom(scroll, animated: true)
+                            }
+                        }
+                        return
+                    }
+                    handleModernScrollGeometry(metrics)
+                },
+                onUserDragChange: handleUserScrollDrag,
+                onScrollPhaseActiveChange: { active in
+                    scrollPhaseActive = active
+                }
+            ))
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
+            .onTapGesture { typing = false }
+            .overlay(alignment: .bottom) {
+                if showScrollToBottom && !lines.isEmpty {
+                    HStack {
+                        Spacer()
+                        Button {
+                            Haptics.soft()
+                            pinnedToBottom = true
+                            hasUnreadBelowBottom = false
+                            setScrollToBottomVisible(false)
+                            if dockCollapsedByScroll {
+                                setDockCollapsed(false)
+                            }
+                            scrollToBottom(scroll, animated: true)
+                        } label: {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(palette.ink)
+                                .floatingCircleSurface(palette, size: 38)
+                                .overlay(alignment: .topTrailing) {
+                                    if hasUnreadBelowBottom {
+                                        Circle()
+                                            .fill(Color.vermilion)
+                                            .frame(width: 7, height: 7)
+                                            .padding(1)
+                                            .background(palette.paper, in: Circle())
+                                            .offset(x: 1, y: -1)
+                                            .transition(.scale.combined(with: .opacity))
+                                    }
+                                }
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.90))
+                        .accessibilityLabel(hasUnreadBelowBottom ? "回到底部（有新回复）" : "回到底部")
+                    }
+                    .frame(maxWidth: 740)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 12)
+                    .transition(scrollButtonTransition)
+                }
+            }
+            .onAppear {
+                if !lines.isEmpty {
+                    DispatchQueue.main.async {
+                        scrollToBottom(scroll, animated: false)
+                    }
+                }
+            }
+            .onChange(of: lines.isEmpty) { _, empty in
+                if empty {
+                    resetScrollIndicators()
+                }
+            }
+            .onChange(of: lines.count) { _, _ in
+                if pinnedToBottom || (isSending && lines.last?.mine == true) {
+                    scrollToBottom(scroll, animated: true)
+                } else if !latestScrollMetrics.isNearBottom && lines.last?.mine == false {
+                    UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                        hasUnreadBelowBottom = true
+                    }
+                }
+            }
+            .onChange(of: lines.last?.text) { _, _ in
+                if pinnedToBottom && !userDragging {
+                    scrollToBottom(scroll, animated: false)
+                } else if !latestScrollMetrics.isNearBottom && lines.last?.mine == false {
+                    if !hasUnreadBelowBottom {
+                        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                            hasUnreadBelowBottom = true
+                        }
+                    }
+                }
+            }
+            .onChange(of: lines.last?.steps.count) { _, _ in
+                if pinnedToBottom && !userDragging {
+                    scrollToBottom(scroll, animated: true)
+                }
+            }
+            .onChange(of: typing) { _, focused in
+                if focused && !lines.isEmpty && pinnedToBottom {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                        scrollToBottom(scroll, animated: true)
+                    }
+                }
+            }
+            .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: showScrollToBottom)
+            .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isSending)
+        }
+    }
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
+        programmaticScrollUntil = Date().addingTimeInterval(animated ? 0.45 : 0.20)
+        if animated && !reduceMotion {
+            withAnimation(UltronMotion.gentle) {
+                proxy.scrollTo("bottom-anchor", anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+        }
+    }
+
+    private func handleModernScrollGeometry(_ metrics: ScrollBottomMetrics) {
+        #if DEBUG
+        if PreviewScene.current == .v13GlassMorph && !userDragging && !scrollPhaseActive {
+            return
+        }
+        #endif
+        latestScrollMetrics = metrics
+
+        if userDragging && !metrics.isNearBottom {
+            pinnedToBottom = false
+        } else if metrics.isNearBottom && !userDragging {
+            pinnedToBottom = true
+        }
+        if metrics.isNearBottom && hasUnreadBelowBottom {
+            hasUnreadBelowBottom = false
+        }
+
+        updateDockForScroll(
+            offsetY: CGFloat(metrics.offsetYBucket),
+            distanceToBottom: CGFloat(metrics.distanceBucket),
+            canScroll: metrics.canScroll,
+            isUserDriven: scrollPhaseActive && Date() >= programmaticScrollUntil,
+            isChatTab: true
+        )
+
+        if !metrics.canScroll || metrics.distanceBucket <= 48 {
+            scrollDebounceTask?.cancel()
+            scrollDebounceTask = nil
+            if showScrollToBottom {
+                setScrollToBottomVisible(false)
+            }
+        } else if metrics.isFarFromBottom && !showScrollToBottom && scrollDebounceTask == nil {
+            if !userDragging && Date() < programmaticScrollUntil {
+                return
+            }
+            scrollDebounceTask = Task {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    scrollDebounceTask = nil
+                    if !lines.isEmpty && latestScrollMetrics.canScroll && latestScrollMetrics.isFarFromBottom && (userDragging || Date() >= programmaticScrollUntil) {
+                        setScrollToBottomVisible(true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleHubScrollMetrics(_ metrics: HubScrollMetrics) {
+        let maxOffset = max(0, metrics.contentHeight - metrics.viewportHeight)
+        let distanceToBottom = max(0, maxOffset - metrics.offsetY)
+        let canScroll = maxOffset > 24
+        updateDockForScroll(
+            offsetY: max(0, metrics.offsetY),
+            distanceToBottom: distanceToBottom,
+            canScroll: canScroll,
+            isUserDriven: true,
+            isChatTab: false
+        )
+    }
+
+    private func updateDockForScroll(
+        offsetY: CGFloat,
+        distanceToBottom: CGFloat,
+        canScroll: Bool,
+        isUserDriven: Bool,
+        isChatTab: Bool
+    ) {
+        #if DEBUG
+        if isPreviewMode && !userDragging && !scrollPhaseActive {
+            return
+        }
+        #endif
+
+        if !canScroll {
+            dockLastOffsetY = offsetY
+            dockDeltaAccumulator = 0
+            if dockCollapsedByScroll {
+                setDockCollapsed(false)
+            }
+            return
+        }
+
+        let now = Date()
+        if now < dockMorphSuppressUntil || !isUserDriven {
+            dockLastOffsetY = offsetY
+            dockDeltaAccumulator = 0
+            return
+        }
+
+        guard let prevY = dockLastOffsetY else {
+            dockLastOffsetY = offsetY
+            return
+        }
+        let delta = offsetY - prevY
+        dockLastOffsetY = offsetY
+
+        // Near very top: always expand back smoothly
+        if offsetY <= 14 {
+            dockDeltaAccumulator = 0
+            if dockCollapsedByScroll {
+                setDockCollapsed(false)
+            }
+            return
+        }
+
+        // Settled near very bottom: expand when pulling back or resting at bottom
+        if distanceToBottom <= 16 && (delta <= 0 || (!userDragging && isChatTab)) {
+            dockDeltaAccumulator = 0
+            if dockCollapsedByScroll {
+                setDockCollapsed(false)
+            }
+            return
+        }
+
+        // Ignore bottom rubber-band over-scroll
+        if distanceToBottom <= 6 && delta > 0 {
+            return
+        }
+
+        if (delta > 0 && dockDeltaAccumulator < 0) || (delta < 0 && dockDeltaAccumulator > 0) {
+            dockDeltaAccumulator = 0
+        }
+        dockDeltaAccumulator += delta
+
+        // Scrolling down content (offsetY increasing > 28pt) -> liquid-collapse Dock
+        if !dockCollapsedByScroll && dockDeltaAccumulator >= 28 && offsetY > 24 {
+            dockDeltaAccumulator = 0
+            setDockCollapsed(true)
+        }
+        // Pulling back up (offsetY decreasing < -18pt) -> liquid-expand Dock
+        else if dockCollapsedByScroll && dockDeltaAccumulator <= -18 {
+            dockDeltaAccumulator = 0
+            setDockCollapsed(false)
+        }
+    }
+
+    private func setDockCollapsed(_ collapsed: Bool) {
+        guard dockCollapsedByScroll != collapsed else { return }
+        dockMorphSuppressUntil = Date().addingTimeInterval(0.32)
+        UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+            dockCollapsedByScroll = collapsed
+        }
+    }
+
+    private func handleUserScrollDrag(_ dragging: Bool) {
+        userDragging = dragging
+        if dragging {
+            programmaticScrollUntil = .distantPast
+        }
+        if dragging && !latestScrollMetrics.isNearBottom {
+            pinnedToBottom = false
+        } else if !dragging && latestScrollMetrics.isNearBottom {
+            pinnedToBottom = true
+        }
+    }
+
+    private func handleLegacyBottomAppear() {
+        guard !usesModernScrollTracking else { return }
+        pinnedToBottom = true
+        hasUnreadBelowBottom = false
+        scrollDebounceTask?.cancel()
+        scrollDebounceTask = nil
+        if showScrollToBottom {
+            setScrollToBottomVisible(false)
+        }
+    }
+
+    private func handleLegacyBottomDisappear() {
+        guard !usesModernScrollTracking, !lines.isEmpty else { return }
+        pinnedToBottom = false
+        scrollDebounceTask?.cancel()
+        scrollDebounceTask = Task {
+            try? await Task.sleep(for: .milliseconds(140))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                scrollDebounceTask = nil
+                if !pinnedToBottom && !lines.isEmpty {
+                    setScrollToBottomVisible(true)
+                }
+            }
+        }
+    }
+
+    private func setScrollToBottomVisible(_ visible: Bool) {
+        guard showScrollToBottom != visible else { return }
+        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+            showScrollToBottom = visible
+        }
+    }
+
+    private func resetScrollIndicators() {
+        scrollDebounceTask?.cancel()
+        scrollDebounceTask = nil
+        pinnedToBottom = true
+        userDragging = false
+        scrollPhaseActive = false
+        showScrollToBottom = false
+        hasUnreadBelowBottom = false
+        dockLastOffsetY = nil
+        dockDeltaAccumulator = 0
+        timestampRevealOffset = 0
+        isDraggingTimestamps = false
+        if !isPreviewMode && dockCollapsedByScroll {
+            setDockCollapsed(false)
+        }
+    }
+
+    // MARK: - Editorial Message Rows (Claude Duet Pure Paper Flow)
+
+    private func deliveryReceipt(for line: Line) -> DeliveryReceipt? {
+        guard line.mine, let lastUserID = lines.last(where: { $0.mine })?.id, line.id == lastUserID else {
+            return nil
+        }
+
+        let isLastLine = (lines.last?.id == line.id)
+        if isLastLine {
+            if isSending && pendingUserLineID == line.id {
+                return .sending
+            }
+            if case .failed = syncState {
+                return .needsVerification
+            }
+            if case .serverRunning = syncState {
+                return .deliveredThinking
+            }
+            return nil
+        }
+
+        if acknowledgedUserLineID == line.id {
+            return .read
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func messageRow(_ line: Line, index: Int) -> some View {
+        let timestampText = Self.shortTimeFormatter.string(from: timestampForLine(line, at: index))
+        let revealProgress = min(1.0, max(0.0, timestampRevealOffset / 28.0))
+
+        SwipeableMessageRow(
+            enabled: !showHistory && !isDraggingDrawer && !isDraggingTimestamps,
+            palette: palette,
+            onQuote: { beginReplyQuote(for: line) }
+        ) {
+            ZStack(alignment: .trailing) {
+                Group {
+                    if line.mine {
+                        userMessageRow(line)
+                    } else {
+                        assistantMessageRow(line)
+                    }
+                }
+                .offset(x: -timestampRevealOffset)
+
+                if timestampRevealOffset > 1 {
+                    Text(verbatim: timestampText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(palette.tertiaryInk)
+                        .frame(width: 44, alignment: .trailing)
+                        .offset(x: 48 - min(48, timestampRevealOffset))
+                        .opacity(Double(revealProgress))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+    }
+
+    private func userMessageRow(_ line: Line) -> some View {
+        let receipt = deliveryReceipt(for: line)
+        let parsed = StructuredUserMessage.parse(line.text)
+        let split = Self.splitQuotedReply(from: parsed.displayText)
+        let quotedText = split.quote
+        let rawDisplayBody = split.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayBody = rawDisplayBody.isEmpty
+            ? (parsed.attachments.first?.title ?? parsed.previewTitle)
+            : rawDisplayBody
+        let bubbleTint = activeChannelTint
+        let bubbleFill = bubbleTint.userBubbleBackground(for: theme)
+        let bubbleBorder = bubbleTint.userBubbleBorder(for: theme)
+        let accentColor = bubbleTint.foreground(for: theme)
+        let hasAttachments = !parsed.attachments.isEmpty
+        let isContextExpanded = expandedContextLineIDs.contains(line.id)
+
+        return VStack(alignment: .trailing, spacing: 5) {
+            if let quotedText {
+                quotedReplyPreviewHeader(quotedText)
+                    .padding(.leading, 44)
+                    .padding(.trailing, 4)
+            }
+
+            HStack {
+                Spacer(minLength: 48)
+                VStack(alignment: .leading, spacing: 4.5) {
+                    if parsed.kind == .morningBrief {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("今日晨报")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(accentColor.opacity(0.90))
+                    } else if parsed.kind == .eveningUnload {
+                        HStack(spacing: 4) {
+                            Image(systemName: "mic.fill")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("晚间卸载")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(accentColor.opacity(0.90))
+                    }
+
+                    Text(verbatim: displayBody)
+                        .font(.body)
+                        .lineSpacing(5)
+                        .foregroundStyle(palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10.5)
+                .background(
+                    bubbleFill,
+                    in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(bubbleBorder, lineWidth: 0.7)
+                )
+                #if os(iOS)
+                .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 22, style: .continuous))
+                #else
+                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                #endif
+                .contextMenu {
+                    Button {
+                        MessageBody.copy(displayBody)
+                        showToast("消息已复制")
+                    } label: {
+                        Label("复制消息", systemImage: "doc.on.doc")
+                    }
+
+                    if hasAttachments || quotedText != nil {
+                        Button {
+                            MessageBody.copy(line.text)
+                            showToast("完整原文已复制")
+                        } label: {
+                            Label("复制完整发送原文", systemImage: "doc.plaintext")
+                        }
+                    }
+
+                    Button {
+                        beginReplyQuote(for: line)
+                    } label: {
+                        Label("引用回复", systemImage: "arrowshape.turn.up.left")
+                    }
+                }
+            }
+
+            if hasAttachments {
+                userContextAttachmentDisclosure(
+                    lineID: line.id,
+                    summaryLabel: parsed.summaryLabel ?? "已附带端侧上下文",
+                    attachments: parsed.attachments,
+                    expanded: isContextExpanded
+                )
+            }
+
+            if let receipt {
+                deliveryReceiptLabel(receipt)
+                    .padding(.trailing, 8)
+                    .transition(.opacity)
+            }
+        }
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: receipt)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isContextExpanded)
+    }
+
+    private func quotedReplyPreviewHeader(_ quoteText: String) -> some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            Spacer(minLength: 0)
+
+            Text(verbatim: quoteText)
+                .font(.caption)
+                .foregroundStyle(palette.secondaryInk)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(
+                    palette.surfaceSoft.opacity(palette.isDark ? 0.78 : 0.92),
+                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .stroke(palette.hairline.opacity(0.8), lineWidth: 0.6)
+                )
+
+            // Fine Duet-style right-angle connector ┐ linking quote card down into the user bubble
+            QuoteElbowConnector()
+                .stroke(
+                    palette.tertiaryInk.opacity(palette.isDark ? 0.45 : 0.36),
+                    style: StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round)
+                )
+                .frame(width: 14, height: 18)
+                .offset(y: 6)
+                .padding(.trailing, 12)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("引用消息：\(quoteText)")
+    }
+
+    private func userContextAttachmentDisclosure(
+        lineID: UUID,
+        summaryLabel: String,
+        attachments: [StructuredUserMessage.Attachment],
+        expanded: Bool
+    ) -> some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            Button {
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    if expanded {
+                        expandedContextLineIDs.remove(lineID)
+                    } else {
+                        expandedContextLineIDs.insert(lineID)
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.secondaryInk)
+
+                    Text(verbatim: summaryLabel)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(palette.secondaryInk)
+                        .lineLimit(1)
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryInk)
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
+                }
+                .padding(.horizontal, 10.5)
+                .padding(.vertical, 5.5)
+                .background(
+                    palette.surfaceSoft.opacity(palette.isDark ? 0.66 : 0.84),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .stroke(palette.hairline.opacity(0.82), lineWidth: 0.65)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(summaryLabel)
+            .accessibilityHint(expanded ? "轻点收起附带的端侧上下文" : "轻点展开查看附带的脱敏明文")
+
+            if expanded {
+                HStack {
+                    Spacer(minLength: 36)
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(attachments.enumerated()), id: \.element.id) { idx, item in
+                            if idx > 0 {
+                                Rectangle()
+                                    .fill(palette.hairline)
+                                    .frame(height: 0.5)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: item.title)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(palette.ink.opacity(0.84))
+                                Text(verbatim: item.body)
+                                    .font(.caption)
+                                    .foregroundStyle(palette.secondaryInk)
+                                    .lineSpacing(3.5)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 11)
+                    .background(
+                        palette.codeSurface,
+                        in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .stroke(palette.hairline.opacity(0.85), lineWidth: 0.7)
+                    )
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func assistantMessageRow(_ line: Line) -> some View {
+        let streamingThis = isSending && lines.last?.id == line.id
+        let hasSteps = !line.steps.isEmpty
+        let hasText = !line.text.isEmpty
+
+        if hasSteps {
+            VStack(alignment: .leading, spacing: hasText ? 10 : 0) {
+                activityLineageCapsule(for: line, isActive: streamingThis)
+
+                if hasText {
+                    MessageBody(text: line.text, plain: streamingThis, showCopyFeedback: { showToast($0) })
+                        .foregroundStyle(palette.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.trailing, 4)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            MessageBody(text: line.text, plain: streamingThis, showCopyFeedback: { showToast($0) })
+                .foregroundStyle(palette.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 4)
+        }
+    }
+
+    private func activityLineageCapsule(for line: Line, isActive: Bool) -> some View {
+        let expanded = expandedLineageLineIDs.contains(line.id)
+        let steps = line.steps
+        let count = steps.count
+        let hasFailed = steps.contains { $0.state == .failed }
+        let hasPendingPause = !isActive && steps.contains { $0.state == .running }
+        let summaryLabel = isActive
+            ? "正在处理 · 已执行 \(count) 步"
+            : "已参考 \(count) 项步骤"
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    if expanded {
+                        expandedLineageLineIDs.remove(line.id)
+                    } else {
+                        expandedLineageLineIDs.insert(line.id)
+                    }
+                }
+            } label: {
+                HStack(spacing: 6.5) {
+                    if isActive {
+                        PulseDot(color: .vermilion, size: 4.5, active: true)
+                            .frame(width: 11, height: 11)
+                    } else if hasFailed || hasPendingPause {
+                        Image(systemName: hasFailed ? "exclamationmark.circle.fill" : "clock.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.amberWarm)
+                    } else {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.jade)
+                    }
+
+                    Text(summaryLabel)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(isActive ? palette.ink : palette.secondaryInk)
+                        .contentTransition(.numericText(value: Double(count)))
+                        .lineLimit(1)
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryInk)
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
+                }
+                .padding(.horizontal, 11.5)
+                .padding(.vertical, 6.5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(summaryLabel)
+            .accessibilityHint(expanded ? "轻点收起执行步骤" : "轻点展开执行步骤")
+
+            if expanded {
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 11.5)
+
+                VStack(alignment: .leading, spacing: 8.5) {
+                    ForEach(steps) { step in
+                        HStack(alignment: .top, spacing: 8) {
+                            activityStepStateIcon(step.state, isActive: isActive)
+                                .frame(width: 14, height: 15, alignment: .center)
+                                .padding(.top, 0.5)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: step.title)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(palette.ink.opacity(0.92))
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                if let detail = step.detail, !detail.isEmpty {
+                                    Text(verbatim: detail)
+                                        .font(.caption2)
+                                        .foregroundStyle(palette.secondaryInk)
+                                        .lineSpacing(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .frame(maxWidth: expanded ? .infinity : nil, alignment: .leading)
+        .background(
+            palette.surfaceSoft.opacity(palette.isDark ? 0.68 : 0.80),
+            in: RoundedRectangle(cornerRadius: expanded ? 16 : 18, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: expanded ? 16 : 18, style: .continuous)
+                .stroke(palette.hairline.opacity(0.85), lineWidth: 0.7)
+        )
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: expanded)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: steps)
+    }
+
+    @ViewBuilder
+    private func activityStepStateIcon(_ state: ActivityStep.State, isActive: Bool) -> some View {
+        switch state {
+        case .running:
+            if isActive {
+                PulseDot(color: .vermilion, size: 4, active: true)
+            } else {
+                Image(systemName: "clock.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.amberWarm)
+            }
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color.jade)
+        case .failed:
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color.amberWarm)
+        }
+    }
+
+    @ViewBuilder
+    private func deliveryReceiptLabel(_ receipt: DeliveryReceipt) -> some View {
+        Group {
+            switch receipt {
+            case .sending:
+                HStack(spacing: 4) {
+                    PulseDot(color: palette.tertiaryInk, size: 3.5, active: true)
+                    Text("发送中…")
+                }
+                .foregroundStyle(palette.tertiaryInk)
+            case .read:
+                HStack(spacing: 3) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 8.5, weight: .semibold))
+                    Text("已读")
+                }
+                .foregroundStyle(palette.tertiaryInk)
+            case .deliveredThinking:
+                Text("已送达 · 思考中")
+                    .foregroundStyle(palette.tertiaryInk)
+            case .needsVerification:
+                HStack(spacing: 3.5) {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 9.5, weight: .medium))
+                    Text("待核对")
+                }
+                .foregroundStyle(Color.amberWarm)
+            }
+        }
+        .font(.caption2)
+        .contentTransition(.opacity)
+    }
+
+    private func conversationDateDivider(_ label: String) -> some View {
+        HStack(spacing: 10) {
+            Rectangle()
+                .fill(palette.hairline.opacity(0.8))
+                .frame(height: 0.5)
+                .frame(maxWidth: 44)
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(palette.tertiaryInk)
+                .tracking(0.4)
+            Rectangle()
+                .fill(palette.hairline.opacity(0.8))
+                .frame(height: 0.5)
+                .frame(maxWidth: 44)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 2)
+        .padding(.bottom, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("对话日期：\(label)")
+    }
+
+    private var newReplyWavyDivider: some View {
+        HStack(spacing: 10) {
+            WavyLineShape(amplitude: 1.6, wavelength: 10)
+                .stroke(
+                    Color.vermilion.opacity(palette.isDark ? 0.72 : 0.58),
+                    style: StrokeStyle(lineWidth: 1.15, lineCap: .round)
+                )
+                .frame(height: 6)
+
+            Text("新回复")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Color.vermilion)
+                .fixedSize()
+
+            WavyLineShape(amplitude: 1.6, wavelength: 10)
+                .stroke(
+                    Color.vermilion.opacity(palette.isDark ? 0.72 : 0.58),
+                    style: StrokeStyle(lineWidth: 1.15, lineCap: .round)
+                )
+                .frame(height: 6)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("以下为新回复")
+    }
+
+    private var thinkingIndicator: some View {
+        HStack(spacing: 7) {
+            PulseDot(color: .vermilion, size: 5, active: true)
+                .frame(width: 11, height: 11)
+            ShimmerText("正在仔细思考", font: .footnote.weight(.medium))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(
+            palette.surface.opacity(palette.isDark ? 0.80 : 0.92),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .stroke(palette.hairline.opacity(0.9), lineWidth: 0.7)
+        )
+        .padding(.top, 2)
+    }
+
+    private var serverRunningIndicator: some View {
+        HStack(spacing: 7) {
+            PulseDot(color: .vermilion, size: 4.5, active: true)
+                .frame(width: 11, height: 11)
+            ShimmerText("正在续写，稍后自动更新…", font: .footnote)
+        }
+        .padding(.top, 2)
+    }
+
+    // MARK: - Distinct Empty / Skeleton Syncing / Disconnected / Confirmed-Empty Canvas
+
+    @ViewBuilder
+    private var emptyOrStateCanvas: some View {
+        switch syncState {
+        case .syncing(let silent) where !silent:
+            ConversationSkeletonView(palette: palette)
+                .transition(.opacity)
+
+        case .failed(let failure):
+            VStack(spacing: 18) {
+                Image(systemName: failureIcon(failure))
+                    .font(.system(size: 32, weight: .light))
+                    .foregroundStyle(Color.amberWarm)
+
+                VStack(spacing: 6) {
+                    Text(failureTitle(failure))
+                        .font(.system(size: 21, weight: .medium, design: .serif))
+                        .foregroundStyle(palette.ink)
+                    Text(failureDetail(failure))
+                        .font(.footnote)
+                        .foregroundStyle(palette.secondaryInk)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(4)
+                        .frame(maxWidth: 300)
+                }
+
+                HStack(spacing: 10) {
+                    switch failure {
+                    case .authExpired:
+                        Button {
+                            Haptics.tap()
+                            openSettings(destination: .accountAndNetwork)
+                        } label: {
+                            Text("重新登录")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 11)
+                                .background(Color.vermilion, in: Capsule())
+                        }
+                        .buttonStyle(PressScaleStyle())
+
+                    case .tailnetNeedsLogin:
+                        Button {
+                            Haptics.tap()
+                            openSettings(destination: .accountAndNetwork)
+                        } label: {
+                            Text("去授权私网")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 11)
+                                .background(Color.vermilion, in: Capsule())
+                        }
+                        .buttonStyle(PressScaleStyle())
+
+                    case .mtlsNotConfigured:
+                        Button {
+                            Haptics.tap()
+                            openSettings(destination: .directMTLS)
+                        } label: {
+                            Text("去配置 mTLS")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 11)
+                                .background(Color.vermilion, in: Capsule())
+                        }
+                        .buttonStyle(PressScaleStyle())
+
+                    case .network, .invalidResponse, .approvalUnsupported:
+                        if gateway.selected != nil {
+                            Button {
+                                Haptics.tap()
+                                restore()
+                            } label: {
+                                Label("重试同步", systemImage: "arrow.clockwise")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(Color.white)
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 11)
+                                    .background(Color.vermilion, in: Capsule())
+                            }
+                            .buttonStyle(PressScaleStyle())
+                        }
+
+                        Button {
+                            Haptics.tap()
+                            openSettings(destination: .accountAndNetwork)
+                        } label: {
+                            Text("检查连接")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(gateway.selected == nil ? Color.white : palette.ink)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 11)
+                                .background(
+                                    gateway.selected == nil ? Color.vermilion : palette.surface,
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .stroke(
+                                            gateway.selected == nil ? Color.clear : palette.hairline,
+                                            lineWidth: 0.8
+                                        )
+                                )
+                        }
+                        .buttonStyle(PressScaleStyle())
+                    }
+                }
+                .padding(.top, 4)
+
+                Button("或者开始一段新对话", action: compose)
+                    .font(.footnote)
+                    .foregroundStyle(palette.tertiaryInk)
+                    .buttonStyle(.plain)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 96)
+
+        default:
+            if let pending = pendingChannel {
+                pendingChannelCanvas(pending)
+            } else if live && confirmedEmpty && (activeSessionID != nil || isPreviewMode) {
+                VStack(spacing: 14) {
+                    if let custom = activeCustomChannelAppearance {
+                        ChannelIconBadge(
+                            icon: custom.icon,
+                            tint: custom.tint,
+                            size: 48,
+                            cornerRadius: 15,
+                            emphasized: true
+                        )
+                    } else {
+                        AssistantMark(mode: .idle)
+                            .frame(width: 40, height: 40)
+                            .opacity(0.9)
+                    }
+                    Text("这段对话还没有消息")
+                        .font(.system(size: 22, weight: .medium, design: .serif))
+                        .foregroundStyle(palette.ink)
+                    Text("在下方输入内容，即可接着这段记录开始聊。")
+                        .font(.footnote)
+                        .foregroundStyle(palette.secondaryInk)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 110)
+            } else {
+                welcomeHomeView
+            }
+        }
+    }
+
+    private func pendingChannelCanvas(_ pending: PendingChannel) -> some View {
+        let accent = pending.tint.foreground(for: theme)
+        let hasNote = !pending.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(spacing: 20) {
+            VStack(spacing: 14) {
+                ChannelIconBadge(
+                    icon: pending.icon,
+                    tint: pending.tint,
+                    size: 64,
+                    cornerRadius: 20,
+                    emphasized: true
+                )
+                .shadow(
+                    color: accent.opacity(palette.isDark ? 0.24 : 0.14),
+                    radius: 16,
+                    x: 0,
+                    y: 6
+                )
+
+                VStack(spacing: 6) {
+                    Text(verbatim: pending.name)
+                        .font(.system(size: 26, weight: .semibold, design: .serif))
+                        .foregroundStyle(palette.ink)
+                        .multilineTextAlignment(.center)
+
+                    if pending.isPrimary {
+                        Text("发送首条消息后将设为主频道")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(pending.tint.wash(for: theme), in: Capsule())
+                    }
+                }
+            }
+
+            if hasNote {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.alignleft")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(accent)
+                        Text("频道说明")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(palette.secondaryInk)
+                        Spacer()
+                    }
+                    Text(verbatim: pending.note)
+                        .font(.subheadline)
+                        .foregroundStyle(palette.ink.opacity(0.92))
+                        .lineSpacing(4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(16)
+                .frame(maxWidth: 420, alignment: .leading)
+                .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(pending.tint.stroke(for: theme), lineWidth: 0.8)
+                )
+                .shadow(color: palette.shadow, radius: 12, x: 0, y: 4)
+
+                Button {
+                    sendPendingChannelIntro()
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                        Text("带入频道说明开始聊")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 11.5)
+                    .background(accent, in: Capsule())
+                    .shadow(color: accent.opacity(palette.isDark ? 0.28 : 0.22), radius: 10, x: 0, y: 4)
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.96))
+                .disabled(isSending)
+
+                Text("也可直接在下方输入首条消息，将自动附上说明并在 Hermes 创建频道。")
+                    .font(.caption)
+                    .foregroundStyle(palette.tertiaryInk)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+            } else {
+                Text("在下方发送首条消息，即可在 Hermes 创建「\(pending.name)」频道并自动绑定。")
+                    .font(.footnote)
+                    .foregroundStyle(palette.secondaryInk)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(4)
+                    .frame(maxWidth: 300)
+            }
+
+            Button {
+                openEditPendingChannel()
+            } label: {
+                Label("编辑频道设置", systemImage: "slider.horizontal.3")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(palette.secondaryInk)
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, typing ? 24 : 74)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+    }
+
+    private var welcomeHomeView: some View {
+        VStack(alignment: .leading, spacing: 26) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(todayLabel)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(palette.tertiaryInk)
+                    .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.0, reduceMotion: reduceMotion))
+
+                Text(greeting)
+                    .font(.system(size: 35, weight: .semibold, design: .serif))
+                    .foregroundStyle(palette.ink)
+                    .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.05, reduceMotion: reduceMotion))
+
+                Text("今天想一起处理什么？")
+                    .font(.system(size: 24, weight: .regular, design: .serif))
+                    .foregroundStyle(palette.secondaryInk)
+                    .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.09, reduceMotion: reduceMotion))
+            }
+            .padding(.top, typing ? 18 : 54)
+            .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+
+            if live, let snapshot = realTodaySnapshot {
+                todayBriefCard(snapshot)
+                    .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.11, reduceMotion: reduceMotion))
+                    .opacity(typing ? 0.62 : 1.0)
+                    .scaleEffect(typing && !reduceMotion ? 0.985 : 1.0, anchor: .top)
+                    .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+            }
+
+            homeCardsSection
+                .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.14, reduceMotion: reduceMotion))
+                .opacity(typing ? 0.62 : 1.0)
+                .scaleEffect(typing && !reduceMotion ? 0.985 : 1.0, anchor: .top)
+                .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+
+            if shouldShowQuietCapabilitiesEntry {
+                quietCapabilitiesEntry
+                    .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.17, reduceMotion: reduceMotion))
+                    .opacity(typing ? 0.45 : 1.0)
+                    .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onAppear {
+            if !homeRevealed {
+                DispatchQueue.main.async {
+                    homeRevealed = true
+                }
+            }
+        }
+        .onDisappear {
+            homeRevealed = false
+        }
+    }
+
+    private func todayBriefCard(_ snapshot: TodayBriefSnapshot) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Button {
+                Haptics.soft()
+                typing = false
+                contextPreviewTarget = .schedule
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sun.horizon.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Color.vermilion)
+                        Text("今日概览")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(palette.secondaryInk)
+                    }
+
+                    Text(verbatim: snapshot.compactHeadline)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+
+                    if let next = snapshot.nextUpcomingEvent {
+                        let dayPrefix = Calendar.current.isDateInToday(next.startDate) ? "下一场" : "明日"
+                        HStack(spacing: 4) {
+                            Text("\(dayPrefix) \(next.shortStartLabel)")
+                                .font(.caption.weight(.medium).monospacedDigit())
+                                .foregroundStyle(Color.vermilion.opacity(0.92))
+                            Text(verbatim: "· \(next.title)")
+                                .font(.caption)
+                                .foregroundStyle(palette.secondaryInk)
+                                .lineLimit(1)
+                        }
+                    } else if let firstReminder = snapshot.pendingReminders.first {
+                        Text(verbatim: "待办 · \(firstReminder.title)")
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryInk)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("预览本机今日日程与提醒摘要")
+
+            Button {
+                sendMorningBrief(using: snapshot)
+            } label: {
+                HStack(spacing: 4.5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("今日晨报")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8.5)
+                .background(Color.vermilion, in: Capsule())
+                .shadow(
+                    color: Color.vermilion.opacity(palette.isDark ? 0.28 : 0.20),
+                    radius: 8,
+                    x: 0,
+                    y: 3
+                )
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.95))
+            .disabled(isSending || probing || syncState.isForegroundSyncing)
+            .accessibilityLabel("生成今日晨报")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 0.8)
+        )
+        .shadow(color: palette.shadow, radius: 12, x: 0, y: 4)
+    }
+
+    private var quietCapabilitiesEntry: some View {
+        Button {
+            Haptics.tap()
+            typing = false
+            capabilitiesSheet = .bridge
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "calendar.badge.plus")
+                    .font(.system(size: 11.5, weight: .medium))
+                Text("接入日历、提醒或个人偏好")
+                    .font(.footnote)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .foregroundStyle(palette.tertiaryInk)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("接入日历、提醒或个人偏好")
+    }
+
+    @ViewBuilder
+    private var homeCardsSection: some View {
+        if !live {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    AssistantMark(mode: .idle).frame(width: 28, height: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("连接你的 Hermes")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.ink)
+                        Text(gateway.transportMode == .directMTLS
+                             ? "经 HTTPS + mTLS 与 Authentik 安全接入"
+                             : "经内置 Tailscale 私网与 Authentik 安全接入")
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryInk)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        Haptics.tap()
+                        settings = true
+                    } label: {
+                        Text("开始连接")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(Color.vermilion, in: Capsule())
+                    }
+                    .buttonStyle(PressScaleStyle())
+
+                    Text("未连接前仅限本机临时体验")
+                        .font(.caption)
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(palette.hairline, lineWidth: 0.8)
+            )
+            .shadow(color: palette.shadow, radius: 14, x: 0, y: 6)
+        } else if !recentQuickItems.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("继续之前的工作")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(palette.tertiaryInk)
+                    Spacer()
+                    Button(action: openHistory) {
+                        HStack(spacing: 3) {
+                            Text("全部记录")
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(palette.secondaryInk)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                ForEach(recentQuickItems) { item in
+                    let profile = channels.profile(for: item.id)
+                    let displayTitle = channels.displayName(for: item)
+                    Button {
+                        Haptics.tap()
+                        selectConversation(item)
+                    } label: {
+                        HStack(alignment: .center, spacing: 12) {
+                            if let profile {
+                                ChannelIconBadge(
+                                    icon: profile.icon,
+                                    tint: profile.tint,
+                                    size: 30,
+                                    cornerRadius: 9,
+                                    emphasized: profile.isPrimary
+                                )
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: displayTitle)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(palette.ink)
+                                    .lineLimit(1)
+                                if let detail = item.detail {
+                                    Text(verbatim: detail)
+                                        .font(.caption)
+                                        .foregroundStyle(palette.secondaryInk)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            if let date = item.date {
+                                Text(relativeLabel(date))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(palette.tertiaryInk)
+                            }
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(palette.tertiaryInk)
+                        }
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 13)
+                        .background(palette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(palette.hairline, lineWidth: 0.8)
+                        )
+                    }
+                    .buttonStyle(PressScaleStyle(scale: 0.985))
+                }
+            }
+        } else {
+            Button(action: openHistory) {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.subheadline)
+                        .foregroundStyle(palette.secondaryInk)
+                    Text("查看历史对话")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.ink)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+                .background(palette.surface, in: Capsule())
+                .overlay(Capsule().stroke(palette.hairline, lineWidth: 0.8))
+            }
+            .buttonStyle(PressScaleStyle())
+        }
+    }
+
+    // MARK: - Bottom Floating Liquid Glass Composer, Recovery Banner & Scroll-Morphing Dock
+
+    private var bottomStageChrome: some View {
+        VStack(spacing: 8) {
+            if selectedTab == .chat {
+                if let notice = activeApprovalNotice {
+                    approvalNoticeCard(notice)
+                        .padding(.horizontal, 16)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                        )
+                } else if !lines.isEmpty, case .failed(let failure) = syncState, failure != .approvalUnsupported {
+                    inlineRecoveryBanner(failure)
+                        .padding(.horizontal, 16)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                        )
+                }
+
+                if replySpeaker.isSpeaking {
+                    speakingReplyCapsule
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                        )
+                }
+
+                if let candidate = pendingMemoryCandidate, !isVoiceActive {
+                    memoryCandidateChip(candidate)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                        )
+                }
+
+                if isEveningUnloadMode && !isVoiceActive {
+                    eveningUnloadModeChip
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                        )
+                }
+
+                if hasActiveContextChips && !isVoiceActive {
+                    composerContextChipsBar
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                        )
+                }
+
+                if let quote = activeReplyQuote, !isVoiceActive {
+                    replyQuoteComposerBar(quote)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                        )
+                }
+
+                if !queuedPrompts.isEmpty && !isVoiceActive {
+                    queuedPromptsBar
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                        )
+                }
+            }
+
+            // Unified Claude Duet Liquid Glass container morphing smoothly between 2-row expanded & 1-row droplet+composer
+            UltronGlassContainer(spacing: 10) {
+                if isDockExpanded {
+                    VStack(spacing: 8) {
+                        if selectedTab == .chat {
+                            composer
+                                .ultronGlassID("ultron-composer", in: dockGlassNS)
+                                .ultronGlassTransition(.matchedGeometry)
+                                .padding(.horizontal, 16)
+                        }
+
+                        expandedDockRow
+                    }
+                } else if isChatScrollCollapsedMorph {
+                    HStack(alignment: .bottom, spacing: 10) {
+                        collapsedDockDropletButton
+
+                        composer
+                            .frame(maxWidth: .infinity)
+                            .ultronGlassID("ultron-composer", in: dockGlassNS)
+                            .ultronGlassTransition(.matchedGeometry)
+                    }
+                    .padding(.horizontal, 16)
+                } else if selectedTab == .chat {
+                    composer
+                        .ultronGlassID("ultron-composer", in: dockGlassNS)
+                        .ultronGlassTransition(.matchedGeometry)
+                        .padding(.horizontal, 16)
+                } else {
+                    HStack {
+                        collapsedDockDropletButton
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+        }
+        .padding(.top, selectedTab == .chat ? 6 : 4)
+        .padding(.bottom, 8)
+        .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: selectedTab)
+        .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: isDockExpanded)
+        .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: isChatScrollCollapsedMorph)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: syncState)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: activeApprovalNotice)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: pendingMemoryCandidate)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: activeReplyQuote)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: queuedPrompts)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: replySpeaker.isSpeaking)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: isEveningUnloadMode)
+        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: isVoiceActive)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: hasActiveContextChips)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: attachLocalSchedule)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: attachPersonalMemory)
+    }
+
+    private var expandedDockRow: some View {
+        HStack(spacing: 10) {
+            // 1) Continuous single Liquid Glass segmented capsule (Duet restrained monochrome ink)
+            HStack(spacing: 2) {
+                ForEach(MainTab.allCases) { tab in
+                    dockTabButton(tab)
+                }
+            }
+            .padding(4)
+            .frame(height: 48)
+            .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
+            .ultronGlassID("ultron-dock-tabs", in: dockGlassNS)
+            .ultronGlassTransition(.matchedGeometry)
+
+            // 2) Equal-height standalone circular Liquid Glass quick button
+            dockTrailingActionButton
+                .frame(width: 48, height: 48)
+                .ultronGlass(.regular, in: Circle(), interactive: true, palette: palette)
+                .ultronGlassID("ultron-dock-action", in: dockGlassNS)
+                .ultronGlassTransition(.matchedGeometry)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .scale(scale: 0.72).combined(with: .opacity)
+                )
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var collapsedDockDropletButton: some View {
+        Button {
+            Haptics.soft()
+            setDockCollapsed(false)
+        } label: {
+            Image(systemName: selectedTab.activeIcon)
+                .font(.system(size: 16.5, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 48, height: 48)
+                .contentShape(Circle())
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.92))
+        .ultronGlass(.regular, in: Circle(), interactive: true, palette: palette)
+        .ultronGlassID("ultron-dock-tabs", in: dockGlassNS)
+        .ultronGlassTransition(.matchedGeometry)
+        .accessibilityLabel("展开底部导航栏")
+    }
+
+    private func dockTabButton(_ tab: MainTab) -> some View {
+        let isSelected = (selectedTab == tab)
+        return Button {
+            selectTab(tab)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: isSelected ? tab.activeIcon : tab.icon)
+                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? palette.ink : palette.secondaryInk)
+                    .contentTransition(.symbolEffect(.replace))
+
+                Text(tab.title)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? palette.ink : palette.secondaryInk)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.9)
+            }
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(palette.dockActivePillFill)
+                        .overlay {
+                            Capsule()
+                                .stroke(palette.dockActivePillStroke, lineWidth: 0.65)
+                        }
+                        .matchedGeometryEffect(id: "dock-active-segment", in: dockSegmentNS)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(tab.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var dockTrailingActionButton: some View {
+        switch selectedTab {
+        case .chat:
+            Button(action: compose) {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.90))
+            .disabled(isSending)
+            .opacity(isSending ? 0.45 : 1)
+            .accessibilityLabel("新建对话")
+
+        case .today:
+            Button {
+                triggerMorningBriefFromHub()
+            } label: {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.90))
+            .disabled(isSending || probing || syncState.isForegroundSyncing)
+            .opacity((isSending || probing || syncState.isForegroundSyncing) ? 0.45 : 1)
+            .accessibilityLabel("生成今日晨报")
+
+        case .memory:
+            Button {
+                Haptics.tap()
+                memoryAddTrigger += 1
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.90))
+            .accessibilityLabel("添加偏好")
+        }
+    }
+
+    private var speakingReplyCapsule: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "speaker.wave.2.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color.vermilion)
+
+            Text("正在朗读回复")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(palette.ink)
+
+            Spacer(minLength: 4)
+
+            Button {
+                Haptics.soft()
+                replySpeaker.stop()
+            } label: {
+                Text("停止朗读")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(palette.ink)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(palette.surfaceSoft, in: Capsule())
+                    .overlay(Capsule().stroke(palette.hairline, lineWidth: 0.6))
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.94))
+        }
+        .padding(.leading, 13)
+        .padding(.trailing, 8)
+        .padding(.vertical, 7)
+        .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
+        .padding(.horizontal, 16)
+    }
+
+    private func replyQuoteComposerBar(_ quote: ReplyQuoteContext) -> some View {
+        HStack(spacing: 9) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(Color.vermilion.opacity(0.85))
+                .frame(width: 2.5, height: 24)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrowshape.turn.up.left.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text("引用 \(quote.senderLabel)")
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(palette.secondaryInk)
+
+                Text(verbatim: quote.previewText)
+                    .font(.caption)
+                    .foregroundStyle(palette.ink.opacity(0.90))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                    activeReplyQuote = nil
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(palette.secondaryInk)
+                    .frame(width: 24, height: 24)
+                    .background(palette.surfaceSoft.opacity(0.85), in: Circle())
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.90))
+            .accessibilityLabel("取消引用回复")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.vertical, 8)
+        .ultronGlass(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous), interactive: true, palette: palette)
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(palette.hairline.opacity(0.72), lineWidth: 0.65)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var queuedPromptsBar: some View {
+        VStack(spacing: 5) {
+            ForEach(Array(queuedPrompts.prefix(3).enumerated()), id: \.offset) { index, item in
+                let displayPreview = Self.splitQuotedReply(from: item).body
+                HStack(spacing: 7) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.vermilion)
+
+                    Text("已排队")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.vermilion)
+
+                    Text("·")
+                        .font(.caption2)
+                        .foregroundStyle(palette.tertiaryInk)
+
+                    Text(verbatim: displayPreview)
+                        .font(.caption)
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if index == 2 && queuedPrompts.count > 3 {
+                        Text("+\(queuedPrompts.count - 3)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(palette.secondaryInk)
+                    }
+
+                    Button {
+                        Haptics.soft()
+                        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                            if queuedPrompts.indices.contains(index) {
+                                queuedPrompts.remove(at: index)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(palette.secondaryInk)
+                            .frame(width: 22, height: 22)
+                            .background(palette.surfaceSoft.opacity(0.85), in: Circle())
+                    }
+                    .buttonStyle(PressScaleStyle(scale: 0.90))
+                    .accessibilityLabel("取消这条排队消息")
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 7)
+                .padding(.vertical, 6.5)
+                .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
+                .overlay {
+                    Capsule()
+                        .stroke(palette.hairline.opacity(0.70), lineWidth: 0.6)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func approvalNoticeCard(_ notice: ApprovalNotice) -> some View {
+        let isClarify = (notice.kind == .clarify)
+        let accent: Color = isClarify ? .vermilion : .amberWarm
+        let badgeLabel = isClarify ? "需要补充说明" : "需要您确认"
+        let iconName = isClarify ? "questionmark.bubble" : "hand.raised"
+
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: iconName)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(accent)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        accent.opacity(palette.isDark ? 0.20 : 0.12),
+                        in: Circle()
+                    )
+
+                VStack(alignment: .leading, spacing: 3.5) {
+                    Text(badgeLabel)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent)
+
+                    Text(verbatim: notice.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(2)
+
+                    if let detail = notice.detail, !detail.isEmpty {
+                        Text(verbatim: detail)
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryInk)
+                            .lineSpacing(2.5)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    dismissApprovalNoticeWithUndo(notice)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(palette.secondaryInk)
+                        .frame(width: 26, height: 26)
+                        .background(palette.surfaceSoft, in: Circle())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.90))
+                .accessibilityLabel("稍后隐藏此确认卡片")
+            }
+
+            Text("当前版本暂不支持手机端直接批准，请在 Hermes 桌面/服务端确认后点击下方同步。")
+                .font(.caption2)
+                .foregroundStyle(palette.tertiaryInk)
+                .lineSpacing(2.5)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                Haptics.tap()
+                if isPreviewMode {
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        activeApprovalNotice = nil
+                        if syncState == .failed(.approvalUnsupported) {
+                            syncState = .idle
+                        }
+                    }
+                    showToast("对话已是最新状态")
+                } else {
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        activeApprovalNotice = nil
+                    }
+                    restore()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                    Text("已确认 · 重新同步")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(palette.isDark ? palette.paper : Color.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9.5)
+                .background(palette.ink, in: Capsule())
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.97))
+            .disabled(isSending || syncState.isForegroundSyncing)
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 14)
+        .background(
+            palette.surface,
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(palette.hairline.opacity(0.95), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: palette.shadow, radius: 14, x: 0, y: 6)
+    }
+
+    private func dismissApprovalNoticeWithUndo(_ notice: ApprovalNotice) {
+        Haptics.soft()
+        let hadApprovalFailure = (syncState == .failed(.approvalUnsupported))
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            activeApprovalNotice = nil
+            if hadApprovalFailure {
+                syncState = .idle
+            }
+        }
+        showToast(
+            "已稍后隐藏",
+            icon: "clock",
+            iconColor: palette.secondaryInk,
+            duration: 4.2,
+            actionTitle: "撤销"
+        ) {
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                activeApprovalNotice = notice
+                if hadApprovalFailure {
+                    syncState = .failed(.approvalUnsupported)
+                }
+            }
+        }
+    }
+
+    private func memoryCandidateChip(_ candidate: MemoryCandidate) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text("✦")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.vermilion)
+                .frame(width: 26, height: 26)
+                .background(palette.vermilionWash, in: Circle())
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("记住这条偏好？")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(palette.secondaryInk)
+                Text(verbatim: "「\(candidate.text)」")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 6) {
+                Button {
+                    Haptics.success()
+                    let accepted = memoryStore.acceptCandidate(candidate)
+                    UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                        pendingMemoryCandidate = nil
+                    }
+                    if let entry = accepted {
+                        showToast(
+                            "已记住这条偏好",
+                            icon: "sparkles",
+                            iconColor: .vermilion,
+                            duration: 4.2,
+                            actionTitle: "撤销"
+                        ) {
+                            memoryStore.revoke(entry.id)
+                            showToast("已撤销刚才的记忆")
+                        }
+                    } else {
+                        showToast("已记住这条偏好")
+                    }
+                } label: {
+                    Text("记住")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6.5)
+                        .background(Color.vermilion, in: Capsule())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.94))
+                .accessibilityLabel("记住偏好：\(candidate.text)")
+
+                Button {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                        pendingMemoryCandidate = nil
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(palette.secondaryInk)
+                        .frame(width: 26, height: 26)
+                        .background(palette.surfaceSoft.opacity(0.85), in: Circle())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.90))
+                .accessibilityLabel("忽略这条偏好建议")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .ultronGlass(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous), interactive: true, palette: palette)
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(palette.focusBorder.opacity(0.70), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var eveningUnloadModeChip: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "moon.stars.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color.vermilion)
+
+            Text("晚间语音卸载 · 发送后将结转未完事项并定下明日唯一锚点")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                    isEveningUnloadMode = false
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(palette.secondaryInk)
+                    .frame(width: 22, height: 22)
+                    .background(palette.surfaceSoft.opacity(0.82), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("退出晚间语音卸载模式")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.vertical, 7)
+        .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
+        .overlay {
+            Capsule()
+                .stroke(palette.hairline.opacity(0.7), lineWidth: 0.6)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func scheduleChipTitle(for snapshot: TodayBriefSnapshot?) -> String {
+        guard let snapshot, snapshot.hasAnyData else {
+            return "正在整理日程与提醒…"
+        }
+        return snapshot.compactHeadline.replacingOccurrences(of: "项待办提醒", with: "项提醒")
+    }
+
+    private var composerContextChipsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            UltronGlassContainer(spacing: 7) {
+                HStack(spacing: 7) {
+                    if showScheduleContextChip {
+                        contextAttachmentChip(
+                            icon: "calendar",
+                            iconColor: .vermilion,
+                            title: scheduleChipTitle(for: contextBridge.snapshot),
+                            onPreview: {
+                                Haptics.soft()
+                                typing = false
+                                contextPreviewTarget = .schedule
+                            },
+                            onRemove: {
+                                Haptics.soft()
+                                UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                                    attachLocalSchedule = false
+                                }
+                            }
+                        )
+                    }
+
+                    if showMemoryContextChip {
+                        let count = memoryStore.enabledEntries.count
+                        contextAttachmentChip(
+                            icon: "sparkles",
+                            iconColor: .jade,
+                            title: "\(count) 条个人偏好",
+                            numericValue: Double(count),
+                            onPreview: {
+                                Haptics.soft()
+                                typing = false
+                                contextPreviewTarget = .memory
+                            },
+                            onRemove: {
+                                Haptics.soft()
+                                UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                                    attachPersonalMemory = false
+                                }
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private func contextAttachmentChip(
+        icon: String,
+        iconColor: Color,
+        title: String,
+        numericValue: Double? = nil,
+        onPreview: @escaping () -> Void,
+        onRemove: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 0) {
+            Button(action: onPreview) {
+                HStack(spacing: 5) {
+                    Image(systemName: icon)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(iconColor)
+                    if let numericValue {
+                        Text(title)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                            .contentTransition(.numericText(value: numericValue))
+                    } else {
+                        Text(title)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, 6)
+                .padding(.vertical, 6.5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("预览附带内容：\(title)")
+
+            Rectangle()
+                .fill(palette.hairline)
+                .frame(width: 0.6, height: 13)
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(palette.secondaryInk)
+                    .frame(width: 25, height: 27)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("移除\(title)")
+        }
+        .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
+        .overlay {
+            Capsule()
+                .stroke(palette.hairline.opacity(0.65), lineWidth: 0.6)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func inlineRecoveryBanner(_ failure: SyncFailure) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: failureIcon(failure))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Color.amberWarm)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(failureTitle(failure))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.ink)
+                Text(failureShortHint(failure))
+                    .font(.caption2)
+                    .foregroundStyle(palette.secondaryInk)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 6)
+
+            switch failure {
+            case .authExpired:
+                Button("去登录") {
+                    Haptics.tap()
+                    openSettings(destination: .accountAndNetwork)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.vermilion, in: Capsule())
+                .buttonStyle(PressScaleStyle(scale: 0.94))
+
+            case .tailnetNeedsLogin:
+                Button("去授权") {
+                    Haptics.tap()
+                    openSettings(destination: .accountAndNetwork)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.vermilion, in: Capsule())
+                .buttonStyle(PressScaleStyle(scale: 0.94))
+
+            case .mtlsNotConfigured:
+                Button("去配置") {
+                    Haptics.tap()
+                    openSettings(destination: .directMTLS)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.vermilion, in: Capsule())
+                .buttonStyle(PressScaleStyle(scale: 0.94))
+
+            case .network, .invalidResponse:
+                if gateway.selected != nil {
+                    Button("同步核对") {
+                        Haptics.tap()
+                        restore()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.vermilion, in: Capsule())
+                    .buttonStyle(PressScaleStyle(scale: 0.94))
+                } else {
+                    HStack(spacing: 6) {
+                        if lastFailedNewChatDraft != nil {
+                            Button("恢复草稿") {
+                                restoreFailedNewChatDraft()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Color.vermilion, in: Capsule())
+                            .buttonStyle(PressScaleStyle(scale: 0.94))
+                        }
+
+                        Button("检查连接") {
+                            Haptics.tap()
+                            openSettings(destination: .accountAndNetwork)
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.ink)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(palette.surface.opacity(0.9), in: Capsule())
+                        .overlay(Capsule().stroke(palette.hairline, lineWidth: 0.6))
+                        .buttonStyle(PressScaleStyle(scale: 0.94))
+                    }
+                }
+
+            case .approvalUnsupported:
+                Button {
+                    syncState = .idle
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.secondaryInk)
+                        .padding(6)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .ultronGlass(
+            .tinted(Color.amberWarm.opacity(palette.isDark ? 0.28 : 0.18)),
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+            interactive: true,
+            palette: palette
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.amberWarm.opacity(palette.isDark ? 0.34 : 0.26), lineWidth: 0.8)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var composerQuickMenu: some View {
+        Menu {
+            Section {
+                Button {
+                    compose()
+                } label: {
+                    Label("新建对话", systemImage: "square.and.pencil")
+                }
+                .disabled(isSending)
+
+                if live {
+                    Button {
+                        openCreateChannel()
+                    } label: {
+                        Label("新建频道", systemImage: "folder.badge.plus")
+                    }
+                    .disabled(isSending)
+                }
+            }
+
+            Section("附带端侧上下文") {
+                if contextBridge.hasAnyAuthorization {
+                    Button {
+                        toggleScheduleAttachment()
+                    } label: {
+                        Label(
+                            attachLocalSchedule ? "已附带今日全景近况" : "附带今日全景近况",
+                            systemImage: attachLocalSchedule ? "checkmark.circle.fill" : "calendar"
+                        )
+                    }
+                    .disabled(isSending)
+                } else {
+                    Button {
+                        Haptics.tap()
+                        typing = false
+                        capabilitiesShortcutsInitialExpanded = false
+                        capabilitiesSheet = .bridge
+                    } label: {
+                        Label("附带今日全景近况（去开启）", systemImage: "calendar.badge.plus")
+                    }
+                }
+
+                let enabledPrefCount = memoryStore.enabledEntries.count
+                if enabledPrefCount > 0 {
+                    Button {
+                        Haptics.soft()
+                        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                            attachPersonalMemory.toggle()
+                        }
+                    } label: {
+                        Label(
+                            attachPersonalMemory
+                                ? "已附带我的个人偏好（\(enabledPrefCount)）"
+                                : "附带我的个人偏好（\(enabledPrefCount)）",
+                            systemImage: attachPersonalMemory ? "checkmark.circle.fill" : "sparkles"
+                        )
+                    }
+                    .disabled(isSending)
+                } else {
+                    Button {
+                        Haptics.tap()
+                        typing = false
+                        capabilitiesSheet = .memory
+                    } label: {
+                        Label("设置我的个人偏好…", systemImage: "person.text.rectangle")
+                    }
+                }
+            }
+
+            Section {
+                if live {
+                    if activeSessionID != nil {
+                        Button {
+                            if isPreviewMode {
+                                showToast("对话已是最新状态")
+                            } else {
+                                restore()
+                            }
+                        } label: {
+                            Label("重新同步", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(isSending)
+                    }
+                } else {
+                    Button {
+                        typing = false
+                        settings = true
+                    } label: {
+                        Label("连接 Hermes", systemImage: "network")
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundStyle(palette.secondaryInk)
+                .frame(width: 30, height: 30)
+                .background(
+                    palette.surfaceSoft.opacity(palette.isDark ? 0.50 : 0.72),
+                    in: Circle()
+                )
+                .frame(width: 34, height: 34)
+                .contentShape(Circle())
+        }
+        #if os(macOS)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        #endif
+        .disabled(isSending)
+        .opacity(isSending ? 0.45 : 1)
+        .accessibilityLabel("快捷操作")
+    }
+
+    private var primaryComposerSymbolName: String {
+        switch composerActionState {
+        case .needsSync: return "arrow.clockwise"
+        case .voice: return "mic.fill"
+        case .ready, .queueReady, .empty, .sending: return "arrow.up"
+        }
+    }
+
+    private var primaryComposerIconColor: Color {
+        switch composerActionState {
+        case .ready, .queueReady, .needsSync, .sending:
+            return Color.white
+        case .voice:
+            return palette.ink.opacity(0.86)
+        case .empty:
+            return palette.tertiaryInk
+        }
+    }
+
+    private var primaryComposerAccessibilityLabel: String {
+        switch composerActionState {
+        case .sending: return "正在回应"
+        case .queueReady: return "加入发送队列"
+        case .needsSync: return "先同步当前对话"
+        case .ready: return isEveningUnloadMode ? "发送晚间卸载" : "发送"
+        case .voice: return "端侧语音速记"
+        case .empty: return "发送"
+        }
+    }
+
+    private var composer: some View {
+        Group {
+            if isVoiceActive {
+                voiceListeningComposer
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .scale(scale: 0.97, anchor: .bottom))
+                    )
+            } else {
+                standardComposer
+                    .transition(.opacity)
+            }
+        }
+        .frame(minHeight: 48)
+        .ultronGlass(
+            .regular,
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous),
+            interactive: true,
+            palette: palette
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke((typing || isVoiceActive) ? palette.focusBorder : Color.clear, lineWidth: 1.0)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: (typing || isVoiceActive) ? palette.focusGlow : .clear, radius: 12, x: 0, y: 2)
+        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: typing)
+        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: isVoiceActive)
+        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: draft)
+        .animation(UltronMotion.resolve(UltronMotion.pop, reduceMotion: reduceMotion), value: composerActionState)
+    }
+
+    private var standardComposer: some View {
+        HStack(alignment: .bottom, spacing: 6) {
+            composerQuickMenu
+
+            TextField(
+                isSending ? "继续输入，将自动排队发送…" : composerPlaceholder,
+                text: $draft,
+                axis: .vertical
+            )
+            .font(.body)
+            .foregroundStyle(palette.ink)
+            .lineLimit(1...6)
+            .textFieldStyle(.plain)
+            .focused($typing)
+            .padding(.leading, 2)
+            .padding(.vertical, 7.5)
+            #if os(macOS)
+            .onSubmit { handlePrimaryComposerAction() }
+            #endif
+
+            Button(action: handlePrimaryComposerAction) {
+                ZStack {
+                    if composerActionState == .sending {
+                        PulseDot(color: .white, size: 6, active: true)
+                            .transition(.scale(scale: 0.55).combined(with: .opacity))
+                    } else {
+                        Image(systemName: primaryComposerSymbolName)
+                            .font(.system(size: composerActionState == .needsSync ? 13.5 : 14.5, weight: .semibold))
+                            .foregroundStyle(primaryComposerIconColor)
+                            .contentTransition(.symbolEffect(.replace.downUp))
+                            .transition(.scale(scale: 0.6).combined(with: .opacity))
+                    }
+                }
+                .frame(width: 34, height: 34)
+                .background(sendButtonBackground, in: Circle())
+                .scaleEffect(sendPopScale)
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.90))
+            .disabled(composerActionState == .empty || composerActionState == .sending)
+            .accessibilityLabel(primaryComposerAccessibilityLabel)
+            .onChange(of: composerActionState) { oldState, newState in
+                if (oldState == .empty || oldState == .voice || oldState == .sending)
+                    && (newState == .ready || newState == .queueReady || newState == .needsSync) {
+                    Haptics.soft()
+                    if !reduceMotion {
+                        sendPopScale = 0.86
+                        withAnimation(UltronMotion.pop) {
+                            sendPopScale = 1.0
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 6)
+    }
+
+    private var voiceListeningComposer: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if isEveningUnloadMode {
+                HStack(spacing: 5.5) {
+                    PulseDot(color: .vermilion, size: 4.5, active: voiceEngine.isListening)
+                        .frame(width: 10, height: 10)
+                    Text("晚间 60 秒语音卸载 · 自由口述今日收尾")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.vermilion)
+                    Spacer(minLength: 0)
+                    Text("端侧转写")
+                        .font(.caption2)
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+            }
+
+            Group {
+                if voiceEngine.state == .requesting {
+                    ShimmerText("正在准备端侧语音听写…", font: .subheadline)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if !trimmed.isEmpty {
+                    Text(verbatim: draft)
+                        .font(.body)
+                        .foregroundStyle(palette.ink)
+                        .lineSpacing(3.5)
+                        .lineLimit(5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ShimmerText(
+                        isEveningUnloadMode
+                            ? "随便说说今天的事，仅在设备端离线转写…"
+                            : "正在端侧聆听，直接开口说…",
+                        font: .subheadline
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 5)
+            .padding(.top, isEveningUnloadMode ? 0 : 4)
+            .frame(minHeight: 26, alignment: .leading)
+
+            HStack(spacing: 12) {
+                Button {
+                    cancelVoiceCapture()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.secondaryInk)
+                        .frame(width: 34, height: 34)
+                        .background(palette.surfaceSoft.opacity(palette.isDark ? 0.78 : 0.90), in: Circle())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.90))
+                .accessibilityLabel("取消语音听写")
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 10) {
+                    VoiceWaveformBarsView(
+                        level: voiceEngine.audioLevel,
+                        active: voiceEngine.isListening,
+                        palette: palette
+                    )
+
+                    Text(voiceEngine.formattedElapsed)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(palette.secondaryInk)
+                        .contentTransition(.numericText(value: Double(voiceEngine.elapsedSeconds)))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6.5)
+                .background(palette.surfaceSoft.opacity(palette.isDark ? 0.55 : 0.75), in: Capsule())
+
+                Spacer(minLength: 4)
+
+                Button {
+                    finishVoiceCapture()
+                } label: {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(Color.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.vermilion, in: Circle())
+                        .shadow(
+                            color: Color.vermilion.opacity(palette.isDark ? 0.30 : 0.22),
+                            radius: 8,
+                            x: 0,
+                            y: 3
+                        )
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.90))
+                .accessibilityLabel("完成停止语音听写")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+    }
+
+    private var sendButtonBackground: Color {
+        switch composerActionState {
+        case .sending: return Color.vermilion.opacity(0.85)
+        case .needsSync: return Color.amberWarm
+        case .ready: return Color.vermilion
+        case .queueReady: return palette.ink
+        case .voice: return palette.surfaceSoft.opacity(palette.isDark ? 0.85 : 0.92)
+        case .empty: return palette.surfaceSoft.opacity(palette.isDark ? 0.82 : 0.88)
+        }
+    }
+
+    private func toastPill(_ notice: ToastNotice) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: notice.icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(notice.iconColor)
+
+            Text(verbatim: notice.text)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+
+            if let actionTitle = notice.actionTitle {
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(width: 0.7, height: 13)
+
+                Button {
+                    Haptics.soft()
+                    let action = notice.action
+                    toastTask?.cancel()
+                    UltronMotion.perform(UltronMotion.crossfade, reduceMotion: reduceMotion) {
+                        toastNotice = nil
+                    }
+                    action?()
+                } label: {
+                    Text(verbatim: actionTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.vermilion)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8.5)
+        .ultronGlass(.regular, in: Capsule(), interactive: notice.actionTitle != nil, palette: palette)
+    }
+
+    // MARK: - Helper Formatting
+
+    private static let shortTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    private func timestampForLine(_ line: Line, at index: Int) -> Date {
+        if let exact = lineTimestamps[line.id] {
+            return exact
+        }
+        let anchor = resolvedConversationDate ?? Date()
+        let stepsFromEnd = max(0, lines.count - 1 - index)
+        return anchor.addingTimeInterval(Double(-stepsFromEnd) * 75)
+    }
+
+    private static func splitQuotedReply(from text: String) -> (quote: String?, body: String) {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let prefix = "[引用消息]\n"
+        guard normalized.hasPrefix(prefix) else { return (nil, text) }
+        let rest = normalized.dropFirst(prefix.count)
+        let rawLines = rest.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var quoteLines: [String] = []
+        var idx = 0
+        while idx < rawLines.count {
+            let line = rawLines[idx]
+            if line.hasPrefix("> ") {
+                quoteLines.append(String(line.dropFirst(2)))
+                idx += 1
+            } else if line == ">" {
+                quoteLines.append("")
+                idx += 1
+            } else if line.hasPrefix(">") {
+                quoteLines.append(String(line.dropFirst()))
+                idx += 1
+            } else {
+                break
+            }
+        }
+        guard !quoteLines.isEmpty else { return (nil, text) }
+        while idx < rawLines.count && rawLines[idx].trimmingCharacters(in: .whitespaces).isEmpty {
+            idx += 1
+        }
+        let body = rawLines[idx...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let quote = quoteLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !quote.isEmpty else { return (nil, text) }
+        return (quote, body.isEmpty ? text : body)
+    }
+
+    private func beginReplyQuote(for line: Line) {
+        let cleanedSource: String
+        if line.mine {
+            let parsed = StructuredUserMessage.parse(line.text)
+            cleanedSource = Self.splitQuotedReply(from: parsed.displayText).body
+        } else {
+            cleanedSource = line.text
+        }
+        let collapsed = cleanedSource
+            .replacingOccurrences(of: "```", with: "")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return }
+        let preview = collapsed.count > 120 ? String(collapsed.prefix(120)) + "…" : collapsed
+        Haptics.soft()
+        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+            activeReplyQuote = ReplyQuoteContext(
+                lineID: line.id,
+                senderLabel: line.mine ? "我" : "Ultron",
+                previewText: preview
+            )
+        }
+        typing = true
+    }
+
+    private func openSettings(destination: SettingsView.InitialDestination = .root) {
+        typing = false
+        settingsInitialDestination = destination
+        settings = true
+    }
+
+    private func handleConversationLink(_ url: URL) -> OpenURLAction.Result {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return .systemAction
+        }
+        #if os(iOS)
+        if linksMode == "inApp" {
+            Haptics.soft()
+            typing = false
+            inAppBrowserItem = InAppBrowserItem(url: url)
+            return .handled
+        }
+        #endif
+        return .systemAction
+    }
+
+    private func relativeLabel(_ date: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(date) {
+            return date.formatted(date: .omitted, time: .shortened)
+        }
+        if cal.isDateInYesterday(date) { return "昨天" }
+        return date.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))
+    }
+
+    private func failureIcon(_ failure: SyncFailure) -> String {
+        switch failure {
+        case .authExpired: return "person.crop.circle.badge.exclamationmark"
+        case .tailnetNeedsLogin: return "network.badge.shield.half.filled"
+        case .mtlsNotConfigured: return "lock.doc"
+        case .invalidResponse: return "exclamationmark.triangle"
+        case .network: return "wifi.slash"
+        case .approvalUnsupported: return "hand.raised"
+        }
+    }
+
+    private func failureTitle(_ failure: SyncFailure) -> String {
+        switch failure {
+        case .authExpired: return "登录状态已过期"
+        case .tailnetNeedsLogin: return "Tailscale 需要重新授权"
+        case .mtlsNotConfigured: return "HTTPS + mTLS 尚未配置"
+        case .invalidResponse: return "服务返回异常"
+        case .network(let title): return title
+        case .approvalUnsupported: return "此操作需要确认"
+        }
+    }
+
+    private func failureDetail(_ failure: SyncFailure) -> String {
+        switch failure {
+        case .authExpired: return "刷新登录态未能通过，请前往设置重新通过 Authentik 登录。"
+        case .tailnetNeedsLogin: return "当前内置 Tailscale 节点需要重新授权后才能接入私网。"
+        case .mtlsNotConfigured: return "已切换到 HTTPS + mTLS 直连，请先填写端点并导入客户端证书（不会回退 Tailscale）。"
+        case .invalidResponse: return "Hermes 返回的数据格式异常，并非私网连接中断。请稍后同步核对。"
+        case .network: return "未能通过私网连上 Hermes。客户端不会降级公网，也不会重复发送消息。"
+        case .approvalUnsupported: return "当前版本暂不支持在手机端审批该操作。"
+        }
+    }
+
+    private func failureShortHint(_ failure: SyncFailure) -> String {
+        switch failure {
+        case .authExpired: return "重新登录后即可恢复续聊。"
+        case .tailnetNeedsLogin: return "完成私网授权后自动恢复。"
+        case .mtlsNotConfigured: return "补齐端点与客户端证书后即可直连。"
+        case .invalidResponse: return "并非断网，请核对服务端状态或查看诊断。"
+        case .network:
+            return gateway.selected == nil
+                ? "未建立新会话，可恢复草稿或检查连接设置。"
+                : "未切换公网，也不会重复发送，请核对后重试。"
+        case .approvalUnsupported: return "当前版本暂不支持操作审批。"
+        }
+    }
+
+    private func showToast(
+        _ text: String,
+        icon: String = "checkmark.circle.fill",
+        iconColor: Color = .jade,
+        duration: Double = 1.8,
+        actionTitle: String? = nil,
+        action: (() -> Void)? = nil
+    ) {
+        Haptics.soft()
+        toastTask?.cancel()
+        let notice = ToastNotice(
+            icon: icon,
+            iconColor: iconColor,
+            text: text,
+            actionTitle: actionTitle,
+            action: action
+        )
+        UltronMotion.perform(UltronMotion.toast, reduceMotion: reduceMotion) {
+            toastNotice = notice
+        }
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled else { return }
+            UltronMotion.perform(UltronMotion.crossfade, reduceMotion: reduceMotion) {
+                if toastNotice?.id == notice.id {
+                    toastNotice = nil
+                }
+            }
+        }
+    }
+
+    // MARK: - Lifecycle & Preview Bootstrapping
+
+    private func bootstrap() {
+        guard !hasAppeared else { return }
+        hasAppeared = true
+
+        #if DEBUG
+        if let scene = PreviewScene.current {
+            applyPreviewScene(scene)
+            return
+        }
+        #endif
+
+        live = gateway.hasCredentials
+        if gateway.transportMode == .directMTLS {
+            if live {
+                Task { await gateway.ensureFreshTokenSilently() }
+            }
+        } else {
+            if configured {
+                tail.warmUp()
+            }
+            syncTailnetSnapshot()
+            Task {
+                network = await NetworkProbe.embeddedAsync()
+            }
+            Task {
+                try? await Task.sleep(for: .milliseconds(1600))
+                guard !Task.isCancelled, gateway.transportMode == .tailscale else { return }
+                syncTailnetSnapshot()
+            }
+            if live {
+                Task { await gateway.ensureFreshTokenSilently() }
+            }
+        }
+        if live {
+            // 0ms instant hydration of cached history list
+            let cachedHistory = snapshotCache.loadConversations()
+            if !cachedHistory.isEmpty {
+                history = cachedHistory
+            }
+
+            // Primary-channel priority: enter primary channel first, else last active session, else latest cached active conversation
+            let launchSessionID = resolveColdLaunchSessionID(cachedHistory: cachedHistory)
+            if let targetID = launchSessionID {
+                hydrateCachedConversationIfAvailable(for: targetID, historySource: cachedHistory)
+                restore(targetID)
+            } else {
+                // Quietly pre-warm history so the home screen can offer 1-tap resume cards.
+                loadHistory(silent: !history.isEmpty)
+            }
+        }
+        lifeRhythm.reloadFromStorage()
+        recordNightActiveAnchorIfNeeded(label: "夜间打开 Ultron")
+        DispatchQueue.main.async {
+            handlePendingIntentAction()
+        }
+        Task(priority: .utility) {
+            await contextBridge.refreshAllStatuses()
+            if contextBridge.hasAnyAuthorization {
+                await contextBridge.refreshSnapshot()
+            }
+        }
+    }
+
+    private func syncTailnetSnapshot() {
+        guard !isPreviewMode else { return }
+        guard gateway.transportMode == .tailscale else { return }
         Task {
-            defer {checking=false}
+            let snap = await tail.snapshotStatus()
+            guard gateway.transportMode == .tailscale else { return }
+            started = snap.started
+            tailnetReady = snap.ready
+            if !checking {
+                result = snap.summary
+            }
+        }
+    }
+
+    private func handleTransportModeChanged(_ mode: TransportRouteMode) {
+        guard !isPreviewMode else { return }
+        Task {
+            await gateway.reloadTransport(stopTailnetIfDirect: true)
+            if mode == .directMTLS {
+                started = false
+                tailnetReady = false
+                waiting = false
+                checking = false
+                result = "尚未连接"
+            } else {
+                directMTLSLatencyMs = nil
+                if configured {
+                    tail.warmUp()
+                }
+                network = await NetworkProbe.embeddedAsync()
+                syncTailnetSnapshot()
+            }
+            if live && phase == .active {
+                await gateway.ensureFreshTokenSilently()
+            }
+        }
+    }
+
+    private func resolveColdLaunchSessionID(cachedHistory: [Conversation]) -> String? {
+        if let primary = channels.primaryProfile(), !primary.id.isEmpty {
+            // If cached history is available and contains items, prefer primary if it's still active or if cache is empty
+            if cachedHistory.isEmpty || cachedHistory.contains(where: { $0.id == primary.id }) {
+                return primary.id
+            }
+        }
+        if let selected = gateway.selected, !selected.isEmpty {
+            return selected
+        }
+        if let primary = channels.primaryProfile(), !primary.id.isEmpty {
+            return primary.id
+        }
+        return cachedHistory.first(where: { !$0.isEmpty })?.id
+    }
+
+    private func hydrateCachedConversationIfAvailable(for sessionID: String, historySource: [Conversation]) {
+        guard let cachedLines = snapshotCache.loadLines(for: sessionID), !cachedLines.isEmpty else {
+            return
+        }
+        lines = cachedLines
+        confirmedEmpty = false
+        if let profile = channels.profile(for: sessionID), !profile.trimmedName.isEmpty {
+            currentTitle = profile.trimmedName
+        } else if let match = historySource.first(where: { $0.id == sessionID }) {
+            currentTitle = channels.displayName(for: match)
+        }
+        if let match = historySource.first(where: { $0.id == sessionID }) {
+            currentSessionDate = match.date
+        }
+    }
+
+    private func mergeSyncedLines(existing: [Line], incoming: [Line]) -> [Line] {
+        var merged: [Line] = []
+        merged.reserveCapacity(incoming.count)
+        for (idx, item) in incoming.enumerated() {
+            if idx < existing.count,
+               existing[idx].mine == item.mine,
+               existing[idx].text == item.text {
+                var kept = existing[idx]
+                if !item.steps.isEmpty {
+                    kept.steps = item.steps
+                }
+                merged.append(kept)
+            } else {
+                merged.append(item)
+            }
+        }
+        return merged
+    }
+
+    #if DEBUG
+    private func applyPreviewScene(_ scene: PreviewScene) {
+        var tx = Transaction(animation: nil)
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            network = true
+            live = true
+            result = "腾讯中继 · Hermes TLS 已验证"
+            started = true
+            tailnetReady = true
+            directMTLSLatencyMs = nil
+            previewMTLSConfiguration = nil
+            previewMTLSIdentity = nil
+            settingsInitialDestination = .root
+            deltas = 38
+            history = PreviewScene.sampleHistory
+            trashHistory = PreviewScene.sampleTrash
+            channels.seedPreview(PreviewScene.sampleChannels)
+            snapshotCache.seedPreview(
+                conversations: PreviewScene.sampleHistory,
+                linesBySession: [
+                    PreviewScene.primarySessionID: PreviewScene.sampleLongLines,
+                    PreviewScene.projectChannelSessionID: PreviewScene.sampleChannelChatLines
+                ],
+                enabled: true
+            )
+            contextBridge.seedPreview(
+                calendar: .notDetermined,
+                reminders: .notDetermined,
+                health: .notDetermined,
+                notification: .notDetermined,
+                contacts: .notDetermined,
+                location: .notDetermined,
+                snapshot: nil
+            )
+            memoryStore.seedPreview([])
+            lifeRhythm.seedPreview(schedule: SleepSchedule(), signals: [], focusName: nil)
+            voiceEngine.seedPreview(listening: false, transcript: "", audioLevel: 0, elapsedSeconds: 0)
+            selectedTab = .chat
+            dockCollapsedByScroll = false
+            dockLastOffsetY = nil
+            dockDeltaAccumulator = 0
+            attachLocalSchedule = false
+            attachPersonalMemory = false
+            capabilitiesSheet = nil
+            capabilitiesShortcutsInitialExpanded = false
+            contextPreviewTarget = nil
+            isEveningUnloadMode = false
+            voiceDraftPrefix = ""
+            draftUsedVoiceCapture = false
+            pendingMemoryCandidate = nil
+            activeApprovalNotice = nil
+            activeReplyQuote = nil
+            queuedPrompts = []
+            toastNotice = nil
+            expandedLineageLineIDs = []
+            expandedContextLineIDs = []
+            newReplyDividerBeforeLineID = nil
+            pendingNewReplyDividerForSessionID = nil
+            showScrollToBottom = false
+            hasUnreadBelowBottom = false
+            timestampRevealOffset = 0
+            pendingChannel = nil
+            channelEditorTarget = nil
+            channelEditorInitialExpanded = false
+            channelEditorInitialFocusInstructions = false
+            pendingUserLineID = nil
+            acknowledgedUserLineID = nil
+            previewSessionID = nil
+            currentSessionDate = nil
+            homeRevealed = true
+
+            switch scene {
+            case .home:
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+            case .chat:
+                previewSessionID = PreviewScene.primarySessionID
+                lines = PreviewScene.sampleLongLines
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                syncState = .idle
+            case .thinking:
+                let prompt = Line(mine: true, text: "帮我把下周东京出差的交通和会议串成一页轻装清单。")
+                previewSessionID = PreviewScene.primarySessionID
+                lines = [prompt]
+                pendingUserLineID = prompt.id
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                isSending = true
+                syncState = .idle
+            case .streaming:
+                let prompt = Line(mine: true, text: "帮我整理一下本周最重要的三件事，按优先级排一下。")
+                previewSessionID = PreviewScene.primarySessionID
+                lines = [
+                    prompt,
+                    Line(mine: false, text: "好的，结合你刚才提到的节点，我先把最紧迫的三件事挑出来：\n\n1. 先确认新版界面的小屏和深色阅读手感，尤其是长回复和代码块的呼吸感")
+                ]
+                acknowledgedUserLineID = prompt.id
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                isSending = true
+                syncState = .idle
+            case .offline:
+                previewSessionID = PreviewScene.primarySessionID
+                lines = Array(PreviewScene.sampleLongLines.prefix(2))
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                needsSync = true
+                syncState = .failed(.network("私网暂时无法连接"))
+            case .syncing:
+                previewSessionID = PreviewScene.projectChannelSessionID
+                lines = []
+                currentTitle = "东京出差"
+                currentSessionDate = history.first(where: { $0.id == PreviewScene.projectChannelSessionID })?.date
+                syncState = .syncing(silent: false)
+            case .empty:
+                previewSessionID = "demo-empty-1"
+                lines = []
+                currentTitle = "新的话题"
+                confirmedEmpty = true
+                syncState = .idle
+            case .history:
+                previewSessionID = PreviewScene.primarySessionID
+                lines = PreviewScene.sampleLongLines
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                showHistory = true
+            case .settings:
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    health: .authorized,
+                    notification: .authorized,
+                    snapshot: PreviewScene.sampleTodayHealthSnapshot
+                )
+                memoryStore.seedPreview(PreviewScene.sampleMemoryEntries)
+                lines = []
+                settings = true
+            case .keyboard:
+                previewSessionID = PreviewScene.primarySessionID
+                lines = Array(PreviewScene.sampleLongLines.prefix(2))
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                draft = "帮我把 11:00 的专注写作往前挪 15 分钟"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    typing = true
+                }
+            case .channelEditor:
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+                channelEditorInitialExpanded = true
+                channelEditorTarget = .create
+            case .channelChat:
+                previewSessionID = PreviewScene.projectChannelSessionID
+                lines = PreviewScene.sampleChannelChatLines
+                currentTitle = "东京出差"
+                currentSessionDate = history.first(where: { $0.id == PreviewScene.projectChannelSessionID })?.date ?? Date()
+                syncState = .idle
+            case .v1Home:
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    snapshot: PreviewScene.sampleTodayBriefSnapshot
+                )
+                memoryStore.seedPreview(PreviewScene.sampleMemoryEntries)
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+            case .v1ContextChip:
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    snapshot: PreviewScene.sampleTodayBriefSnapshot
+                )
+                memoryStore.seedPreview(PreviewScene.sampleMemoryEntries)
+                previewSessionID = PreviewScene.primarySessionID
+                lines = Array(PreviewScene.sampleLongLines.prefix(2))
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                attachLocalSchedule = true
+                attachPersonalMemory = true
+                draft = "结合我今天的日程和专注偏好，帮我重排一下下午的工作节奏"
+                syncState = .idle
+            case .v1Lineage:
+                let lineageLines = PreviewScene.sampleLineageLines
+                previewSessionID = PreviewScene.primarySessionID
+                lines = lineageLines
+                if let lastAssistant = lineageLines.last(where: { !$0.mine }) {
+                    expandedLineageLineIDs = [lastAssistant.id]
+                }
+                activeApprovalNotice = PreviewScene.sampleApprovalNotice
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                syncState = .failed(.approvalUnsupported)
+            case .v1Memory:
+                memoryStore.seedPreview(PreviewScene.sampleMemoryEntries)
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+                capabilitiesSheet = .memory
+            case .v1Capabilities:
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    health: .authorized,
+                    notification: .authorized,
+                    snapshot: PreviewScene.sampleTodayHealthSnapshot
+                )
+                memoryStore.seedPreview(PreviewScene.sampleMemoryEntries)
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+                capabilitiesSheet = .bridge
+            case .v11ChatDock:
+                selectedTab = .chat
+                dockCollapsedByScroll = false
+                previewSessionID = PreviewScene.primarySessionID
+                lines = PreviewScene.sampleLongLines
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                syncState = .idle
+            case .v11ChatScrolled:
+                selectedTab = .chat
+                dockCollapsedByScroll = true
+                previewSessionID = PreviewScene.primarySessionID
+                lines = PreviewScene.sampleLongLines
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                syncState = .idle
+            case .v11TodayHealth:
+                selectedTab = .today
+                dockCollapsedByScroll = false
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    health: .authorized,
+                    notification: .authorized,
+                    snapshot: PreviewScene.sampleTodayHealthSnapshot
+                )
+                memoryStore.seedPreview(PreviewScene.sampleMemoryEntries)
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+            case .v11MemoryTab:
+                selectedTab = .memory
+                dockCollapsedByScroll = false
+                memoryStore.seedPreview(PreviewScene.sampleMemoryEntries)
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+            case .v12TodayPanoramic:
+                selectedTab = .today
+                dockCollapsedByScroll = false
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    health: .authorized,
+                    notification: .authorized,
+                    contacts: .authorized,
+                    location: .authorized,
+                    snapshot: PreviewScene.sampleTodayPanoramicSnapshot
+                )
+                memoryStore.seedPreview(PreviewScene.sampleMemoryEntries)
+                lifeRhythm.seedPreview(
+                    schedule: PreviewScene.sampleSleepSchedule,
+                    signals: PreviewScene.samplePanoramicLifeSignals,
+                    focusName: "深度工作"
+                )
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+            case .v12TodayNoWatch:
+                selectedTab = .today
+                dockCollapsedByScroll = false
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    health: .authorized,
+                    notification: .authorized,
+                    contacts: .notDetermined,
+                    location: .authorized,
+                    snapshot: PreviewScene.sampleTodayNoWatchSnapshot
+                )
+                memoryStore.seedPreview(PreviewScene.sampleMemoryEntries)
+                lifeRhythm.seedPreview(
+                    schedule: PreviewScene.sampleSleepSchedule,
+                    signals: PreviewScene.sampleNoWatchLifeSignals,
+                    focusName: "专注处理"
+                )
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+            case .v12Voice:
+                selectedTab = .chat
+                dockCollapsedByScroll = false
+                previewSessionID = PreviewScene.primarySessionID
+                lines = Array(PreviewScene.sampleLongLines.prefix(2))
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                draft = PreviewScene.sampleVoiceTranscript
+                voiceEngine.seedPreview(
+                    listening: true,
+                    transcript: PreviewScene.sampleVoiceTranscript,
+                    audioLevel: 0.64,
+                    elapsedSeconds: 14
+                )
+                syncState = .idle
+            case .v12MemoryChip:
+                selectedTab = .chat
+                dockCollapsedByScroll = false
+                previewSessionID = PreviewScene.primarySessionID
+                lines = PreviewScene.sampleMemoryChipLines
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                memoryStore.seedPreview(PreviewScene.sampleMemoryEntries)
+                pendingMemoryCandidate = PreviewScene.sampleMemoryCandidate
+                syncState = .idle
+            case .v12Capabilities:
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    health: .authorized,
+                    notification: .authorized,
+                    contacts: .authorized,
+                    location: .authorized,
+                    snapshot: PreviewScene.sampleTodayPanoramicSnapshot
+                )
+                memoryStore.seedPreview(PreviewScene.sampleMemoryEntries)
+                lifeRhythm.seedPreview(
+                    schedule: PreviewScene.sampleSleepSchedule,
+                    signals: PreviewScene.sampleNoWatchLifeSignals,
+                    focusName: "深度工作"
+                )
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+                capabilitiesShortcutsInitialExpanded = true
+                capabilitiesSheet = .bridge
+            case .v13CollapsedChat:
+                let chatLines = PreviewScene.sampleV13CollapsedChatLines
+                channels.seedPreview(PreviewScene.sampleV13Channels, unreadIDs: ["demo-3"])
+                previewSessionID = PreviewScene.v13DesignChannelSessionID
+                lines = chatLines
+                if chatLines.indices.contains(2) {
+                    expandedContextLineIDs = [chatLines[2].id]
+                }
+                if chatLines.indices.contains(3) {
+                    acknowledgedUserLineID = chatLines[3].id
+                }
+                currentTitle = "设计系统"
+                currentSessionDate = Date()
+                isSending = true
+                syncState = .idle
+            case .v13GlassMorph:
+                let chatLines = PreviewScene.sampleLongLines
+                selectedTab = .chat
+                dockCollapsedByScroll = true
+                channels.seedPreview(PreviewScene.sampleV13Channels, unreadIDs: ["demo-2"])
+                previewSessionID = PreviewScene.primarySessionID
+                lines = chatLines
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                showScrollToBottom = true
+                hasUnreadBelowBottom = true
+                queuedPrompts = ["顺便帮我把周四上午的青山书店和团队午饭也排进日程"]
+                if let lastAssistant = chatLines.last(where: { !$0.mine }) {
+                    newReplyDividerBeforeLineID = lastAssistant.id
+                }
+                toastNotice = ToastNotice(
+                    icon: "sparkles",
+                    iconColor: .vermilion,
+                    text: "已记住这条偏好",
+                    actionTitle: "撤销",
+                    action: nil
+                )
+                syncState = .idle
+            case .v13SettingsMonochrome:
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    health: .authorized,
+                    notification: .authorized,
+                    contacts: .authorized,
+                    location: .authorized,
+                    snapshot: PreviewScene.sampleTodayPanoramicSnapshot
+                )
+                memoryStore.seedPreview(PreviewScene.sampleV13MemoryEntriesWithRules)
+                lifeRhythm.seedPreview(
+                    schedule: SleepSchedule(bedtimeMinutes: 0, wakeMinutes: 7 * 60 + 30, gentleReminderEnabled: true),
+                    signals: PreviewScene.samplePanoramicLifeSignals,
+                    focusName: "深度工作"
+                )
+                tailnetReady = true
+                result = "腾讯中继 · Hermes TLS 已验证"
+                lines = []
+                settingsInitialDestination = .root
+                settings = true
+            case .v13SettingsRules:
+                memoryStore.seedPreview(PreviewScene.sampleV13MemoryEntriesWithRules)
+                lifeRhythm.seedPreview(
+                    schedule: SleepSchedule(bedtimeMinutes: 0, wakeMinutes: 7 * 60 + 30, gentleReminderEnabled: true),
+                    signals: [],
+                    focusName: nil
+                )
+                lines = []
+                settingsInitialDestination = .rules
+                settings = true
+            case .v13SettingsMTLS:
+                memoryStore.seedPreview(PreviewScene.sampleV13MemoryEntriesWithRules)
+                previewMTLSConfiguration = PreviewScene.sampleV13MTLSConfiguration
+                previewMTLSIdentity = PreviewScene.sampleV13MTLSIdentity
+                directMTLSLatencyMs = 64
+                lines = []
+                settingsInitialDestination = .directMTLS
+                settings = true
+            }
+        }
+    }
+    #endif
+
+    // MARK: - On-Device Context Sheets & Morning Brief Helpers
+
+    @ViewBuilder
+    private func capabilitiesSheetView(for target: CapabilitiesSheetTarget) -> some View {
+        NavigationStack {
+            switch target {
+            case .bridge:
+                LocalDataBridgeView(
+                    bridge: contextBridge,
+                    memory: memoryStore,
+                    rhythm: lifeRhythm,
+                    voiceEngine: voiceEngine,
+                    initialShortcutsExpanded: capabilitiesShortcutsInitialExpanded
+                )
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") {
+                                Haptics.tap()
+                                capabilitiesSheet = nil
+                            }
+                            .fontWeight(.medium)
+                            .foregroundStyle(Color.vermilion)
+                        }
+                    }
+            case .memory:
+                PersonalMemoryView(memory: memoryStore)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("完成") {
+                                Haptics.tap()
+                                capabilitiesSheet = nil
+                            }
+                            .fontWeight(.medium)
+                            .foregroundStyle(palette.secondaryInk)
+                        }
+                    }
+            }
+        }
+        .tint(Color.vermilion)
+        .presentationDragIndicator(.visible)
+        .modifier(UltronSheetCornerModifier())
+        .frame(minWidth: 320, minHeight: 440)
+    }
+
+    @ViewBuilder
+    private func contextChipPreviewSheet(for target: ContextChipPreviewTarget) -> some View {
+        let isSchedule = (target == .schedule)
+        let titleText = isSchedule ? "端侧上下文明文预览" : "个人偏好明文预览"
+        let sectionHeader = isSchedule ? "[本机脱敏全景上下文]" : "[我的个人偏好]"
+        let bodyText: String = isSchedule
+            ? (contextBridge.snapshot?.formattedPanoramicSummary(rhythm: lifeRhythm) ?? "")
+            : (memoryStore.activeContextSnippet() ?? "")
+        let fullPreview = bodyText.isEmpty ? "" : "\(sectionHeader)\n\(bodyText)"
+        let isAttached = isSchedule ? attachLocalSchedule : attachPersonalMemory
+
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        Image(systemName: isSchedule ? "calendar" : "sparkles")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(isSchedule ? Color.vermilion : Color.jade)
+                            .frame(width: 32, height: 32)
+                            .background(
+                                isSchedule ? palette.vermilionWash : palette.jadeWash,
+                                in: RoundedRectangle(cornerRadius: 9.5, style: .continuous)
+                            )
+
+                        VStack(alignment: .leading, spacing: 2.5) {
+                            Text(isAttached ? "发送下一条消息时将附带以下明文" : "本机脱敏摘要预览")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(palette.ink)
+                            Text("所见即所得 · 不会后台偷传，发送后自动清空本次附带")
+                                .font(.caption)
+                                .foregroundStyle(palette.secondaryInk)
+                        }
+                    }
+
+                    if fullPreview.isEmpty {
+                        Text(isSchedule ? "今明暂无可附带的日程或提醒。" : "当前没有已启用的个人偏好条目。")
+                            .font(.footnote)
+                            .foregroundStyle(palette.tertiaryInk)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .background(palette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(palette.hairline, lineWidth: 0.7)
+                            )
+                    } else {
+                        Text(verbatim: fullPreview)
+                            .font(.footnote)
+                            .foregroundStyle(palette.ink.opacity(0.92))
+                            .lineSpacing(4.5)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .background(palette.codeSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(palette.hairline, lineWidth: 0.7)
+                            )
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            Haptics.tap()
+                            contextPreviewTarget = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                capabilitiesSheet = isSchedule ? .bridge : .memory
+                            }
+                        } label: {
+                            Label(isSchedule ? "管理端侧桥接" : "编辑个人偏好", systemImage: "slider.horizontal.3")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(palette.ink)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(palette.surface, in: Capsule())
+                                .overlay(Capsule().stroke(palette.hairline, lineWidth: 0.75))
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.96))
+
+                        if isAttached {
+                            Button {
+                                Haptics.soft()
+                                UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                                    if isSchedule {
+                                        attachLocalSchedule = false
+                                    } else {
+                                        attachPersonalMemory = false
+                                    }
+                                }
+                                contextPreviewTarget = nil
+                            } label: {
+                                Text("移除本次附带")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(Color.vermilion)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .background(palette.vermilionWash, in: Capsule())
+                            }
+                            .buttonStyle(PressScaleStyle(scale: 0.96))
+                        } else if !fullPreview.isEmpty {
+                            Button {
+                                Haptics.soft()
+                                UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                                    if isSchedule {
+                                        attachLocalSchedule = true
+                                    } else {
+                                        attachPersonalMemory = true
+                                    }
+                                }
+                                contextPreviewTarget = nil
+                            } label: {
+                                Text("附带到输入框")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.white)
+                                    .padding(.horizontal, 15)
+                                    .padding(.vertical, 10)
+                                    .background(Color.vermilion, in: Capsule())
+                            }
+                            .buttonStyle(PressScaleStyle(scale: 0.96))
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 24)
+            }
+            .ultronScrollEdgeSoft(.vertical)
+            .background(palette.paper.ignoresSafeArea())
+            .navigationTitle(titleText)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        Haptics.tap()
+                        contextPreviewTarget = nil
+                    }
+                    .fontWeight(.medium)
+                    .foregroundStyle(Color.vermilion)
+                }
+            }
+        }
+        .tint(Color.vermilion)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .modifier(UltronSheetCornerModifier())
+    }
+
+    private func toggleScheduleAttachment() {
+        Haptics.soft()
+        if attachLocalSchedule {
+            UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                attachLocalSchedule = false
+            }
+            return
+        }
+        guard contextBridge.hasAnyAuthorization else {
+            typing = false
+            capabilitiesSheet = .bridge
+            return
+        }
+        if let snap = contextBridge.snapshot, snap.hasAnyData {
+            UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                attachLocalSchedule = true
+            }
+            return
+        }
+        guard !contextBridge.inMemory else {
+            showToast("今明暂无可附带的日程或提醒")
+            return
+        }
+        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+            attachLocalSchedule = true
+        }
+        Task {
+            await contextBridge.refreshSnapshot()
+            if contextBridge.snapshot?.hasAnyData != true {
+                UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                    attachLocalSchedule = false
+                }
+                showToast("今明暂无可附带的日程或提醒")
+            }
+        }
+    }
+
+    private func triggerMorningBriefFromHub() {
+        let snapshot = contextBridge.snapshot ?? TodayBriefSnapshot()
+        sendMorningBrief(using: snapshot)
+    }
+
+    private func startEveningUnloadFromHub() {
+        if selectedTab != .chat {
+            selectTab(.chat)
+        }
+        startVoiceCapture(eveningUnload: true)
+    }
+
+    private func draftBirthdayWishFromHub(_ birthday: UpcomingBirthdayDigest) {
+        guard !isSending && !probing && !syncState.isForegroundSyncing else { return }
+        let calendarKind = birthday.isLunar ? "农历" : "公历"
+        let orgHint = birthday.organization.map { "（\($0)）" } ?? ""
+        let prompt = "「\(birthday.displayName)」\(orgHint)的\(calendarKind)生日在\(birthday.relativeDayLabel)（\(birthday.dateLabel)）。请帮我拟 2–3 条自然真诚、不油腻的简短生日祝福草稿，供我挑选微调。"
+        sendInPrimaryOrActiveChannel(prompt: prompt, titleHint: "\(birthday.displayName)生日祝福")
+    }
+
+    private func sendMorningBrief(using snapshot: TodayBriefSnapshot) {
+        guard !isSending && !probing && !syncState.isForegroundSyncing else { return }
+        let prompt = snapshot.morningBriefPrompt(
+            preferencesSnippet: memoryStore.activeContextSnippet(),
+            rhythm: lifeRhythm
+        )
+        sendInPrimaryOrActiveChannel(prompt: prompt, titleHint: "今日晨报")
+    }
+
+    private func sendInPrimaryOrActiveChannel(prompt: String, titleHint: String, fromVoice: Bool = false) {
+        if historyLoading && historyIsSilent {
+            cancelSilentHistoryPrewarm()
+        }
+        if syncState.isSilentSyncing {
+            syncTask?.cancel()
+            syncGeneration += 1
+            syncState = .idle
+        }
+        guard !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else { return }
+        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+            attachLocalSchedule = false
+            attachPersonalMemory = false
+        }
+        if selectedTab != .chat {
+            selectTab(.chat)
+        }
+
+        #if DEBUG
+        if isPreviewMode {
+            if previewSessionID == nil {
+                previewSessionID = PreviewScene.primarySessionID
+                if lines.isEmpty {
+                    lines = PreviewScene.sampleLongLines
+                }
+                currentTitle = channels.profile(for: PreviewScene.primarySessionID)?.trimmedName ?? "全部"
+                currentSessionDate = Date()
+            }
+            send(overrideText: prompt, attachContextChips: false, titleHint: titleHint, fromVoice: fromVoice)
+            return
+        }
+        #endif
+
+        if !live {
+            send(overrideText: prompt, attachContextChips: false, titleHint: titleHint, fromVoice: fromVoice)
+            return
+        }
+
+        // Route into current active channel or Primary Channel (avoiding scattered one-off sessions)
+        let targetID: String? = gateway.selected ?? channels.primaryProfile()?.id
+        guard let targetID, !targetID.isEmpty else {
+            send(overrideText: prompt, attachContextChips: false, titleHint: titleHint, fromVoice: fromVoice)
+            return
+        }
+
+        if gateway.selected == targetID && !requiresExplicitSyncBeforeSend {
+            send(overrideText: prompt, attachContextChips: false, titleHint: nil, fromVoice: fromVoice)
+            return
+        }
+
+        cancelSilentHistoryPrewarm()
+        poll?.cancel()
+        syncTask?.cancel()
+        syncGeneration += 1
+        let gen = syncGeneration
+
+        if activeSessionID != targetID {
+            saveCurrentDraft()
+            let cachedLines = snapshotCache.loadLines(for: targetID)
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                pendingChannel = nil
+                switchingToSessionID = targetID
+                lines = (cachedLines?.isEmpty == false) ? (cachedLines ?? []) : []
+                confirmedEmpty = false
+                if let profile = channels.profile(for: targetID), !profile.trimmedName.isEmpty {
+                    currentTitle = profile.trimmedName
+                } else if let matched = history.first(where: { $0.id == targetID }) {
+                    currentTitle = channels.displayName(for: matched)
+                }
+                currentSessionDate = history.first(where: { $0.id == targetID })?.date ?? Date()
+                activeApprovalNotice = nil
+                pendingMemoryCandidate = nil
+                activeReplyQuote = nil
+                queuedPrompts.removeAll()
+                queueDrainTask?.cancel()
+                expandedLineageLineIDs.removeAll()
+                expandedContextLineIDs.removeAll()
+                newReplyDividerBeforeLineID = nil
+            }
+            channels.clearUnread(targetID)
+            resetScrollIndicators()
+        } else if lines.isEmpty {
+            hydrateCachedConversationIfAvailable(for: targetID, historySource: history)
+        }
+
+        let silent = !lines.isEmpty
+        needsSync = true
+        syncState = .syncing(silent: silent)
+
+        syncTask = Task {
+            await waitForCancelledHistoryCleanup()
+            guard !Task.isCancelled && gen == syncGeneration else { return }
             do {
-                switch try await tail.check(allowBrowser:browser) {
+                let resumed = try await gateway.resume(targetID)
+                guard !Task.isCancelled && gen == syncGeneration else { return }
+                syncTailnetSnapshot()
+                silentRetryPending = false
+                snapshotCache.saveLines(resumed.lines, for: resumed.stored)
+                let merged = mergeSyncedLines(existing: lines, incoming: resumed.lines)
+                if merged != lines {
+                    UltronMotion.perform(UltronMotion.crossfade, reduceMotion: reduceMotion) {
+                        lines = merged
+                        confirmedEmpty = merged.isEmpty && !resumed.running
+                    }
+                } else {
+                    confirmedEmpty = merged.isEmpty && !resumed.running
+                }
+                switchingToSessionID = nil
+                needsSync = resumed.running
+                if resumed.running {
+                    syncState = .serverRunning
+                    showToast("主频道仍在生成回复，稍后再试")
+                    scheduleSync(1)
+                } else {
+                    syncState = .idle
+                    send(overrideText: prompt, attachContextChips: false, titleHint: nil, fromVoice: fromVoice)
+                }
+            } catch is CancellationError {
+                return
+            } catch GateError.denied {
+                guard gen == syncGeneration else { return }
+                switchingToSessionID = nil
+                syncState = .failed(.authExpired)
+            } catch GateError.tailnetNeedsLogin {
+                guard gen == syncGeneration else { return }
+                switchingToSessionID = nil
+                syncState = .failed(.tailnetNeedsLogin)
+            } catch GateError.mtlsNotConfigured {
+                guard gen == syncGeneration else { return }
+                switchingToSessionID = nil
+                syncState = .failed(.mtlsNotConfigured)
+            } catch GateError.invalid {
+                guard gen == syncGeneration else { return }
+                switchingToSessionID = nil
+                syncState = .failed(.invalidResponse)
+            } catch {
+                guard !Task.isCancelled && gen == syncGeneration else { return }
+                switchingToSessionID = nil
+                syncState = .failed(.network("请求未能发出"))
+            }
+        }
+    }
+
+    // MARK: - On-Device Voice Capture, AppIntents Bridge & Late-Night Rhythm Anchor
+
+    private func startVoiceCapture(eveningUnload: Bool) {
+        guard !isVoiceActive else { return }
+        Haptics.tap()
+        typing = false
+        voiceDraftPrefix = trimmed
+        UltronMotion.perform(UltronMotion.composer, reduceMotion: reduceMotion) {
+            isEveningUnloadMode = eveningUnload
+            pendingMemoryCandidate = nil
+        }
+
+        #if DEBUG
+        if isPreviewMode {
+            let demoText = eveningUnload
+                ? "今天把核心方案收口了，明天上午只需要确认测试反馈并把发布说明整理出来"
+                : PreviewScene.sampleVoiceTranscript
+            voiceEngine.seedPreview(listening: true, transcript: demoText, audioLevel: 0.60, elapsedSeconds: 1)
+            syncLiveVoiceTranscript(demoText)
+            return
+        }
+        #endif
+
+        Task {
+            await voiceEngine.start(localeIdentifier: "zh-CN")
+        }
+    }
+
+    private func syncLiveVoiceTranscript(_ spoken: String) {
+        let cleaned = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        draftUsedVoiceCapture = true
+        if voiceDraftPrefix.isEmpty {
+            draft = cleaned
+        } else {
+            draft = "\(voiceDraftPrefix)\n\(cleaned)"
+        }
+    }
+
+    private func finishVoiceCapture() {
+        Haptics.soft()
+        let finalSpoken = voiceEngine.stop()
+        if !finalSpoken.isEmpty {
+            syncLiveVoiceTranscript(finalSpoken)
+        }
+        voiceDraftPrefix = ""
+        if trimmed.isEmpty {
+            draftUsedVoiceCapture = false
+            UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                isEveningUnloadMode = false
+            }
+        }
+    }
+
+    private func cancelVoiceCapture() {
+        Haptics.soft()
+        voiceEngine.cancel()
+        draft = voiceDraftPrefix
+        voiceDraftPrefix = ""
+        draftUsedVoiceCapture = false
+        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+            isEveningUnloadMode = false
+        }
+    }
+
+    private func recordNightActiveAnchorIfNeeded(label: String) {
+        guard !isPreviewMode else { return }
+        let now = Date()
+        guard lifeRhythm.schedule.isWithinLateNightWindow(now) else { return }
+        if let latest = lifeRhythm.signals.first(where: { $0.kind == .nightActive }),
+           now.timeIntervalSince(latest.timestamp) < 1800 {
+            return
+        }
+        lifeRhythm.record(kind: .nightActive, label: label, at: now)
+    }
+
+    private func handlePendingIntentAction() {
+        guard !isPreviewMode else { return }
+        lifeRhythm.reloadFromStorage()
+        guard let action = UltronIntentActionBridge.consumePending() else { return }
+
+        closeDrawer()
+        settings = false
+        capabilitiesSheet = nil
+
+        switch action {
+        case .quickAsk(let text, let sendImmediately):
+            let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return }
+            if selectedTab != .chat {
+                selectTab(.chat)
+            }
+            if sendImmediately && !isSending && !probing && !syncState.isSyncing {
+                sendInPrimaryOrActiveChannel(prompt: cleaned, titleHint: String(cleaned.prefix(24)))
+            } else {
+                draft = cleaned
+                typing = true
+            }
+
+        case .openMorningBrief:
+            selectTab(.today)
+            Task(priority: .utility) {
+                await contextBridge.refreshAllStatuses()
+                if contextBridge.hasAnyAuthorization {
+                    await contextBridge.refreshSnapshot()
+                }
+            }
+
+        case .openVoiceCapture:
+            if selectedTab != .chat {
+                selectTab(.chat)
+            }
+            startVoiceCapture(eveningUnload: false)
+
+        case .openEveningUnload:
+            startEveningUnloadFromHub()
+        }
+    }
+
+    // MARK: - Channel Management & Per-Session Draft Cache
+
+    private func saveCurrentDraft(for key: String? = nil) {
+        let resolvedKey = key ?? currentDraftKey
+        if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            draftsBySession.removeValue(forKey: resolvedKey)
+        } else {
+            draftsBySession[resolvedKey] = draft
+        }
+    }
+
+    private func restoreDraft(for key: String) {
+        draft = draftsBySession[key] ?? ""
+    }
+
+    @ViewBuilder
+    private func channelEditorSheet(for target: ChannelEditorTarget) -> some View {
+        switch target {
+        case .create:
+            ChannelEditorView(
+                isEditing: false,
+                initialIcon: channelEditorInitialExpanded ? "airplane" : "sparkles",
+                initialTint: channelEditorInitialExpanded ? .slate : .vermilion,
+                initialPickerExpanded: channelEditorInitialExpanded,
+                onSave: { name, icon, tint, note, isPrimary in
+                    enterPendingChannel(
+                        PendingChannel(
+                            name: name,
+                            icon: icon,
+                            tint: tint,
+                            note: note,
+                            isPrimary: isPrimary
+                        )
+                    )
+                }
+            )
+
+        case .editPending(let pending):
+            ChannelEditorView(
+                isEditing: true,
+                title: "编辑频道",
+                initialName: pending.name,
+                initialIcon: pending.icon,
+                initialTint: pending.tint,
+                initialNote: pending.note,
+                initialIsPrimary: pending.isPrimary,
+                initialPickerExpanded: channelEditorInitialExpanded,
+                initialFocusInstructions: channelEditorInitialFocusInstructions,
+                onSave: { name, icon, tint, note, isPrimary in
+                    let previousKey = currentDraftKey
+                    saveCurrentDraft(for: previousKey)
+                    let updated = PendingChannel(
+                        name: name,
+                        icon: icon,
+                        tint: tint,
+                        note: note,
+                        isPrimary: isPrimary
+                    )
+                    pendingChannel = updated
+                    currentTitle = updated.name
+                    if let saved = draftsBySession.removeValue(forKey: previousKey) {
+                        draftsBySession["pending:\(updated.name):\(updated.icon)"] = saved
+                        draft = saved
+                    }
+                    showToast("已更新频道设置")
+                },
+                onRemove: {
+                    let previousKey = currentDraftKey
+                    draftsBySession.removeValue(forKey: previousKey)
+                    pendingChannel = nil
+                    currentTitle = nil
+                    restoreDraft(for: "home:new")
+                    showToast("已取消新建频道")
+                }
+            )
+
+        case .editSession(let conversation, let existing):
+            if let existing {
+                ChannelEditorView(
+                    profile: existing,
+                    initialPickerExpanded: channelEditorInitialExpanded,
+                    initialFocusInstructions: channelEditorInitialFocusInstructions,
+                    onSave: { name, icon, tint, note, isPrimary in
+                        let updated = ChannelProfile(
+                            id: conversation.id,
+                            name: name,
+                            icon: icon,
+                            tint: tint,
+                            note: note,
+                            isPrimary: isPrimary,
+                            updatedAt: Date()
+                        )
+                        channels.upsert(updated)
+                        if activeSessionID == conversation.id {
+                            currentTitle = updated.trimmedName
+                        }
+                        showToast(isPrimary && !existing.isPrimary ? "已设为主频道" : "已更新频道")
+                    },
+                    onRemove: {
+                        channels.remove(id: conversation.id)
+                        if activeSessionID == conversation.id {
+                            currentTitle = conversation.label
+                        }
+                        showToast("已移出频道")
+                    }
+                )
+            } else {
+                ChannelEditorView(
+                    isEditing: true,
+                    title: channelEditorInitialFocusInstructions ? "频道说明与指令" : "设为频道",
+                    initialName: conversation.label,
+                    initialIcon: "sparkles",
+                    initialTint: .vermilion,
+                    initialNote: "",
+                    initialIsPrimary: false,
+                    initialPickerExpanded: channelEditorInitialExpanded,
+                    initialFocusInstructions: channelEditorInitialFocusInstructions,
+                    onSave: { name, icon, tint, note, isPrimary in
+                        let created = ChannelProfile(
+                            id: conversation.id,
+                            name: name,
+                            icon: icon,
+                            tint: tint,
+                            note: note,
+                            isPrimary: isPrimary,
+                            updatedAt: Date()
+                        )
+                        channels.upsert(created)
+                        if activeSessionID == conversation.id {
+                            currentTitle = created.trimmedName
+                        }
+                        showToast(isPrimary ? "已设为主频道" : "已归类为频道")
+                    },
+                    onRemove: nil
+                )
+            }
+        }
+    }
+
+    private func openCreateChannel() {
+        guard live else {
+            settings = true
+            return
+        }
+        Haptics.tap()
+        typing = false
+        channelEditorInitialExpanded = false
+        channelEditorInitialFocusInstructions = false
+        channelEditorTarget = .create
+    }
+
+    private func openCreateChannelFromDrawer() {
+        closeDrawer()
+        openCreateChannel()
+    }
+
+    private func openEditChannelFromDrawer(_ item: Conversation) {
+        typing = false
+        channelEditorInitialExpanded = false
+        channelEditorInitialFocusInstructions = false
+        channelEditorTarget = .editSession(
+            conversation: item,
+            existing: channels.profile(for: item.id)
+        )
+    }
+
+    private func openEditChannelInstructionsFromDrawer(_ item: Conversation) {
+        typing = false
+        channelEditorInitialExpanded = false
+        channelEditorInitialFocusInstructions = true
+        channelEditorTarget = .editSession(
+            conversation: item,
+            existing: channels.profile(for: item.id)
+        )
+    }
+
+    private func openCustomizeChannelFromDrawer(_ item: Conversation) {
+        typing = false
+        channelEditorInitialExpanded = true
+        channelEditorInitialFocusInstructions = false
+        channelEditorTarget = .editSession(
+            conversation: item,
+            existing: channels.profile(for: item.id)
+        )
+    }
+
+    private func openEditCurrentChannel(expandPicker: Bool = false, focusInstructions: Bool = false) {
+        guard let sid = activeSessionID else { return }
+        typing = false
+        channelEditorInitialExpanded = expandPicker
+        channelEditorInitialFocusInstructions = focusInstructions
+        let conversation = history.first(where: { $0.id == sid })
+            ?? Conversation(
+                id: sid,
+                title: currentTitle,
+                opening: lines.first(where: { $0.mine })?.text,
+                answer: lines.last(where: { !$0.mine })?.text,
+                date: resolvedConversationDate,
+                count: lines.count
+            )
+        channelEditorTarget = .editSession(
+            conversation: conversation,
+            existing: channels.profile(for: sid)
+        )
+    }
+
+    private func openEditPendingChannel() {
+        guard let pending = pendingChannel else { return }
+        typing = false
+        channelEditorInitialExpanded = false
+        channelEditorInitialFocusInstructions = false
+        channelEditorTarget = .editPending(pending)
+    }
+
+    private func setPrimaryFromDrawer(_ item: Conversation) {
+        channels.setPrimary(sessionID: item.id, fallbackTitle: item.label)
+        Haptics.success()
+        showToast("已设为主频道")
+    }
+
+    private func setCurrentAsPrimary() {
+        guard let sid = activeSessionID else { return }
+        channels.setPrimary(sessionID: sid, fallbackTitle: activeTitleText)
+        Haptics.success()
+        showToast("已设为主频道")
+    }
+
+    private func enterPendingChannel(_ pending: PendingChannel) {
+        if selectedTab != .chat {
+            selectTab(.chat)
+        }
+        saveCurrentDraft()
+        replySpeaker.stop()
+        queueDrainTask?.cancel()
+        queuedPrompts.removeAll()
+        activeReplyQuote = nil
+        lastFailedNewChatDraft = nil
+        silentRetryPending = false
+        silentRetrySessionID = nil
+        newReplyDividerBeforeLineID = nil
+        pendingNewReplyDividerForSessionID = nil
+
+        #if DEBUG
+        if isPreviewMode {
+            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                previewSessionID = nil
+                pendingChannel = pending
+                lines = []
+                currentTitle = pending.name
+                currentSessionDate = nil
+                confirmedEmpty = false
+                syncState = .idle
+                needsSync = false
+                pendingUserLineID = nil
+                acknowledgedUserLineID = nil
+                activeApprovalNotice = nil
+                expandedLineageLineIDs.removeAll()
+                expandedContextLineIDs.removeAll()
+                restoreDraft(for: "pending:\(pending.name):\(pending.icon)")
+            }
+            resetScrollIndicators()
+            showToast("频道「\(pending.name)」已就绪")
+            return
+        }
+        #endif
+
+        do {
+            syncGeneration += 1
+            syncTask?.cancel()
+            poll?.cancel()
+            cancelSilentHistoryPrewarm()
+            switchingToSessionID = nil
+            if live { try gateway.newChat() }
+            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                pendingChannel = pending
+                lines = []
+                currentTitle = pending.name
+                currentSessionDate = nil
+                confirmedEmpty = false
+                syncState = .idle
+                deltas = nil
+                needsSync = false
+                pendingSync = false
+                pendingUserLineID = nil
+                acknowledgedUserLineID = nil
+                activeApprovalNotice = nil
+                expandedLineageLineIDs.removeAll()
+                expandedContextLineIDs.removeAll()
+                restoreDraft(for: "pending:\(pending.name):\(pending.icon)")
+            }
+            resetScrollIndicators()
+            showToast("频道「\(pending.name)」已就绪")
+        } catch {
+            syncState = .failed(.network("无法更新本机登录记录"))
+        }
+    }
+
+    private func sendPendingChannelIntro() {
+        guard let pending = pendingChannel else { return }
+        let note = pending.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !note.isEmpty else { return }
+        let lead = trimmed.isEmpty ? "开始在「\(pending.name)」频道交流" : trimmed
+        let body = "\(lead)\n\n【频道背景 · \(pending.name)】\n\(note)"
+        send(overrideText: body)
+    }
+
+    private func bindPendingChannelIfNeeded(
+        _ staged: PendingChannel?,
+        firstPrompt: String,
+        replyPreview: String? = nil
+    ) {
+        guard let staged, pendingChannel == staged else { return }
+        guard let realID = gateway.selected, !realID.isEmpty else { return }
+
+        let profile = ChannelProfile(
+            id: realID,
+            name: staged.name,
+            icon: staged.icon,
+            tint: staged.tint,
+            note: staged.note,
+            isPrimary: staged.isPrimary,
+            updatedAt: Date()
+        )
+        channels.upsert(profile)
+        pendingChannel = nil
+        currentTitle = profile.trimmedName
+        currentSessionDate = Date()
+
+        let opening = Conversation.clean(firstPrompt)
+        let answer = Conversation.clean(replyPreview)
+        if let idx = history.firstIndex(where: { $0.id == realID }) {
+            let old = history[idx]
+            history[idx] = Conversation(
+                id: realID,
+                title: old.title ?? profile.trimmedName,
+                opening: old.opening ?? opening,
+                answer: answer ?? old.answer,
+                date: Date(),
+                count: max(old.count, lines.count)
+            )
+        } else {
+            history.insert(
+                Conversation(
+                    id: realID,
+                    title: profile.trimmedName,
+                    opening: opening,
+                    answer: answer,
+                    date: Date(),
+                    count: lines.count
+                ),
+                at: 0
+            )
+        }
+    }
+
+    private func selectConversation(_ item: Conversation) {
+        closeDrawer()
+        if selectedTab != .chat {
+            selectTab(.chat)
+        }
+        guard item.id != activeSessionID else { return }
+
+        let wasUnread = channels.isUnread(item.id)
+        channels.clearUnread(item.id)
+        replySpeaker.stop()
+        queueDrainTask?.cancel()
+        queuedPrompts.removeAll()
+        activeReplyQuote = nil
+        lastFailedNewChatDraft = nil
+        draftUsedVoiceCapture = false
+
+        #if DEBUG
+        if isPreviewMode {
+            saveCurrentDraft()
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                pendingChannel = nil
+                previewSessionID = item.id
+                currentTitle = channels.displayName(for: item)
+                currentSessionDate = item.date ?? Date()
+                confirmedEmpty = item.isEmpty
+                syncState = .idle
+                needsSync = false
+                pendingUserLineID = nil
+                acknowledgedUserLineID = nil
+                activeApprovalNotice = nil
+                pendingMemoryCandidate = nil
+                isEveningUnloadMode = false
+                expandedLineageLineIDs.removeAll()
+                expandedContextLineIDs.removeAll()
+                if item.isEmpty {
+                    lines = []
+                } else if item.id == PreviewScene.projectChannelSessionID {
+                    lines = PreviewScene.sampleChannelChatLines
+                } else {
+                    lines = PreviewScene.sampleLongLines
+                }
+                newReplyDividerBeforeLineID = wasUnread ? lines.last(where: { !$0.mine })?.id : nil
+                restoreDraft(for: "session:\(item.id)")
+            }
+            resetScrollIndicators()
+            return
+        }
+        #endif
+
+        pendingNewReplyDividerForSessionID = wasUnread ? item.id : nil
+        if !wasUnread {
+            newReplyDividerBeforeLineID = nil
+        }
+        currentTitle = channels.displayName(for: item)
+        currentSessionDate = item.date
+        restore(item.id)
+    }
+
+    // MARK: - Actions & Non-Blocking State Machine
+
+    private func openHistory() {
+        Haptics.tap()
+        typing = false
+        if isVoiceActive {
+            finishVoiceCapture()
+        }
+        if live {
+            if history.isEmpty && !isPreviewMode {
+                let cached = snapshotCache.loadConversations()
+                if !cached.isEmpty {
+                    history = cached
+                }
+            }
+            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                showHistory = true
+                drawerDragOffset = 0
+                drawerDragAnchorX = 0
+                isDraggingDrawer = false
+                drawerDragRejected = false
+            }
+            if !isPreviewMode {
+                loadHistory(silent: !history.isEmpty)
+            }
+        } else {
+            settings = true
+        }
+    }
+
+    private func closeDrawer() {
+        guard showHistory || drawerDragOffset != 0 else { return }
+        Haptics.soft()
+        UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+            showHistory = false
+            drawerDragOffset = 0
+            drawerDragAnchorX = 0
+            isDraggingDrawer = false
+            drawerDragRejected = false
+        }
+    }
+
+    private func compose() {
+        Haptics.tap()
+        replySpeaker.stop()
+        queueDrainTask?.cancel()
+        queuedPrompts.removeAll()
+        activeReplyQuote = nil
+        lastFailedNewChatDraft = nil
+        silentRetryPending = false
+        silentRetrySessionID = nil
+        newReplyDividerBeforeLineID = nil
+        pendingNewReplyDividerForSessionID = nil
+        draftUsedVoiceCapture = false
+        if isVoiceActive {
+            cancelVoiceCapture()
+        }
+        if selectedTab != .chat {
+            selectTab(.chat)
+        }
+        let previousKey = currentDraftKey
+        let wasHomeNew = (previousKey == "home:new")
+        if !wasHomeNew {
+            saveCurrentDraft(for: previousKey)
+        }
+
+        #if DEBUG
+        if isPreviewMode {
+            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                previewSessionID = nil
+                pendingChannel = nil
+                lines = []
+                currentTitle = nil
+                currentSessionDate = nil
+                confirmedEmpty = false
+                syncState = .idle
+                needsSync = false
+                pendingUserLineID = nil
+                acknowledgedUserLineID = nil
+                activeApprovalNotice = nil
+                pendingMemoryCandidate = nil
+                isEveningUnloadMode = false
+                expandedLineageLineIDs.removeAll()
+                expandedContextLineIDs.removeAll()
+                if !wasHomeNew {
+                    restoreDraft(for: "home:new")
+                }
+            }
+            resetScrollIndicators()
+            typing = true
+            return
+        }
+        #endif
+
+        do {
+            syncGeneration += 1
+            syncTask?.cancel()
+            poll?.cancel()
+            cancelSilentHistoryPrewarm()
+            switchingToSessionID = nil
+            if live { try gateway.newChat() }
+            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                pendingChannel = nil
+                lines = []
+                currentTitle = nil
+                currentSessionDate = nil
+                confirmedEmpty = false
+                if !wasHomeNew {
+                    restoreDraft(for: "home:new")
+                }
+                syncState = .idle
+                deltas = nil
+                needsSync = false
+                pendingSync = false
+                pendingUserLineID = nil
+                acknowledgedUserLineID = nil
+                activeApprovalNotice = nil
+                pendingMemoryCandidate = nil
+                isEveningUnloadMode = false
+                expandedLineageLineIDs.removeAll()
+                expandedContextLineIDs.removeAll()
+            }
+            resetScrollIndicators()
+            typing = true
+            if live && history.isEmpty && !gatewayBusy {
+                loadHistory(silent: true)
+            }
+        } catch {
+            syncState = .failed(.network("无法更新本机登录记录"))
+        }
+    }
+
+    private func handlePrimaryComposerAction() {
+        switch composerActionState {
+        case .voice:
+            startVoiceCapture(eveningUnload: false)
+        case .needsSync:
+            Haptics.tap()
+            if gateway.selected != nil {
+                restore()
+            } else {
+                openSettings(destination: .accountAndNetwork)
+            }
+        case .ready:
+            send()
+        case .queueReady:
+            enqueueCurrentDraft()
+        case .empty, .sending:
+            break
+        }
+    }
+
+    private func formatQuotedUserBody(_ raw: String, quote: ReplyQuoteContext?) -> String {
+        guard let quote else { return raw }
+        let quotedLines = quote.previewText
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { "> \($0)" }
+            .joined(separator: "\n")
+        return "[引用消息]\n\(quotedLines)\n\n\(raw)"
+    }
+
+    private func enqueueCurrentDraft() {
+        let raw = trimmed
+        guard !raw.isEmpty else { return }
+        let queuedText = formatQuotedUserBody(raw, quote: activeReplyQuote)
+        let draftKeyToClear = currentDraftKey
+        Haptics.soft()
+        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+            queuedPrompts.append(queuedText)
+            draft = ""
+            draftsBySession.removeValue(forKey: draftKeyToClear)
+            activeReplyQuote = nil
+            draftUsedVoiceCapture = false
+        }
+    }
+
+    private func drainNextQueuedPromptIfReady() {
+        guard !queuedPrompts.isEmpty,
+              !isSending,
+              !probing,
+              !syncState.isForegroundSyncing,
+              syncState == .idle,
+              !requiresExplicitSyncBeforeSend,
+              phase == .active else { return }
+        let nextPrompt = UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+            queuedPrompts.removeFirst()
+        }
+        send(overrideText: nextPrompt, attachContextChips: false)
+    }
+
+    private func restoreFailedNewChatDraft() {
+        guard let saved = lastFailedNewChatDraft else { return }
+        Haptics.soft()
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            if gateway.selected == nil && lines.count == 1 && lines[0].mine {
+                lines.removeAll()
+                currentTitle = nil
+                currentSessionDate = nil
+            }
+            draft = saved
+            lastFailedNewChatDraft = nil
+            syncState = .idle
+            needsSync = false
+        }
+        typing = true
+    }
+
+    private func cancelSilentHistoryPrewarm() {
+        guard historyLoading && historyIsSilent else { return }
+        let task = historyTask
+        historyTaskGeneration += 1
+        historyTask = nil
+        historyLoading = false
+        historyIsSilent = false
+        task?.cancel()
+        gateway.close()
+        cleanupHistoryTask = task
+    }
+
+    private func waitForCancelledHistoryCleanup() async {
+        guard let task = cleanupHistoryTask else { return }
+        await task.value
+        if cleanupHistoryTask == task {
+            cleanupHistoryTask = nil
+        }
+    }
+
+    private func send(
+        overrideText: String? = nil,
+        attachContextChips: Bool = true,
+        titleHint: String? = nil,
+        fromVoice: Bool = false
+    ) {
+        let raw = (overrideText ?? trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
+        if syncState.isSilentSyncing {
+            syncTask?.cancel()
+            syncGeneration += 1
+            syncState = .idle
+        }
+        guard !raw.isEmpty && !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else { return }
+        if requiresExplicitSyncBeforeSend { return }
+
+        replySpeaker.stop()
+
+        if overrideText == nil && isEveningUnloadMode {
+            let unloadTranscript = raw
+            let wasVoiceUnload = draftUsedVoiceCapture
+            let draftKeyToClear = currentDraftKey
+            draft = ""
+            draftsBySession.removeValue(forKey: draftKeyToClear)
+            draftUsedVoiceCapture = false
+            UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                isEveningUnloadMode = false
+            }
+            let snapshot = contextBridge.snapshot ?? TodayBriefSnapshot()
+            let unloadPrompt = snapshot.eveningUnloadPrompt(
+                transcript: unloadTranscript,
+                preferencesSnippet: memoryStore.activeContextSnippet(),
+                rhythm: lifeRhythm
+            )
+            sendInPrimaryOrActiveChannel(prompt: unloadPrompt, titleHint: "晚间卸载", fromVoice: wasVoiceUnload)
+            return
+        }
+
+        let shouldSpeakReply = speakReplies && !isPreviewMode && (fromVoice || (overrideText == nil && draftUsedVoiceCapture))
+        draftUsedVoiceCapture = false
+
+        cancelSilentHistoryPrewarm()
+        recordNightActiveAnchorIfNeeded(label: "夜间与 Ultron 对话")
+
+        let detectedMemoryCandidate: MemoryCandidate? = (overrideText == nil)
+            ? memoryStore.extractCandidate(from: raw)
+            : nil
+
+        let stagedChannel = pendingChannel
+        let quoteForSend = (overrideText == nil) ? activeReplyQuote : nil
+        let leadUserText = formatQuotedUserBody(raw, quote: quoteForSend)
+
+        // User body FIRST + "\n\n" + context attachments AFTER so server previews always display clean human prose.
+        var composedSections: [String] = [leadUserText]
+        if overrideText == nil,
+           let staged = stagedChannel,
+           !staged.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            composedSections.append("【频道背景 · \(staged.name)】\n\(staged.note.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+
+        if attachContextChips {
+            if attachLocalSchedule && contextBridge.hasAnyAuthorization,
+               let summary = contextBridge.snapshot?.formattedPanoramicSummary(rhythm: lifeRhythm),
+               !summary.isEmpty {
+                composedSections.append("[本机脱敏全景上下文]\n\(summary)")
+            }
+            if attachPersonalMemory {
+                if !memoryStore.enabledPreferenceEntries.isEmpty,
+                   let prefs = memoryStore.activeContextSnippet(),
+                   !prefs.isEmpty {
+                    composedSections.append("[我的个人偏好]\n\(prefs)")
+                } else if let rules = memoryStore.activeRulesSnippet(), !rules.isEmpty {
+                    composedSections.append(rules)
+                }
+            }
+        }
+        let s = composedSections.joined(separator: "\n\n")
+
+        let draftKeyToClear = currentDraftKey
+        Haptics.tap()
+        let wasEmpty = lines.isEmpty
+        let userLine = Line(mine: true, text: s)
+        let sendNow = Date()
+        lineTimestamps[userLine.id] = sendNow
+
+        draft = ""
+        draftsBySession.removeValue(forKey: draftKeyToClear)
+        activeReplyQuote = nil
+        lastFailedNewChatDraft = nil
+        newReplyDividerBeforeLineID = nil
+        if attachContextChips {
+            attachLocalSchedule = false
+            attachPersonalMemory = false
+        }
+        typing = false
+        confirmedEmpty = false
+        activeApprovalNotice = nil
+        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+            pendingMemoryCandidate = detectedMemoryCandidate
+        }
+        syncState = .idle
+        silentRetryPending = false
+        silentRetrySessionID = nil
+        currentSessionDate = sendNow
+        pinnedToBottom = true
+        hasUnreadBelowBottom = false
+        setScrollToBottomVisible(false)
+
+        if live || isPreviewMode {
+            pendingUserLineID = userLine.id
+            acknowledgedUserLineID = nil
+        } else {
+            pendingUserLineID = nil
+            acknowledgedUserLineID = nil
+        }
+
+        UltronMotion.perform(wasEmpty ? UltronMotion.departure : UltronMotion.messageIn, reduceMotion: reduceMotion) {
+            lines.append(userLine)
+            if currentTitle == nil {
+                if let titleHint, !titleHint.isEmpty {
+                    currentTitle = titleHint
+                } else if let clean = Conversation.clean(raw) {
+                    currentTitle = String(clean.prefix(28))
+                }
+            }
+        }
+
+        #if DEBUG
+        if isPreviewMode {
+            if let staged = stagedChannel {
+                let previewID = "preview-ch-\(UUID().uuidString.prefix(6))"
+                let profile = ChannelProfile(
+                    id: previewID,
+                    name: staged.name,
+                    icon: staged.icon,
+                    tint: staged.tint,
+                    note: staged.note,
+                    isPrimary: staged.isPrimary,
+                    updatedAt: Date()
+                )
+                channels.upsert(profile)
+                previewSessionID = previewID
+                pendingChannel = nil
+                currentTitle = profile.trimmedName
+                history.insert(
+                    Conversation(
+                        id: previewID,
+                        title: profile.trimmedName,
+                        opening: Conversation.clean(s),
+                        answer: "已收到（预览模式演示回复）。",
+                        date: Date(),
+                        count: 2
+                    ),
+                    at: 0
+                )
+            }
+            let demoReply = Line(mine: false, text: "已收到（预览模式演示回复）。实际使用时将通过私网发往你的 Hermes。")
+            lineTimestamps[demoReply.id] = Date()
+            UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
+                acknowledgedUserLineID = userLine.id
+                pendingUserLineID = nil
+                lines.append(demoReply)
+            }
+            return
+        }
+        #endif
+
+        if !live {
+            let remember = s.hasPrefix("记住")
+            let value = String(s.dropFirst(remember ? 2 : 0)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty {
+                if remember { notes.append(Item(text: value)) }
+                else { tasks.append(Item(text: value)) }
+            }
+            let demoReply = Line(
+                mine: false,
+                text: value.isEmpty
+                    ? "当前是本机预览模式。连接你的 Hermes 后即可开始真实对话。"
+                    : (remember ? "已暂存到本机演示记忆（退出即清空）。" : "已暂存到本机演示待办（退出即清空）。")
+            )
+            lineTimestamps[demoReply.id] = Date()
+            UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
+                lines.append(demoReply)
+            }
+            return
+        }
+
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            isSending = true
+        }
+        deltas = nil
+        let replyIndex = lines.count
+
+        Task {
+            defer { finishSendOrSync() }
+            await waitForCancelledHistoryCleanup()
+            do {
+                try await gateway.turn(
+                    s,
+                    update: { text in
+                        bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s, replyPreview: text)
+                        if lines.count == replyIndex {
+                            let replyLine = Line(mine: false, text: text)
+                            lineTimestamps[replyLine.id] = Date()
+                            UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
+                                acknowledgedUserLineID = userLine.id
+                                pendingUserLineID = nil
+                                lines.append(replyLine)
+                            }
+                        } else {
+                            lines[replyIndex].text = text
+                        }
+                    },
+                    onActivity: { step in
+                        bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
+                        if lines.count == replyIndex {
+                            let replyLine = Line(mine: false, text: "", steps: [step])
+                            lineTimestamps[replyLine.id] = Date()
+                            UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
+                                acknowledgedUserLineID = userLine.id
+                                pendingUserLineID = nil
+                                lines.append(replyLine)
+                            }
+                        } else {
+                            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                if let existingIdx = lines[replyIndex].steps.firstIndex(where: { $0.id == step.id }) {
+                                    lines[replyIndex].steps[existingIdx] = step
+                                } else {
+                                    lines[replyIndex].steps.append(step)
+                                }
+                            }
+                        }
+                    },
+                    onApproval: { notice in
+                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            activeApprovalNotice = notice
+                        }
+                    }
+                )
+                if lines.indices.contains(replyIndex), !lines[replyIndex].steps.isEmpty {
+                    for idx in lines[replyIndex].steps.indices where lines[replyIndex].steps[idx].state == .running {
+                        lines[replyIndex].steps[idx].state = .done
+                    }
+                }
+                let finalReplyText = lines.indices.contains(replyIndex)
+                    ? lines[replyIndex].text
+                    : (lines.last(where: { !$0.mine })?.text ?? "")
+                bindPendingChannelIfNeeded(
+                    stagedChannel,
+                    firstPrompt: s,
+                    replyPreview: finalReplyText
+                )
+                if let realID = gateway.selected {
+                    let now = Date()
+                    if let idx = history.firstIndex(where: { $0.id == realID }) {
+                        let old = history[idx]
+                        history[idx] = Conversation(
+                            id: realID,
+                            title: old.title,
+                            opening: old.opening ?? Conversation.clean(s),
+                            answer: Conversation.clean(finalReplyText) ?? old.answer,
+                            date: now,
+                            count: max(old.count, lines.count)
+                        )
+                    }
+                    lastSeenSessionUpdatedAt[realID] = now
+                    lastSeenSessionCount[realID] = lines.count
+                    snapshotCache.saveLines(lines, for: realID)
+                    if !history.isEmpty {
+                        snapshotCache.saveConversations(history)
+                    }
+                }
+                if acknowledgedUserLineID == nil {
+                    acknowledgedUserLineID = userLine.id
+                }
+                pendingUserLineID = nil
+                deltas = gateway.deltaCount
+                needsSync = false
+                silentRetryPending = false
+                silentRetrySessionID = nil
+                syncState = .idle
+                syncTailnetSnapshot()
+                Haptics.soft()
+
+                if shouldSpeakReply && speakReplies && phase == .active && !finalReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    replySpeaker.speak(finalReplyText)
+                }
+
+                if !queuedPrompts.isEmpty && phase == .active {
+                    queueDrainTask?.cancel()
+                    queueDrainTask = Task {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            drainNextQueuedPromptIfReady()
+                        }
+                    }
+                }
+            } catch GateError.denied {
+                bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
+                pendingUserLineID = nil
+                if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                syncState = .failed(.authExpired)
+            } catch GateError.tailnetNeedsLogin {
+                bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
+                pendingUserLineID = nil
+                if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                syncState = .failed(.tailnetNeedsLogin)
+            } catch GateError.mtlsNotConfigured {
+                bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
+                pendingUserLineID = nil
+                if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                syncState = .failed(.mtlsNotConfigured)
+            } catch GateError.invalid {
+                bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
+                pendingUserLineID = nil
+                needsSync = gateway.selected != nil
+                if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                syncState = .failed(.invalidResponse)
+            } catch GateError.cancelled {
+                bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
+                pendingUserLineID = nil
+                if activeApprovalNotice == nil {
+                    activeApprovalNotice = ApprovalNotice(
+                        kind: .approval,
+                        title: "需要确认操作",
+                        detail: nil
+                    )
+                }
+                syncState = .failed(.approvalUnsupported)
+            } catch {
+                bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
+                pendingUserLineID = nil
+                needsSync = gateway.selected != nil
+                if gateway.selected == nil {
+                    lastFailedNewChatDraft = raw
+                }
+                syncState = .failed(.network("请求中断"))
+                if needsSync && !pendingSync {
+                    scheduleSync(1)
+                }
+            }
+        }
+    }
+
+    private func restore(_ choice: String? = nil, attempt: Int = 0) {
+        guard !isPreviewMode else { return }
+        guard live, let id = choice ?? gateway.selected else { return }
+        guard !isSending && !probing && !(historyLoading && !historyIsSilent) && !trashLoading else {
+            pendingSync = true
+            if let choice { pendingChoice = choice }
+            return
+        }
+        pendingChoice = nil
+
+        cancelSilentHistoryPrewarm()
+
+        poll?.cancel()
+        syncTask?.cancel()
+        syncGeneration += 1
+        let gen = syncGeneration
+
+        let cachedLines = snapshotCache.loadLines(for: id)
+        let switching = (choice != nil && choice != activeSessionID)
+        if switching {
+            saveCurrentDraft()
+            replySpeaker.stop()
+            queueDrainTask?.cancel()
+            queuedPrompts.removeAll()
+            activeReplyQuote = nil
+            lastFailedNewChatDraft = nil
+            silentRetryPending = false
+            silentRetrySessionID = nil
+            channels.clearUnread(id)
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                pendingChannel = nil
+                switchingToSessionID = id
+                if let cachedLines, !cachedLines.isEmpty {
+                    lines = cachedLines
+                } else {
+                    lines = []
+                }
+                confirmedEmpty = false
+                restoreDraft(for: "session:\(id)")
+                if let profile = channels.profile(for: id), !profile.trimmedName.isEmpty {
+                    currentTitle = profile.trimmedName
+                    currentSessionDate = history.first(where: { $0.id == id })?.date
+                } else if let matched = history.first(where: { $0.id == id }) {
+                    currentTitle = channels.displayName(for: matched)
+                    currentSessionDate = matched.date
+                } else {
+                    currentSessionDate = nil
+                }
+                deltas = nil
+                pendingUserLineID = nil
+                acknowledgedUserLineID = nil
+                activeApprovalNotice = nil
+                pendingMemoryCandidate = nil
+                isEveningUnloadMode = false
+                expandedLineageLineIDs.removeAll()
+                expandedContextLineIDs.removeAll()
+                if pendingNewReplyDividerForSessionID == id {
+                    newReplyDividerBeforeLineID = lines.last(where: { !$0.mine })?.id
+                } else {
+                    newReplyDividerBeforeLineID = nil
+                }
+            }
+            resetScrollIndicators()
+        } else if lines.isEmpty, let cachedLines, !cachedLines.isEmpty {
+            lines = cachedLines
+            confirmedEmpty = false
+            if let profile = channels.profile(for: id), !profile.trimmedName.isEmpty {
+                currentTitle = profile.trimmedName
+            } else if let matched = history.first(where: { $0.id == id }) {
+                currentTitle = channels.displayName(for: matched)
+                currentSessionDate = matched.date
+            }
+        }
+
+        // Silent sync whenever messages are already displayed (in-memory or 0ms cache); only cold uncached sessions show skeleton
+        let silent = !lines.isEmpty
+        needsSync = true
+        syncState = .syncing(silent: silent)
+
+        syncTask = Task {
+            defer {
+                if gen == syncGeneration {
+                    switchingToSessionID = nil
+                    finishSendOrSync()
+                }
+            }
+            await waitForCancelledHistoryCleanup()
+            guard !Task.isCancelled && gen == syncGeneration else { return }
+            do {
+                let snapshot = try await gateway.resume(id)
+                guard !Task.isCancelled && gen == syncGeneration else { return }
+                syncTailnetSnapshot()
+                silentRetryPending = false
+                silentRetrySessionID = nil
+                snapshotCache.saveLines(snapshot.lines, for: snapshot.stored)
+                pendingUserLineID = nil
+                acknowledgedUserLineID = nil
+                activeApprovalNotice = nil
+                let merged = mergeSyncedLines(existing: lines, incoming: snapshot.lines)
+                if merged != lines {
+                    UltronMotion.perform(UltronMotion.crossfade, reduceMotion: reduceMotion) {
+                        lines = merged
+                        confirmedEmpty = merged.isEmpty && !snapshot.running
+                    }
+                } else {
+                    confirmedEmpty = merged.isEmpty && !snapshot.running
+                }
+                if pendingNewReplyDividerForSessionID == snapshot.stored {
+                    newReplyDividerBeforeLineID = merged.last(where: { !$0.mine })?.id
+                    pendingNewReplyDividerForSessionID = nil
+                }
+                if let profile = channels.profile(for: snapshot.stored), !profile.trimmedName.isEmpty {
+                    currentTitle = profile.trimmedName
+                } else if currentTitle == nil {
+                    if let matched = history.first(where: { $0.id == snapshot.stored }) {
+                        currentTitle = channels.displayName(for: matched)
+                    } else if let firstUser = snapshot.lines.first(where: { $0.mine })?.text,
+                              let clean = Conversation.clean(firstUser) {
+                        currentTitle = String(clean.prefix(28))
+                    }
+                }
+                if let matched = history.first(where: { $0.id == snapshot.stored }) {
+                    currentSessionDate = matched.date
+                    if let d = matched.date {
+                        lastSeenSessionUpdatedAt[snapshot.stored] = d
+                    }
+                }
+                lastSeenSessionCount[snapshot.stored] = merged.count
+                needsSync = snapshot.running
+                if snapshot.running {
+                    syncState = .serverRunning
+                    if attempt < 6 { scheduleSync(attempt + 1) }
+                } else {
+                    syncState = .idle
+                }
+            } catch is CancellationError {
+                return
+            } catch GateError.denied {
+                guard gen == syncGeneration else { return }
+                silentRetryPending = false
+                syncState = .failed(.authExpired)
+            } catch GateError.tailnetNeedsLogin {
+                guard gen == syncGeneration else { return }
+                silentRetryPending = false
+                syncState = .failed(.tailnetNeedsLogin)
+            } catch GateError.mtlsNotConfigured {
+                guard gen == syncGeneration else { return }
+                silentRetryPending = false
+                syncState = .failed(.mtlsNotConfigured)
+            } catch GateError.invalid {
+                guard !Task.isCancelled && gen == syncGeneration else { return }
+                silentRetryPending = false
+                if silent {
+                    syncState = .idle
+                } else {
+                    syncState = .failed(.invalidResponse)
+                }
+            } catch {
+                guard !Task.isCancelled && gen == syncGeneration else { return }
+                if silent {
+                    // Zero-noise background recovery: never flash red/yellow warnings over cached messages.
+                    syncState = .idle
+                    silentRetryPending = true
+                    silentRetrySessionID = id
+                    if gateway.transportMode == .tailscale {
+                        Task { await tail.resetTransport() }
+                    }
+                    if attempt < 3 {
+                        scheduleSilentRestoreBackoff(sessionID: id, attempt: attempt)
+                    }
+                } else {
+                    silentRetryPending = false
+                    silentRetrySessionID = nil
+                    syncState = .failed(.network("暂时无法连接 Hermes"))
+                    if choice == nil && attempt < 2 {
+                        scheduleSync(attempt + 1)
+                    }
+                    if choice != nil && gateway.selected == nil {
+                        needsSync = false
+                    }
+                }
+            }
+        }
+    }
+
+    private func scheduleSilentRestoreBackoff(sessionID: String, attempt: Int) {
+        let delays = [2, 5, 12]
+        let delaySeconds = delays[min(attempt, delays.count - 1)]
+        poll?.cancel()
+        poll = Task {
+            do { try await Task.sleep(for: .seconds(delaySeconds)) } catch { return }
+            guard !Task.isCancelled else { return }
+            if phase == .active && !isSending && !showHistory && !settings && silentRetryPending {
+                restore(sessionID, attempt: attempt + 1)
+            }
+        }
+    }
+
+    private func scheduleSync(_ attempt: Int) {
+        poll?.cancel()
+        poll = Task {
+            do { try await Task.sleep(for: .seconds(min(attempt * 2, 10))) } catch { return }
+            if phase == .active && !isSending && !showHistory && !settings {
+                restore(attempt: attempt)
+            }
+        }
+    }
+
+    private func finishSendOrSync() {
+        UltronMotion.perform(UltronMotion.crossfade, reduceMotion: reduceMotion) {
+            isSending = false
+        }
+        if phase == .background && live {
+            gateway.close()
+            needsSync = gateway.selected != nil
+        }
+        if pendingSync && phase == .active && !syncState.isSyncing {
+            pendingSync = false
+            let next = pendingChoice
+            pendingChoice = nil
+            restore(next)
+        }
+    }
+
+    // MARK: - History & Archive Operations
+
+    private func loadHistory(silent: Bool) {
+        guard !isPreviewMode else { return }
+        if !silent && historyLoading && historyIsSilent {
+            // Promote an in-flight silent prewarm to foreground refresh instead of duplicating work.
+            historyIsSilent = false
+            historyError = ""
+            return
+        }
+        guard !gatewayBusy else { return }
+
+        historyTaskGeneration += 1
+        let gen = historyTaskGeneration
+        historyLoading = true
+        historyIsSilent = silent
+        if !silent { historyError = "" }
+
+        historyTask = Task {
+            defer {
+                if gen == historyTaskGeneration {
+                    historyLoading = false
+                    historyIsSilent = false
+                    historyTask = nil
+                    if pendingSync && phase == .active && !gatewayBusy {
+                        pendingSync = false
+                        let next = pendingChoice
+                        pendingChoice = nil
+                        restore(next)
+                    }
+                }
+            }
+            await waitForCancelledHistoryCleanup()
+            guard !Task.isCancelled && gen == historyTaskGeneration else { return }
+            do {
+                let rows = try await gateway.list(archived: false)
+                guard !Task.isCancelled && gen == historyTaskGeneration else { return }
+                syncTailnetSnapshot()
+                let hadBaseline = !lastSeenSessionUpdatedAt.isEmpty
+                for row in rows {
+                    if hadBaseline,
+                       row.id != activeSessionID,
+                       channels.profile(for: row.id) != nil,
+                       let rowDate = row.date,
+                       let prevDate = lastSeenSessionUpdatedAt[row.id],
+                       rowDate > prevDate,
+                       row.count > (lastSeenSessionCount[row.id] ?? row.count) {
+                        channels.markUnread(row.id)
+                    }
+                    if let rowDate = row.date {
+                        lastSeenSessionUpdatedAt[row.id] = rowDate
+                    }
+                    if row.count >= 0 {
+                        lastSeenSessionCount[row.id] = row.count
+                    }
+                }
+                history = rows
+                historyError = ""
+                snapshotCache.saveConversations(rows)
+                if let sid = gateway.selected,
+                   let match = rows.first(where: { $0.id == sid }) {
+                    currentTitle = channels.displayName(for: match)
+                    currentSessionDate = match.date
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled && gen == historyTaskGeneration else { return }
+                if !historyIsSilent {
+                    historyError = "暂时无法读取对话，请检查连接设置或重新登录。"
+                }
+            }
+        }
+    }
+
+    private func loadTrash() {
+        guard !isPreviewMode else { return }
+        guard !gatewayBusy else { return }
+        trashLoading = true
+        trashError = ""
+
+        Task {
+            defer {
+                trashLoading = false
+                if pendingSync && phase == .active && !gatewayBusy {
+                    pendingSync = false
+                    let next = pendingChoice
+                    pendingChoice = nil
+                    restore(next)
+                }
+            }
+            do {
+                trashHistory = try await gateway.list(archived: true)
+            } catch {
+                trashError = "暂时无法读取垃圾桶，请稍后再试。"
+            }
+        }
+    }
+
+    private func archiveConversation(_ item: Conversation, _ archived: Bool) {
+        #if DEBUG
+        if isPreviewMode {
+            if archived {
+                history.removeAll { $0.id == item.id }
+                trashHistory.insert(item, at: 0)
+                draftsBySession.removeValue(forKey: "session:\(item.id)")
+                channels.clearUnread(item.id)
+                if previewSessionID == item.id {
+                    previewSessionID = nil
+                    pendingChannel = nil
+                    lines = []
+                    currentTitle = nil
+                    currentSessionDate = nil
+                    pendingUserLineID = nil
+                    acknowledgedUserLineID = nil
+                    activeApprovalNotice = nil
+                    activeReplyQuote = nil
+                    queuedPrompts.removeAll()
+                    expandedLineageLineIDs.removeAll()
+                    expandedContextLineIDs.removeAll()
+                    newReplyDividerBeforeLineID = nil
+                    restoreDraft(for: "home:new")
+                }
+                showToast("已移入垃圾桶", icon: "archivebox", iconColor: .jade, duration: 4.5, actionTitle: "撤销") {
+                    archiveConversation(item, false)
+                }
+            } else {
+                trashHistory.removeAll { $0.id == item.id }
+                history.insert(item, at: 0)
+                showToast("已恢复对话")
+            }
+            return
+        }
+        #endif
+
+        guard !gatewayBusy else { return }
+        let isCurrent = activeSessionID == item.id
+        if archived { historyLoading = true } else { trashLoading = true }
+
+        Task {
+            defer {
+                historyLoading = false
+                trashLoading = false
+            }
+            do {
+                try await gateway.setArchived(item.id, archived)
+                if archived {
+                    draftsBySession.removeValue(forKey: "session:\(item.id)")
+                    channels.clearUnread(item.id)
+                }
+                if isCurrent && archived {
+                    poll?.cancel()
+                    syncTask?.cancel()
+                    queueDrainTask?.cancel()
+                    replySpeaker.stop()
+                    switchingToSessionID = nil
+                    pendingChannel = nil
+                    pendingSync = false
+                    needsSync = false
+                    silentRetryPending = false
+                    silentRetrySessionID = nil
+                    lines = []
+                    currentTitle = nil
+                    currentSessionDate = nil
+                    confirmedEmpty = false
+                    syncState = .idle
+                    deltas = nil
+                    pendingUserLineID = nil
+                    acknowledgedUserLineID = nil
+                    activeApprovalNotice = nil
+                    activeReplyQuote = nil
+                    queuedPrompts.removeAll()
+                    expandedLineageLineIDs.removeAll()
+                    expandedContextLineIDs.removeAll()
+                    newReplyDividerBeforeLineID = nil
+                    restoreDraft(for: "home:new")
+                    resetScrollIndicators()
+                }
+                if archived {
+                    snapshotCache.removeLines(for: item.id)
+                    history = try await gateway.list(archived: false)
+                    snapshotCache.saveConversations(history)
+                    if history.contains(where: { $0.id == item.id }) {
+                        historyError = "列表尚未同步，请下拉刷新核对。"
+                    } else {
+                        showToast("已移入垃圾桶", icon: "archivebox", iconColor: .jade, duration: 4.5, actionTitle: "撤销") {
+                            archiveConversation(item, false)
+                        }
+                    }
+                } else {
+                    trashHistory = try await gateway.list(archived: true)
+                    if let updatedRecent = try? await gateway.list(archived: false) {
+                        history = updatedRecent
+                        snapshotCache.saveConversations(updatedRecent)
+                    }
+                    if trashHistory.contains(where: { $0.id == item.id }) {
+                        trashError = "恢复结果待确认，请下拉刷新核对。"
+                    } else {
+                        showToast("对话已恢复")
+                    }
+                }
+            } catch {
+                if archived {
+                    historyError = "无法确认归档结果，请下拉刷新后核对。"
+                } else {
+                    trashError = "无法确认恢复结果，请下拉刷新后核对。"
+                }
+            }
+        }
+    }
+
+    // MARK: - Tailscale & Authentik Settings Operations
+
+    private func checkTail(_ browser: Bool) {
+        guard gateway.transportMode == .tailscale else { return }
+        guard !checking else { return }
+        started = true
+        waiting = false
+        checking = true
+        result = "正在检测…"
+
+        Task {
+            defer {
+                checking = false
+                syncTailnetSnapshot()
+            }
+            do {
+                switch try await tail.check(allowBrowser: browser) {
                 case .login(let url):
-                    result="完成浏览器授权后返回，应用会自动检测。"
-                    waiting=true
+                    result = "完成浏览器授权后返回，应用会自动检测。"
+                    tailnetReady = false
+                    waiting = true
                     openURL(url)
                 case .message(let text):
-                    result=text
-                    if text.hasPrefix("VPS 已响应") || text=="正在验证私网路径" {
+                    result = text
+                    if text.hasPrefix("VPS 已响应") || text == "正在验证私网路径" {
                         do {
-                            let channel=try await tail.channel()
-                            let relayed=try await channel.check()
-                            let path=Site.current.relayPin == nil ? text : (relayed ? "腾讯中继":"Oracle 私网备用")
-                            result=path+" · Hermes TLS 已验证"
-                        } catch { result=text+" · Hermes 私网验证失败" }
+                            let channel = try await tail.channel()
+                            let relayed = try await channel.check()
+                            let path = Site.current.relayPin == nil ? text : (relayed ? "腾讯中继" : "Oracle 私网备用")
+                            let verified = path + " · Hermes TLS 已验证"
+                            await tail.recordVerifiedPath(verified)
+                            result = verified
+                            tailnetReady = true
+                            Haptics.success()
+                        } catch {
+                            tailnetReady = false
+                            result = text + " · Hermes 私网验证失败"
+                        }
                     }
                 }
-            } catch { result="连接失败，请检查网络和 Tailscale 授权。" }
+            } catch {
+                tailnetReady = false
+                result = "连接失败，请检查网络和 Tailscale 授权。"
+            }
         }
     }
-    private var preferences:some View {
-        NavigationStack {
-            Form {
-                Section("账户") {
-                    Text(Gateway.root)
-                    Text("浏览器经 Cloudflare 登录 Authentik。令牌交换和聊天只走 Tailscale。模型仍由服务器调用。").font(.footnote)
-                    Button(live ? "重新登录":"使用 Authentik 登录") {
-                        busy=true;status=""
-                        Task {
-                            defer {finishOperation()}
-                            do {
-                                try await gateway.login()
-                                gateway.close();lines=[];draft="";live=true;settings=false;needsSync=false;pendingSync=true
-                            } catch { status="未完成登录，请先检测 Tailscale 私网并检查钥匙串权限。" }
-                        }
-                    }.disabled(busy || checking || Site.current.pin.isEmpty)
-                    if live {
-                        Button("清除本机登录",role:.destructive) {
-                            if gateway.forget() {poll?.cancel();history=[];needsSync=false;live=false;lines=[];draft="";settings=false} else {status="无法移除本机凭据。"}
-                        }.disabled(busy)
-                        Text("仅移除本机凭据。服务器会话仍需在 Authentik 撤销。").font(.caption)
-                    }
-                    if busy { ProgressView() }
-                    if !status.isEmpty {Text(status).font(.caption)}
+
+    private func performLogin() {
+        guard !authBusy else { return }
+        authBusy = true
+        authStatus = ""
+
+        Task {
+            defer { authBusy = false }
+            do {
+                try await gateway.login()
+                gateway.close()
+                syncTailnetSnapshot()
+                replySpeaker.stop()
+                queueDrainTask?.cancel()
+                queuedPrompts.removeAll()
+                lines = []
+                lineTimestamps.removeAll()
+                currentTitle = nil
+                currentSessionDate = nil
+                switchingToSessionID = nil
+                pendingChannel = nil
+                confirmedEmpty = false
+                draft = ""
+                draftsBySession.removeAll()
+                live = true
+                settings = false
+                showHistory = false
+                drawerDragOffset = 0
+                drawerDragAnchorX = 0
+                isDraggingDrawer = false
+                drawerDragRejected = false
+                needsSync = false
+                silentRetryPending = false
+                silentRetrySessionID = nil
+                lastFailedNewChatDraft = nil
+                syncState = .idle
+                pendingUserLineID = nil
+                acknowledgedUserLineID = nil
+                activeApprovalNotice = nil
+                activeReplyQuote = nil
+                expandedLineageLineIDs.removeAll()
+                expandedContextLineIDs.removeAll()
+                newReplyDividerBeforeLineID = nil
+                pendingNewReplyDividerForSessionID = nil
+                attachLocalSchedule = false
+                attachPersonalMemory = false
+                capabilitiesSheet = nil
+                capabilitiesShortcutsInitialExpanded = false
+                contextPreviewTarget = nil
+                pendingMemoryCandidate = nil
+                isEveningUnloadMode = false
+                draftUsedVoiceCapture = false
+                if isVoiceActive { voiceEngine.cancel() }
+                resetScrollIndicators()
+                Haptics.success()
+                if let targetID = resolveColdLaunchSessionID(cachedHistory: []) {
+                    restore(targetID)
+                } else {
+                    loadHistory(silent: true)
                 }
-                Section("连接") {
-                    LabeledContent("聊天通道",value:"仅 Tailscale")
-                    if let deltas { LabeledContent("上次回复的增量帧",value:String(deltas)) }
-                    Text("自动恢复上次对话。左上角打开最近对话。暂不支持审批和推送。").font(.footnote)
-                }
-                Section("Tailscale 私网") {
-                    Text("授权后，应用将作为独立设备加入你的网络。不接管系统 VPN。请先连接私网，再使用 Authentik 登录。").font(.footnote)
-                    Text(network ? result : "内置网络未就绪")
-                    Button(started ? "重新检测或授权":"连接 Tailscale") {checkTail(true)}.disabled(!network || checking || busy || Site.current.pin.isEmpty)
-                }
-            }.formStyle(.grouped).navigationTitle("连接设置")
-            .toolbar { ToolbarItem(placement:.confirmationAction) {Button("完成"){settings=false}.disabled(busy)} }
-        }.frame(minWidth:300,minHeight:415).interactiveDismissDisabled(busy)
+            } catch GateError.mtlsNotConfigured {
+                authStatus = "请先在上方填写合法 HTTPS 端点并导入客户端证书，再完成 Authentik 登录。"
+            } catch GateError.tailnetNeedsLogin {
+                authStatus = "请先完成 Tailscale 私网授权，再登录 Authentik。"
+            } catch {
+                authStatus = gateway.transportMode == .directMTLS
+                    ? "未完成登录，请先确认 HTTPS + mTLS 直连就绪并检查钥匙串权限。"
+                    : "未完成登录，请先确认 Tailscale 私网就绪并检查钥匙串权限。"
+            }
+        }
+    }
+
+    private func performForget() {
+        if gateway.forget() {
+            syncGeneration += 1
+            poll?.cancel()
+            syncTask?.cancel()
+            queueDrainTask?.cancel()
+            replySpeaker.stop()
+            historyTaskGeneration += 1
+            let oldHistory = historyTask
+            historyTask = nil
+            historyLoading = false
+            historyIsSilent = false
+            oldHistory?.cancel()
+            cleanupHistoryTask = oldHistory
+            history = []
+            trashHistory = []
+            lastSeenSessionUpdatedAt.removeAll()
+            lastSeenSessionCount.removeAll()
+            channels.clearAllUnread()
+            snapshotCache.purgeAll()
+            needsSync = false
+            pendingSync = false
+            silentRetryPending = false
+            silentRetrySessionID = nil
+            lastFailedNewChatDraft = nil
+            pendingChoice = nil
+            live = false
+            lines = []
+            lineTimestamps.removeAll()
+            currentTitle = nil
+            currentSessionDate = nil
+            switchingToSessionID = nil
+            pendingChannel = nil
+            confirmedEmpty = false
+            draft = ""
+            draftsBySession.removeAll()
+            syncState = .idle
+            pendingUserLineID = nil
+            acknowledgedUserLineID = nil
+            activeApprovalNotice = nil
+            activeReplyQuote = nil
+            queuedPrompts.removeAll()
+            expandedLineageLineIDs.removeAll()
+            expandedContextLineIDs.removeAll()
+            newReplyDividerBeforeLineID = nil
+            pendingNewReplyDividerForSessionID = nil
+            attachLocalSchedule = false
+            attachPersonalMemory = false
+            capabilitiesSheet = nil
+            capabilitiesShortcutsInitialExpanded = false
+            contextPreviewTarget = nil
+            pendingMemoryCandidate = nil
+            isEveningUnloadMode = false
+            draftUsedVoiceCapture = false
+            if isVoiceActive { voiceEngine.cancel() }
+            selectedTab = .chat
+            dockCollapsedByScroll = false
+            showHistory = false
+            drawerDragOffset = 0
+            drawerDragAnchorX = 0
+            isDraggingDrawer = false
+            drawerDragRejected = false
+            resetScrollIndicators()
+            settings = false
+            showToast("已清除本机登录与缓存")
+        } else {
+            authStatus = "无法移除本机凭据。"
+        }
     }
 }
+
+// MARK: - On-Device Voice Waveform Bars (5 Breathing Vermilion / Ink Bars)
+
+private struct VoiceWaveformBarsView: View {
+    let level: CGFloat
+    let active: Bool
+    let palette: UltronPalette
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let weights: [CGFloat] = [0.46, 0.80, 1.00, 0.84, 0.50]
+    private static let phaseOffsets: [Double] = [0.0, 0.85, 1.70, 2.55, 3.40]
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !active || reduceMotion)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            let clamped = max(0.08, min(1.0, level))
+
+            HStack(spacing: 4) {
+                ForEach(0..<5, id: \.self) { idx in
+                    let weight = Self.weights[idx]
+                    let modulation: CGFloat = (active && !reduceMotion)
+                        ? CGFloat(0.74 + 0.26 * sin(t * 6.8 + Self.phaseOffsets[idx]))
+                        : 1.0
+                    let barHeight = max(5, min(22, 5 + 17 * clamped * weight * modulation))
+                    let barColor: Color = (idx == 1 || idx == 2 || idx == 3)
+                        ? Color.vermilion
+                        : palette.ink.opacity(palette.isDark ? 0.72 : 0.62)
+
+                    Capsule()
+                        .fill(barColor)
+                        .frame(width: 3.5, height: barHeight)
+                }
+            }
+            .frame(height: 22)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Custom Channel Center Liquid Glass Badge Mark (with Thinking / Streaming Breath)
+
+private struct ChannelBadgeMark: View {
+    let icon: String
+    let tint: ChannelTint
+    let mode: MarkMode
+
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var reducedBreath = false
+
+    private var timelinePaused: Bool {
+        reduceMotion || mode == .idle
+    }
+
+    var body: some View {
+        let fg = tint.foreground(for: scheme)
+        let wash = tint.wash(for: scheme)
+
+        TimelineView(.animation(paused: timelinePaused)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            let thinkPulse = 0.5 + 0.5 * sin(t * (2 * .pi / 1.5))
+            let thinkPulseLag = 0.5 + 0.5 * sin(t * (2 * .pi / 1.5) - 0.95)
+            let streamPulse = 0.5 + 0.5 * sin(t * (2 * .pi / 2.0))
+
+            let isThinking = mode == .thinking
+            let isStreaming = mode == .streaming
+
+            ZStack {
+                Circle()
+                    .fill(wash.opacity(scheme == .dark ? 0.85 : 0.72))
+                    .frame(width: 34, height: 34)
+
+                if reduceMotion {
+                    if mode != .idle {
+                        Circle()
+                            .fill(fg.opacity(scheme == .dark ? 0.24 : 0.16))
+                            .frame(width: 40, height: 40)
+                            .opacity(reducedBreath ? 0.70 : 0.28)
+                    }
+                } else if isThinking {
+                    Circle()
+                        .fill(fg.opacity(scheme == .dark ? 0.22 : 0.16))
+                        .frame(width: 36, height: 36)
+                        .scaleEffect(0.88 + 0.34 * thinkPulse)
+                        .opacity(0.82 - 0.62 * thinkPulse)
+
+                    Circle()
+                        .fill(fg.opacity(scheme == .dark ? 0.28 : 0.20))
+                        .frame(width: 30, height: 30)
+                        .scaleEffect(0.84 + 0.24 * thinkPulseLag)
+                        .opacity(0.75 - 0.45 * thinkPulseLag)
+                } else if isStreaming {
+                    Circle()
+                        .fill(fg.opacity(scheme == .dark ? 0.18 : 0.13))
+                        .frame(width: 36, height: 36)
+                        .scaleEffect(0.92 + 0.16 * streamPulse)
+                        .opacity(0.58 - 0.28 * streamPulse)
+                }
+
+                Image(systemName: icon)
+                    .font(.system(size: 17.5, weight: .semibold))
+                    .foregroundStyle(fg)
+                    .contentTransition(.symbolEffect(.replace))
+                    .scaleEffect(
+                        reduceMotion
+                            ? 1.0
+                            : (isThinking
+                                ? (1.0 + 0.06 * thinkPulse)
+                                : (isStreaming ? (1.0 + 0.025 * streamPulse) : 1.0))
+                    )
+            }
+        }
+        .accessibilityHidden(true)
+        .onAppear {
+            syncReducedBreath()
+        }
+        .onChange(of: mode) { _, _ in
+            syncReducedBreath()
+        }
+        .onChange(of: reduceMotion) { _, _ in
+            syncReducedBreath()
+        }
+    }
+
+    private func syncReducedBreath() {
+        if reduceMotion && mode != .idle {
+            withAnimation(.easeInOut(duration: 1.75).repeatForever(autoreverses: true)) {
+                reducedBreath = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.2)) {
+                reducedBreath = false
+            }
+        }
+    }
+}
+
+// MARK: - Scroll Geometry Tracker (iOS 18+ / macOS 15+ Precision, iOS 17 Fallback)
+
+private struct ScrollBottomTracker: ViewModifier {
+    let hasLines: Bool
+    let onUpdate: (ScrollBottomMetrics) -> Void
+    let onUserDragChange: (Bool) -> Void
+    let onScrollPhaseActiveChange: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content
+                .onScrollGeometryChange(for: ScrollBottomMetrics.self) { geo in
+                    let normalizedTop = max(0, geo.contentOffset.y + geo.contentInsets.top)
+                    let bottomEdgeOfSafeViewport = geo.visibleRect.maxY - geo.contentInsets.bottom
+                    let distance = max(0, geo.contentSize.height - bottomEdgeOfSafeViewport)
+                    let safeViewportHeight = max(0, geo.containerSize.height)
+                    let canScroll = geo.contentSize.height > (safeViewportHeight + 8)
+                    return ScrollBottomMetrics(
+                        offsetYBucket: Int(normalizedTop / 4) * 4,
+                        distanceBucket: Int(distance / 8) * 8,
+                        safeViewportBucket: Int(safeViewportHeight / 8) * 8,
+                        isNearBottom: distance <= 32,
+                        isFarFromBottom: distance > 80,
+                        canScroll: canScroll
+                    )
+                } action: { _, metrics in
+                    guard hasLines else { return }
+                    onUpdate(metrics)
+                }
+                .onScrollPhaseChange { _, newPhase in
+                    onUserDragChange(newPhase == .interacting)
+                    onScrollPhaseActiveChange(newPhase == .interacting || newPhase == .decelerating)
+                }
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Full-Screen Swipe Drawer Gesture (iOS 18+ Native UIPan + iOS 17/macOS Fallback)
+
+private struct DrawerStagePanModifier<LegacyGesture: Gesture>: ViewModifier {
+    let canOpen: Bool
+    let isOpen: Bool
+    let restrictToLeftEdge: Bool
+    let onBegan: () -> Void
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (_ translationX: CGFloat, _ velocityX: CGFloat) -> Void
+    let legacyOpenGesture: LegacyGesture
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 18.0, *) {
+            content
+                .gesture(
+                    FullScreenDrawerPanGesture(
+                        canOpen: canOpen,
+                        isOpen: isOpen,
+                        restrictToLeftEdge: restrictToLeftEdge,
+                        onBegan: onBegan,
+                        onChanged: onChanged,
+                        onEnded: onEnded
+                    )
+                )
+        } else {
+            content.simultaneousGesture(legacyOpenGesture)
+        }
+        #else
+        content.simultaneousGesture(legacyOpenGesture)
+        #endif
+    }
+}
+
+private struct LegacyCloseDrawerScrimModifier<CloseGesture: Gesture>: ViewModifier {
+    let closeGesture: CloseGesture
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 18.0, *) {
+            // iOS 18+ FullScreenDrawerPanGesture on the Main Stage handles both opening and closing drags smoothly.
+            content
+        } else {
+            content.gesture(closeGesture)
+        }
+        #else
+        content.gesture(closeGesture)
+        #endif
+    }
+}
+
+#if os(iOS)
+@available(iOS 18.0, *)
+private struct FullScreenDrawerPanGesture: UIGestureRecognizerRepresentable {
+    var canOpen: Bool
+    var isOpen: Bool
+    var restrictToLeftEdge: Bool
+    var onBegan: () -> Void
+    var onChanged: (CGFloat) -> Void
+    var onEnded: (_ translationX: CGFloat, _ velocityX: CGFloat) -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        context.coordinator.canOpen = canOpen
+        context.coordinator.isOpen = isOpen
+        context.coordinator.restrictToLeftEdge = restrictToLeftEdge
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        let referenceView = recognizer.view?.window ?? recognizer.view?.superview ?? recognizer.view
+        let translationX = recognizer.translation(in: referenceView).x
+        switch recognizer.state {
+        case .began:
+            onBegan()
+            onChanged(translationX)
+        case .changed:
+            onChanged(translationX)
+        case .ended, .cancelled, .failed:
+            let velocityX = recognizer.velocity(in: referenceView).x
+            onEnded(translationX, velocityX)
+        default:
+            break
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var canOpen = false
+        var isOpen = false
+        var restrictToLeftEdge = false
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let view = pan.view else { return false }
+
+            let referenceView = view.window ?? view.superview ?? view
+            let velocity = pan.velocity(in: referenceView)
+            let translation = pan.translation(in: referenceView)
+            let vx = velocity.x
+            let vy = velocity.y
+            let dx = translation.x
+            let dy = translation.y
+
+            if !isOpen {
+                guard canOpen else { return false }
+
+                let loc = pan.location(in: view)
+                if restrictToLeftEdge && loc.x > 36 {
+                    return false
+                }
+                let safeBottom = max(140, view.bounds.height - 76)
+                guard loc.y >= 54 && loc.y <= safeBottom else { return false }
+
+                let velocityDominant = vx > 24 && abs(vx) > abs(vy) * 1.35
+                let translationDominant = dx > 12 && abs(dx) > abs(dy) * 1.35
+                guard velocityDominant || translationDominant else { return false }
+
+                // Yield to horizontally scrollable code blocks / tables / filter bars when they still have content scrolled left.
+                if let hit = view.hitTest(loc, with: nil) {
+                    var cursor: UIView? = hit
+                    while let current = cursor {
+                        if let scrollView = current as? UIScrollView,
+                           scrollView.isScrollEnabled,
+                           scrollView.contentSize.width > scrollView.bounds.width + 2 {
+                            let minOffsetX = -scrollView.adjustedContentInset.left
+                            if scrollView.contentOffset.x > minOffsetX + 2 {
+                                return false
+                            }
+                        }
+                        cursor = current.superview
+                    }
+                }
+                return true
+            } else {
+                let velocityDominant = vx < -20 && abs(vx) > abs(vy) * 1.2
+                let translationDominant = dx < -10 && abs(dx) > abs(dy) * 1.2
+                return velocityDominant || translationDominant
+            }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard let scrollView = otherGestureRecognizer.view as? UIScrollView else { return false }
+            let isHorizontallyScrollable = scrollView.contentSize.width > scrollView.bounds.width + 2
+            return !isHorizontallyScrollable
+        }
+    }
+}
+#endif
+
+// MARK: - Left-Drag Timestamp Reveal Gesture (Strict Horizontal Lock > 1.6x, Zero Scroll Interference)
+
+private struct TimestampRevealPanModifier: ViewModifier {
+    let enabled: Bool
+    let onChanged: (CGFloat) -> Void
+    let onEnded: () -> Void
+
+    @State private var isLocked = false
+    @State private var isRejected = false
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 18.0, *) {
+            content
+                .gesture(
+                    TimestampRevealPanGesture(
+                        enabled: enabled,
+                        onChanged: onChanged,
+                        onEnded: onEnded
+                    )
+                )
+        } else {
+            content.simultaneousGesture(fallbackGesture)
+        }
+        #else
+        content.simultaneousGesture(fallbackGesture)
+        #endif
+    }
+
+    private var fallbackGesture: some Gesture {
+        DragGesture(minimumDistance: 14, coordinateSpace: .local)
+            .onChanged { value in
+                guard enabled else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if !isLocked {
+                    if isRejected { return }
+                    if dx > 4 || (abs(dy) > 8 && abs(dx) <= abs(dy) * 1.6) {
+                        isRejected = true
+                        return
+                    }
+                    guard dx < -12 && abs(dx) > abs(dy) * 1.6 else { return }
+                    isLocked = true
+                }
+                let raw = max(0, -dx - 10) * 0.72
+                let damped = min(56, raw)
+                onChanged(damped)
+            }
+            .onEnded { _ in
+                let wasLocked = isLocked
+                isLocked = false
+                isRejected = false
+                if wasLocked {
+                    onEnded()
+                }
+            }
+    }
+}
+
+#if os(iOS)
+@available(iOS 18.0, *)
+private struct TimestampRevealPanGesture: UIGestureRecognizerRepresentable {
+    var enabled: Bool
+    var onChanged: (CGFloat) -> Void
+    var onEnded: () -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        context.coordinator.enabled = enabled
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        let referenceView = recognizer.view?.window ?? recognizer.view?.superview ?? recognizer.view
+        let dx = recognizer.translation(in: referenceView).x
+        switch recognizer.state {
+        case .began, .changed:
+            let raw = max(0, -dx) * 0.75
+            let clamped = raw <= 52 ? raw : 52 + (raw - 52) * 0.18
+            onChanged(min(58, clamped))
+        case .ended, .cancelled, .failed:
+            onEnded()
+        default:
+            break
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var enabled = false
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard enabled,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let view = pan.view else { return false }
+
+            let referenceView = view.window ?? view.superview ?? view
+            let velocity = pan.velocity(in: referenceView)
+            let translation = pan.translation(in: referenceView)
+            let vx = velocity.x
+            let vy = velocity.y
+            let dx = translation.x
+            let dy = translation.y
+
+            let velocityDominant = vx < -22 && abs(vx) > abs(vy) * 1.6
+            let translationDominant = dx < -10 && abs(dx) > abs(dy) * 1.6
+            guard velocityDominant || translationDominant else { return false }
+
+            // Yield to horizontally scrollable code blocks / tables when they can still scroll right.
+            let loc = pan.location(in: view)
+            if let hit = view.hitTest(loc, with: nil) {
+                var cursor: UIView? = hit
+                while let current = cursor {
+                    if let scrollView = current as? UIScrollView,
+                       scrollView.isScrollEnabled,
+                       scrollView.contentSize.width > scrollView.bounds.width + 2 {
+                        let maxOffsetX = scrollView.contentSize.width - scrollView.bounds.width + scrollView.adjustedContentInset.right
+                        if scrollView.contentOffset.x < maxOffsetX - 2 {
+                            return false
+                        }
+                    }
+                    cursor = current.superview
+                }
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard let scrollView = otherGestureRecognizer.view as? UIScrollView else { return false }
+            let isHorizontallyScrollable = scrollView.contentSize.width > scrollView.bounds.width + 2
+            return !isHorizontallyScrollable
+        }
+    }
+}
+#endif
+
+// MARK: - Per-Row Right-Swipe Focused Quote Reply (Arbitrated with Left-Edge 36pt Drawer)
+
+private struct SwipeableMessageRow<Content: View>: View {
+    let enabled: Bool
+    let palette: UltronPalette
+    let onQuote: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dragOffset: CGFloat = 0
+    @State private var didCrossThreshold = false
+    @State private var isLocked = false
+    @State private var isRejected = false
+
+    private let triggerThreshold: CGFloat = 46
+
+    var body: some View {
+        let progress = min(1.0, max(0.0, dragOffset / triggerThreshold))
+
+        ZStack(alignment: .leading) {
+            if dragOffset > 2 {
+                Image(systemName: "arrowshape.turn.up.left.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(didCrossThreshold ? Color.vermilion : palette.secondaryInk)
+                    .frame(width: 30, height: 30)
+                    .background(
+                        didCrossThreshold ? palette.vermilionWash : palette.surfaceSoft,
+                        in: Circle()
+                    )
+                    .overlay(
+                        Circle()
+                            .stroke(
+                                didCrossThreshold ? Color.vermilion.opacity(0.35) : palette.hairline,
+                                lineWidth: 0.7
+                            )
+                    )
+                    .scaleEffect(0.65 + 0.35 * progress)
+                    .opacity(Double(progress))
+                    .offset(x: min(10, dragOffset * 0.22))
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+
+            content()
+                .offset(x: dragOffset)
+        }
+        .modifier(RowQuoteSwipeModifier(
+            enabled: enabled,
+            onChanged: { tx in
+                let raw = max(0, tx) * 0.78
+                let damped = raw <= 54 ? raw : 54 + (raw - 54) * 0.22
+                let clamped = min(68, damped)
+                dragOffset = clamped
+                let crossed = clamped >= triggerThreshold
+                if crossed && !didCrossThreshold {
+                    didCrossThreshold = true
+                    Haptics.soft()
+                } else if !crossed && didCrossThreshold {
+                    didCrossThreshold = false
+                }
+            },
+            onEnded: {
+                let shouldTrigger = dragOffset >= triggerThreshold
+                didCrossThreshold = false
+                UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                    dragOffset = 0
+                }
+                if shouldTrigger {
+                    onQuote()
+                }
+            },
+            isLocked: $isLocked,
+            isRejected: $isRejected
+        ))
+    }
+}
+
+private struct RowQuoteSwipeModifier: ViewModifier {
+    let enabled: Bool
+    let onChanged: (CGFloat) -> Void
+    let onEnded: () -> Void
+    @Binding var isLocked: Bool
+    @Binding var isRejected: Bool
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 18.0, *) {
+            content
+                .gesture(
+                    RowQuoteSwipePanGesture(
+                        enabled: enabled,
+                        onChanged: onChanged,
+                        onEnded: onEnded
+                    )
+                )
+        } else {
+            content.simultaneousGesture(fallbackGesture)
+        }
+        #else
+        content.simultaneousGesture(fallbackGesture)
+        #endif
+    }
+
+    private var fallbackGesture: some Gesture {
+        DragGesture(minimumDistance: 14, coordinateSpace: .named("ultron-root"))
+            .onChanged { value in
+                guard enabled else { return }
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if !isLocked {
+                    if isRejected { return }
+                    guard value.startLocation.x > 36 else {
+                        isRejected = true
+                        return
+                    }
+                    if dx < -4 || (abs(dy) > 8 && abs(dx) <= abs(dy) * 1.6) {
+                        isRejected = true
+                        return
+                    }
+                    guard dx > 12 && abs(dx) > abs(dy) * 1.6 else { return }
+                    isLocked = true
+                }
+                onChanged(max(0, dx - 10))
+            }
+            .onEnded { _ in
+                let wasLocked = isLocked
+                isLocked = false
+                isRejected = false
+                if wasLocked {
+                    onEnded()
+                }
+            }
+    }
+}
+
+#if os(iOS)
+@available(iOS 18.0, *)
+private struct RowQuoteSwipePanGesture: UIGestureRecognizerRepresentable {
+    var enabled: Bool
+    var onChanged: (CGFloat) -> Void
+    var onEnded: () -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        context.coordinator.enabled = enabled
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        let referenceView = recognizer.view?.window ?? recognizer.view?.superview ?? recognizer.view
+        let dx = recognizer.translation(in: referenceView).x
+        switch recognizer.state {
+        case .began, .changed:
+            onChanged(max(0, dx))
+        case .ended, .cancelled, .failed:
+            onEnded()
+        default:
+            break
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var enabled = false
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard enabled,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let view = pan.view else { return false }
+
+            let referenceView = view.window ?? view.superview ?? view
+            let rootLoc = pan.location(in: referenceView)
+            // Keep leading 36pt edge strictly reserved for the channel drawer.
+            guard rootLoc.x > 36 else { return false }
+
+            let velocity = pan.velocity(in: referenceView)
+            let translation = pan.translation(in: referenceView)
+            let vx = velocity.x
+            let vy = velocity.y
+            let dx = translation.x
+            let dy = translation.y
+
+            let velocityDominant = vx > 22 && abs(vx) > abs(vy) * 1.6
+            let translationDominant = dx > 10 && abs(dx) > abs(dy) * 1.6
+            guard velocityDominant || translationDominant else { return false }
+
+            // Yield to horizontally scrollable code blocks / tables when they are scrolled right.
+            let localLoc = pan.location(in: view)
+            if let hit = view.hitTest(localLoc, with: nil) {
+                var cursor: UIView? = hit
+                while let current = cursor {
+                    if let scrollView = current as? UIScrollView,
+                       scrollView.isScrollEnabled,
+                       scrollView.contentSize.width > scrollView.bounds.width + 2 {
+                        let minOffsetX = -scrollView.adjustedContentInset.left
+                        if scrollView.contentOffset.x > minOffsetX + 2 {
+                            return false
+                        }
+                    }
+                    cursor = current.superview
+                }
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard let scrollView = otherGestureRecognizer.view as? UIScrollView else { return false }
+            let isHorizontallyScrollable = scrollView.contentSize.width > scrollView.bounds.width + 2
+            return !isHorizontallyScrollable
+        }
+    }
+}
+#endif
+
+// MARK: - Duet Quote Elbow Connector ┐
+
+private struct QuoteElbowConnector: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let start = CGPoint(x: rect.minX, y: rect.minY + 6)
+        let corner = CGPoint(x: rect.maxX - 3, y: rect.minY + 6)
+        let end = CGPoint(x: rect.maxX - 3, y: rect.maxY)
+        path.move(to: start)
+        path.addLine(to: CGPoint(x: corner.x - 5, y: corner.y))
+        path.addQuadCurve(to: CGPoint(x: corner.x, y: corner.y + 5), control: corner)
+        path.addLine(to: end)
+        return path
+    }
+}
+
+// MARK: - On-Device Gentle Reply Speech Synthesizer (Voice-Sent Turns Only)
+
+@MainActor
+private final class ReplySpeechSpeaker: NSObject, ObservableObject {
+    @Published private(set) var isSpeaking = false
+
+    #if canImport(AVFoundation)
+    private let synthesizer = AVSpeechSynthesizer()
+    #endif
+
+    override init() {
+        super.init()
+        #if canImport(AVFoundation)
+        synthesizer.delegate = self
+        #endif
+    }
+
+    func speak(_ rawText: String) {
+        let spoken = Self.cleanForSpeech(rawText)
+        guard !spoken.isEmpty else { return }
+        #if canImport(AVFoundation)
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        #if os(iOS)
+        let audioSession = AVAudioSession.sharedInstance()
+        try? audioSession.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try? audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+        #endif
+        let utterance = AVSpeechUtterance(string: spoken)
+        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.98
+        utterance.pitchMultiplier = 1.0
+        isSpeaking = true
+        synthesizer.speak(utterance)
+        #endif
+    }
+
+    func stop() {
+        #if canImport(AVFoundation)
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
+        #endif
+        if isSpeaking {
+            isSpeaking = false
+        }
+    }
+
+    private static func cleanForSpeech(_ raw: String) -> String {
+        var text = raw
+        // Strip fenced code blocks so speech reads natural prose only.
+        if let codeRegex = try? NSRegularExpression(pattern: "```[\\s\\S]*?```") {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = codeRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "（代码片段略）")
+        }
+        // Convert markdown links [label](url) -> label.
+        if let linkRegex = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]\\([^)]+\\)") {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = linkRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1")
+        }
+        let cleaned = text
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "#", with: "")
+            .replacingOccurrences(of: "> ", with: "")
+            .replacingOccurrences(of: "|", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(cleaned.prefix(900))
+    }
+}
+
+#if canImport(AVFoundation)
+extension ReplySpeechSpeaker: AVSpeechSynthesizerDelegate {
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.isSpeaking = false
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.isSpeaking = false
+        }
+    }
+}
+#endif
+
+// MARK: - In-App Native SFSafariViewController Sheet (iOS)
+
+#if os(iOS)
+private struct InAppSafariView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let config = SFSafariViewController.Configuration()
+        config.entersReaderIfAvailable = false
+        config.barCollapsingEnabled = true
+        let vc = SFSafariViewController(url: url, configuration: config)
+        vc.dismissButtonStyle = .done
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
+}
+#endif
+
+// MARK: - Home Greeting Stagger Modifier
+
+private struct HomeStaggerModifier: ViewModifier {
+    let revealed: Bool
+    let delay: Double
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(revealed ? 1 : 0)
+            .offset(y: (revealed || reduceMotion) ? 0 : 10)
+            .animation(
+                reduceMotion
+                    ? UltronMotion.reduced
+                    : UltronMotion.entrance.delay(delay),
+                value: revealed
+            )
+    }
+}
+
+// MARK: - Sheet Corner Modifier (iOS 26 Native / iOS 17-18 Rounded Fallback)
+
+private struct UltronSheetCornerModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            content
+        } else {
+            content.presentationCornerRadius(28)
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+// MARK: - Subordinate Local Prototype Editor
+
 struct Editor: View {
     @Environment(\.dismiss) private var dismiss
-    @State var item:Item
-    let save:(Item)->Void
-    var body:some View {
-        VStack(spacing:24) {
-            Text("编辑").font(.title2)
-            TextField("内容",text:$item.text,axis:.vertical).textFieldStyle(.roundedBorder)
+    @State var item: Item
+    let save: (Item) -> Void
+
+    var body: some View {
+        VStack(spacing: 22) {
+            Text("编辑").font(.title3.weight(.semibold))
+            TextField("内容", text: $item.text, axis: .vertical)
+                .textFieldStyle(.roundedBorder)
             HStack {
-                Button("移除",role:.destructive) {item.text="";save(item);dismiss()}
+                Button("移除", role: .destructive) {
+                    item.text = ""
+                    save(item)
+                    dismiss()
+                }
                 Spacer()
-                Button("取消") {dismiss()}
-                Button("保存") {save(item);dismiss()}.buttonStyle(.borderedProminent).disabled(item.text.isEmpty)
+                Button("取消") { dismiss() }
+                Button("保存") {
+                    save(item)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-        }.padding(26).frame(minWidth:290,minHeight:200).presentationDetents([.medium])
+        }
+        .padding(24)
+        .frame(minWidth: 290, minHeight: 200)
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
     }
 }

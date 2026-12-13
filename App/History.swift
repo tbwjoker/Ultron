@@ -2,10 +2,474 @@ import Foundation
 import Network
 import Combine
 
-struct Line: Identifiable {
+struct ActivityStep: Identifiable, Equatable, Sendable {
+    enum State: String, Equatable, Sendable {
+        case running, done, failed
+    }
+
+    let id: String
+    var title: String
+    var detail: String?
+    var state: State
+    var timestamp: Date
+
+    init(
+        id: String = UUID().uuidString,
+        title: String,
+        detail: String? = nil,
+        state: State = .running,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        self.state = state
+        self.timestamp = timestamp
+    }
+}
+
+struct ApprovalNotice: Equatable, Sendable {
+    enum Kind: String, Equatable, Sendable {
+        case approval, clarify
+    }
+
+    let kind: Kind
+    let title: String
+    let detail: String?
+    let timestamp: Date
+
+    init(
+        kind: Kind,
+        title: String,
+        detail: String? = nil,
+        timestamp: Date = Date()
+    ) {
+        self.kind = kind
+        self.title = title
+        self.detail = detail
+        self.timestamp = timestamp
+    }
+}
+
+struct Line: Identifiable, Equatable, Sendable {
     let id = UUID()
-    let mine:Bool
-    var text:String
+    let mine: Bool
+    var text: String
+    var steps: [ActivityStep] = []
+}
+
+struct StructuredUserMessage: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case plain
+        case morningBrief
+        case eveningUnload
+        case contextual
+    }
+
+    struct Attachment: Identifiable, Equatable, Sendable {
+        let id: String
+        let title: String
+        let body: String
+    }
+
+    let kind: Kind
+    let displayText: String
+    let attachments: [Attachment]
+    let summaryLabel: String?
+    let previewTitle: String
+
+    private enum BlockTag: Equatable {
+        case panoramicContext(title: String)
+        case scheduleContext(title: String)
+        case eveningContext(title: String)
+        case preferences
+        case rules
+        case channelContext(title: String)
+        case eveningTranscript
+
+        var key: String {
+            switch self {
+            case .panoramicContext: return "panoramic"
+            case .scheduleContext: return "schedule"
+            case .eveningContext: return "evening-context"
+            case .preferences: return "preferences"
+            case .rules: return "rules"
+            case .channelContext: return "channel"
+            case .eveningTranscript: return "transcript"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .panoramicContext(let t), .scheduleContext(let t), .eveningContext(let t), .channelContext(let t):
+                return t
+            case .preferences:
+                return "个人偏好"
+            case .rules:
+                return "个人规则"
+            case .eveningTranscript:
+                return "我的晚间口述"
+            }
+        }
+
+        var singleLabel: String {
+            switch self {
+            case .panoramicContext: return "已附带今日端侧上下文"
+            case .scheduleContext: return "已附带今日日程与提醒"
+            case .eveningContext: return "已附带今明端侧上下文"
+            case .preferences: return "已附带个人偏好"
+            case .rules: return "已附带个人规则"
+            case .channelContext: return "已附带频道背景"
+            case .eveningTranscript: return "已附带端侧上下文"
+            }
+        }
+
+        var groupNoun: String {
+            switch self {
+            case .channelContext: return "频道背景"
+            case .panoramicContext, .scheduleContext, .eveningContext, .eveningTranscript: return "端侧上下文"
+            case .preferences: return "个人偏好"
+            case .rules: return "个人规则"
+            }
+        }
+    }
+
+    private enum RawBlock {
+        case tagged(BlockTag, String)
+        case untagged(String)
+    }
+
+    static func parse(_ raw: String) -> StructuredUserMessage {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return StructuredUserMessage(kind: .plain, displayText: raw, attachments: [], summaryLabel: nil, previewTitle: "")
+        }
+
+        // O(1) fast path for ordinary messages without any structured prefix or marker.
+        let maybeStructured =
+            trimmed.hasPrefix("请结合我本机") ||
+            trimmed.hasPrefix("下面是我刚口述") ||
+            raw.contains("[本机脱敏") ||
+            raw.contains("[本机今明上下文参考]") ||
+            raw.contains("[我的个人偏好]") ||
+            raw.contains("[个人长期偏好]") ||
+            raw.contains("[请遵守以下规则]") ||
+            raw.contains("[我的晚间口述]") ||
+            raw.contains("【频道背景")
+        guard maybeStructured else {
+            return StructuredUserMessage(
+                kind: .plain,
+                displayText: raw,
+                attachments: [],
+                summaryLabel: nil,
+                previewTitle: makePreviewTitle(trimmed)
+            )
+        }
+
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let paragraphs = splitParagraphs(normalized)
+        var blocks: [RawBlock] = []
+        blocks.reserveCapacity(paragraphs.count)
+        for paragraph in paragraphs {
+            blocks.append(contentsOf: expandParagraph(paragraph))
+        }
+
+        if let morningIdx = blocks.firstIndex(where: {
+            if case .untagged(let text) = $0 { return isMorningBriefLead(text) }
+            return false
+        }) {
+            return buildMorningBrief(blocks: blocks, leadIndex: morningIdx)
+        }
+
+        let hasEveningLead = blocks.contains {
+            if case .untagged(let text) = $0 { return isEveningUnloadLead(text) }
+            return false
+        }
+        let hasEveningTag = blocks.contains {
+            if case .tagged(.eveningTranscript, _) = $0 { return true }
+            return false
+        }
+        if hasEveningLead || hasEveningTag {
+            return buildEveningUnload(blocks: blocks)
+        }
+
+        return buildContextual(raw: raw, trimmed: trimmed, blocks: blocks)
+    }
+
+    private static func isMorningBriefLead(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.hasPrefix("请结合我本机") && t.contains("「今日晨报」")
+    }
+
+    private static func isEveningUnloadLead(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.hasPrefix("下面是我刚口述的「晚间脑力卸载」")
+    }
+
+    private static func matchHeader(_ line: String) -> BlockTag? {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        switch t {
+        case "[本机脱敏全景上下文]":
+            return .panoramicContext(title: "今日端侧上下文")
+        case "[本机脱敏日程、提醒与健康摘要]":
+            return .scheduleContext(title: "日程、提醒与健康摘要")
+        case "[本机脱敏日程与提醒]":
+            return .scheduleContext(title: "日程与提醒")
+        case "[本机今明上下文参考]":
+            return .eveningContext(title: "今明上下文参考")
+        case "[我的个人偏好]", "[个人长期偏好]":
+            return .preferences
+        case "[请遵守以下规则]":
+            return .rules
+        case "[我的晚间口述]":
+            return .eveningTranscript
+        default:
+            if t.hasPrefix("[本机脱敏"), t.hasSuffix("]"), t.count > 6 {
+                return .panoramicContext(title: String(t.dropFirst().dropLast()))
+            }
+            if t.hasPrefix("【频道背景"), t.hasSuffix("】") {
+                let inner = String(t.dropFirst().dropLast())
+                var rest = inner.dropFirst("频道背景".count)
+                while let first = rest.first, first == " " || first == "·" || first == ":" || first == "：" {
+                    rest = rest.dropFirst()
+                }
+                let name = String(rest).trimmingCharacters(in: .whitespaces)
+                return .channelContext(title: name.isEmpty ? "频道背景" : "频道背景 · \(name)")
+            }
+            return nil
+        }
+    }
+
+    private static func splitParagraphs(_ text: String) -> [String] {
+        var result: [String] = []
+        var current: [String] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let s = String(line)
+            if s.trimmingCharacters(in: .whitespaces).isEmpty {
+                if !current.isEmpty {
+                    result.append(current.joined(separator: "\n"))
+                    current.removeAll(keepingCapacity: true)
+                }
+            } else {
+                current.append(s)
+            }
+        }
+        if !current.isEmpty {
+            result.append(current.joined(separator: "\n"))
+        }
+        return result
+    }
+
+    private static func expandParagraph(_ paragraph: String) -> [RawBlock] {
+        let lines = paragraph.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var blocks: [RawBlock] = []
+        var currentTag: BlockTag? = nil
+        var buffer: [String] = []
+
+        func flush() {
+            let body = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let tag = currentTag {
+                blocks.append(.tagged(tag, body))
+            } else if !body.isEmpty {
+                blocks.append(.untagged(body))
+            }
+            buffer.removeAll(keepingCapacity: true)
+        }
+
+        for line in lines {
+            if let tag = matchHeader(line) {
+                if currentTag != nil || !buffer.isEmpty {
+                    flush()
+                }
+                currentTag = tag
+            } else {
+                buffer.append(line)
+            }
+        }
+        if currentTag != nil || !buffer.isEmpty {
+            flush()
+        }
+        return blocks
+    }
+
+    private static func buildMorningBrief(blocks: [RawBlock], leadIndex: Int) -> StructuredUserMessage {
+        var entries: [(BlockTag, String)] = []
+        for (idx, block) in blocks.enumerated() where idx != leadIndex {
+            switch block {
+            case .tagged(let tag, let body):
+                guard tag != .eveningTranscript else { continue }
+                entries.append((tag, body))
+            case .untagged(let text):
+                if !entries.isEmpty {
+                    let prev = entries[entries.count - 1]
+                    let merged = prev.1.isEmpty ? text : prev.1 + "\n\n" + text
+                    entries[entries.count - 1] = (prev.0, merged)
+                }
+            }
+        }
+        let (attachments, label) = finalizeAttachments(entries)
+        return StructuredUserMessage(
+            kind: .morningBrief,
+            displayText: "生成今日晨报",
+            attachments: attachments,
+            summaryLabel: label,
+            previewTitle: "今日晨报"
+        )
+    }
+
+    private static func buildEveningUnload(blocks: [RawBlock]) -> StructuredUserMessage {
+        var transcriptParts: [String] = []
+        var entries: [(BlockTag, String)] = []
+        var inTranscript = false
+
+        for block in blocks {
+            switch block {
+            case .untagged(let text):
+                if isEveningUnloadLead(text) {
+                    inTranscript = false
+                    continue
+                }
+                if inTranscript {
+                    transcriptParts.append(text)
+                } else if !entries.isEmpty {
+                    let prev = entries[entries.count - 1]
+                    let merged = prev.1.isEmpty ? text : prev.1 + "\n\n" + text
+                    entries[entries.count - 1] = (prev.0, merged)
+                } else {
+                    transcriptParts.append(text)
+                }
+            case .tagged(let tag, let body):
+                if tag == .eveningTranscript {
+                    inTranscript = true
+                    if !body.isEmpty {
+                        transcriptParts.append(body)
+                    }
+                } else {
+                    inTranscript = false
+                    entries.append((tag, body))
+                }
+            }
+        }
+
+        let transcript = transcriptParts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let (attachments, label) = finalizeAttachments(entries)
+        let display = transcript.isEmpty ? "晚间脑力卸载" : transcript
+        let preview = transcript.isEmpty ? "晚间脑力卸载" : makePreviewTitle(transcript)
+        return StructuredUserMessage(
+            kind: .eveningUnload,
+            displayText: display,
+            attachments: attachments,
+            summaryLabel: label,
+            previewTitle: preview
+        )
+    }
+
+    private static func buildContextual(raw: String, trimmed: String, blocks: [RawBlock]) -> StructuredUserMessage {
+        guard let firstTagged = blocks.firstIndex(where: { if case .tagged = $0 { return true }; return false }),
+              let lastTagged = blocks.lastIndex(where: { if case .tagged = $0 { return true }; return false }) else {
+            return StructuredUserMessage(
+                kind: .plain,
+                displayText: raw,
+                attachments: [],
+                summaryLabel: nil,
+                previewTitle: makePreviewTitle(trimmed)
+            )
+        }
+
+        var leadingUntagged: [String] = []
+        var trailingUntagged: [String] = []
+        if firstTagged > 0 {
+            for idx in 0..<firstTagged {
+                if case .untagged(let text) = blocks[idx] { leadingUntagged.append(text) }
+            }
+        }
+        if lastTagged + 1 < blocks.count {
+            for idx in (lastTagged + 1)..<blocks.count {
+                if case .untagged(let text) = blocks[idx] { trailingUntagged.append(text) }
+            }
+        }
+
+        let hasOuterUserText = !leadingUntagged.isEmpty || !trailingUntagged.isEmpty
+        var middleUntagged: [String] = []
+        var entries: [(BlockTag, String)] = []
+
+        for idx in firstTagged...lastTagged {
+            switch blocks[idx] {
+            case .tagged(let tag, let body):
+                entries.append((tag, body))
+            case .untagged(let text):
+                if hasOuterUserText, !entries.isEmpty {
+                    let prev = entries[entries.count - 1]
+                    let merged = prev.1.isEmpty ? text : prev.1 + "\n\n" + text
+                    entries[entries.count - 1] = (prev.0, merged)
+                } else {
+                    middleUntagged.append(text)
+                }
+            }
+        }
+
+        let (attachments, label) = finalizeAttachments(entries)
+        guard !attachments.isEmpty else {
+            return StructuredUserMessage(
+                kind: .plain,
+                displayText: raw,
+                attachments: [],
+                summaryLabel: nil,
+                previewTitle: makePreviewTitle(trimmed)
+            )
+        }
+
+        let userParts = hasOuterUserText ? (leadingUntagged + trailingUntagged) : middleUntagged
+        let display = userParts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return StructuredUserMessage(
+            kind: .contextual,
+            displayText: display,
+            attachments: attachments,
+            summaryLabel: label,
+            previewTitle: makePreviewTitle(display)
+        )
+    }
+
+    private static func finalizeAttachments(_ entries: [(BlockTag, String)]) -> ([Attachment], String?) {
+        var attachments: [Attachment] = []
+        var tags: [BlockTag] = []
+        for (tag, rawBody) in entries {
+            let body = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+            let id = "\(attachments.count)-\(tag.key)"
+            attachments.append(Attachment(id: id, title: tag.title, body: body))
+            tags.append(tag)
+        }
+        return (attachments, makeSummaryLabel(for: tags))
+    }
+
+    private static func makeSummaryLabel(for tags: [BlockTag]) -> String? {
+        guard !tags.isEmpty else { return nil }
+        if tags.count == 1 {
+            return tags[0].singleLabel
+        }
+        var nouns: [String] = []
+        for tag in tags {
+            let noun = tag.groupNoun
+            if !nouns.contains(noun) {
+                nouns.append(noun)
+            }
+        }
+        if nouns.count == 1 {
+            return "已附带" + nouns[0]
+        }
+        if nouns.count == 2 {
+            return "已附带\(nouns[0])与\(nouns[1])"
+        }
+        return "已附带" + nouns.dropLast().joined(separator: "、") + "与" + nouns.last!
+    }
+
+    private static func makePreviewTitle(_ text: String) -> String {
+        let collapsed = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return String(collapsed.prefix(240))
+    }
 }
 
 struct Conversation: Identifiable {
@@ -30,7 +494,9 @@ struct Conversation: Identifiable {
     }
     static func clean(_ value:Any?) -> String? {
         guard let raw=value as? String else {return nil}
-        let text=raw.split(whereSeparator:{$0.isWhitespace}).joined(separator:" ")
+        let parsed = StructuredUserMessage.parse(raw)
+        let source = parsed.kind == .plain ? raw : parsed.previewTitle
+        let text=source.split(whereSeparator:{$0.isWhitespace}).joined(separator:" ")
         guard !text.isEmpty,!["未命名对话","新对话","untitled","new chat","untitled conversation"].contains(text.lowercased()) else {return nil}
         return String(text.prefix(240))
     }
@@ -81,7 +547,7 @@ final class PathObserver: ObservableObject {
     private var previous:String?
     init() {
         monitor.pathUpdateHandler = { [weak self] path in
-            let key="\(path.status)-\(path.usesInterfaceType(.wifi))-\(path.usesInterfaceType(.cellular))-\(path.usesInterfaceType(.wiredEthernet))"
+            let key="\(path.status)-\(path.usesInterfaceType(.wifi))-\(path.usesInterfaceType(.cellular))-\(path.usesInterfaceType(.wiredEthernet))-\(path.usesInterfaceType(.other))"
             let usable=path.status == .satisfied
             DispatchQueue.main.async { [weak self] in
                 guard let self else {return}

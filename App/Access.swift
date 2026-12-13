@@ -4,7 +4,7 @@ import Network
 import CryptoKit
 import Security
 
-enum GateError: Error { case unavailable, denied, invalid, cancelled }
+enum GateError: Error { case unavailable, denied, tailnetNeedsLogin, mtlsNotConfigured, invalid, cancelled }
 struct Credentials: Codable {
     let access_token, refresh_token, provider: String
     let expires_at: Double

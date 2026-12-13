@@ -2,7 +2,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 DEV="${HOME}/Library/Caches/PersonalAssistant"
-export GOPATH="$DEV/gopath" GOCACHE="$DEV/go-build" PATH="$DEV/go/bin:$PATH" GOMAXPROCS=4
+export GOPATH="$DEV/gopath" GOCACHE="$DEV/go-build" PATH="$DEV/go/bin:$PATH" GOMAXPROCS=4 GOPROXY=off GOTOOLCHAIN=local
 mkdir -p "$DEV"
 cd "$DEV"
 if [ ! -d libtailscale ]; then

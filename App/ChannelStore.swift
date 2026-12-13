@@ -1,0 +1,571 @@
+import SwiftUI
+import Combine
+
+// MARK: - Channel Tint Palette (Claude Duet Morandi Warm Spectrum)
+
+enum ChannelTint: String, CaseIterable, Codable, Sendable, Identifiable {
+    case vermilion
+    case coral
+    case amber
+    case jade
+    case slate
+    case indigo
+    case plum
+    case stone
+    case blush
+    case lavender
+
+    var id: String { rawValue }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = ChannelTint(rawValue: raw) ?? .vermilion
+    }
+
+    var label: String {
+        switch self {
+        case .vermilion: return "赤陶"
+        case .coral: return "暖杏"
+        case .amber: return "琥珀"
+        case .jade: return "鼠尾草"
+        case .slate: return "雾蓝"
+        case .indigo: return "烟靛"
+        case .plum: return "梅雾"
+        case .stone: return "暖石"
+        case .blush: return "绯桃"
+        case .lavender: return "浅薰"
+        }
+    }
+
+    /// Refined Morandi mineral foreground for icons, accents, and swatches.
+    func foreground(for scheme: ColorScheme) -> Color {
+        let dark = scheme == .dark
+        switch self {
+        case .vermilion:
+            return dark
+                ? Color(red: 0.88, green: 0.49, blue: 0.38)
+                : Color(red: 0.76, green: 0.34, blue: 0.24)
+        case .coral:
+            return dark
+                ? Color(red: 0.90, green: 0.59, blue: 0.49)
+                : Color(red: 0.79, green: 0.46, blue: 0.36)
+        case .amber:
+            return dark
+                ? Color(red: 0.86, green: 0.67, blue: 0.38)
+                : Color(red: 0.72, green: 0.52, blue: 0.24)
+        case .jade:
+            return dark
+                ? Color(red: 0.48, green: 0.70, blue: 0.62)
+                : Color(red: 0.30, green: 0.50, blue: 0.44)
+        case .slate:
+            return dark
+                ? Color(red: 0.52, green: 0.69, blue: 0.81)
+                : Color(red: 0.32, green: 0.47, blue: 0.59)
+        case .indigo:
+            return dark
+                ? Color(red: 0.60, green: 0.64, blue: 0.86)
+                : Color(red: 0.39, green: 0.43, blue: 0.64)
+        case .plum:
+            return dark
+                ? Color(red: 0.76, green: 0.58, blue: 0.74)
+                : Color(red: 0.56, green: 0.39, blue: 0.54)
+        case .stone:
+            return dark
+                ? Color(red: 0.69, green: 0.65, blue: 0.60)
+                : Color(red: 0.47, green: 0.43, blue: 0.39)
+        case .blush:
+            return dark
+                ? Color(red: 0.88, green: 0.57, blue: 0.62)
+                : Color(red: 0.74, green: 0.42, blue: 0.47)
+        case .lavender:
+            return dark
+                ? Color(red: 0.70, green: 0.65, blue: 0.88)
+                : Color(red: 0.50, green: 0.45, blue: 0.68)
+        }
+    }
+
+    func wash(for scheme: ColorScheme) -> Color {
+        let dark = scheme == .dark
+        let opacity: Double
+        switch self {
+        case .vermilion: opacity = dark ? 0.20 : 0.11
+        case .coral: opacity = dark ? 0.21 : 0.12
+        case .amber: opacity = dark ? 0.20 : 0.12
+        case .jade: opacity = dark ? 0.22 : 0.12
+        case .slate: opacity = dark ? 0.22 : 0.12
+        case .indigo: opacity = dark ? 0.23 : 0.12
+        case .plum: opacity = dark ? 0.22 : 0.12
+        case .stone: opacity = dark ? 0.22 : 0.11
+        case .blush: opacity = dark ? 0.22 : 0.12
+        case .lavender: opacity = dark ? 0.23 : 0.12
+        }
+        return foreground(for: scheme).opacity(opacity)
+    }
+
+    func stroke(for scheme: ColorScheme, emphasized: Bool = false) -> Color {
+        let dark = scheme == .dark
+        let opacity: Double = emphasized
+            ? (dark ? 0.38 : 0.28)
+            : (dark ? 0.22 : 0.15)
+        return foreground(for: scheme).opacity(opacity)
+    }
+
+    /// Restrained Duet-style channel-tinted fill for user chat bubbles.
+    /// Tuned for WCAG AAA contrast against `UltronPalette.ink` in both light and dark modes.
+    func userBubbleBackground(for scheme: ColorScheme) -> Color {
+        let dark = scheme == .dark
+        switch self {
+        case .vermilion:
+            return dark
+                ? Color(red: 0.258, green: 0.180, blue: 0.152)
+                : Color(red: 0.948, green: 0.868, blue: 0.828)
+        case .coral:
+            return dark
+                ? Color(red: 0.262, green: 0.194, blue: 0.164)
+                : Color(red: 0.958, green: 0.888, blue: 0.842)
+        case .amber:
+            return dark
+                ? Color(red: 0.248, green: 0.208, blue: 0.146)
+                : Color(red: 0.954, green: 0.914, blue: 0.826)
+        case .jade:
+            return dark
+                ? Color(red: 0.156, green: 0.228, blue: 0.204)
+                : Color(red: 0.864, green: 0.922, blue: 0.896)
+        case .slate:
+            return dark
+                ? Color(red: 0.158, green: 0.208, blue: 0.252)
+                : Color(red: 0.868, green: 0.908, blue: 0.940)
+        case .indigo:
+            return dark
+                ? Color(red: 0.178, green: 0.188, blue: 0.260)
+                : Color(red: 0.882, green: 0.892, blue: 0.946)
+        case .plum:
+            return dark
+                ? Color(red: 0.232, green: 0.182, blue: 0.226)
+                : Color(red: 0.926, green: 0.884, blue: 0.918)
+        case .stone:
+            return dark
+                ? Color(red: 0.214, green: 0.204, blue: 0.192)
+                : Color(red: 0.916, green: 0.906, blue: 0.888)
+        case .blush:
+            return dark
+                ? Color(red: 0.264, green: 0.182, blue: 0.198)
+                : Color(red: 0.958, green: 0.882, blue: 0.892)
+        case .lavender:
+            return dark
+                ? Color(red: 0.204, green: 0.190, blue: 0.266)
+                : Color(red: 0.904, green: 0.892, blue: 0.952)
+        }
+    }
+
+    /// Whisper-thin tinted hairline border paired with `userBubbleBackground(for:)`.
+    func userBubbleBorder(for scheme: ColorScheme) -> Color {
+        foreground(for: scheme).opacity(scheme == .dark ? 0.24 : 0.14)
+    }
+}
+
+// MARK: - Channel Icon Catalog (30 Curated Duet-Style Light-Outline SF Symbols)
+
+enum ChannelIconCatalog {
+    /// 30 light-outline SF Symbols covering everyday life & project themes:
+    /// 居家、出行、工作、学习、财务、健康、阅读、灵感、代码、写作、计划、购物、人脉等。
+    static let all: [String] = [
+        "sparkles",
+        "house",
+        "airplane",
+        "briefcase",
+        "graduationcap",
+        "creditcard",
+        "heart",
+        "book.closed",
+        "lightbulb",
+        "chevron.left.forwardslash.chevron.right",
+        "pencil.line",
+        "map",
+        "calendar",
+        "checklist",
+        "bag",
+        "person.2",
+        "envelope",
+        "doc.text",
+        "folder",
+        "terminal",
+        "network",
+        "paintbrush",
+        "camera",
+        "music.note",
+        "leaf",
+        "cup.and.saucer",
+        "fork.knife",
+        "figure.run",
+        "gift",
+        "star"
+    ]
+
+    static func accessibilityLabel(for symbol: String) -> String {
+        switch symbol {
+        case "sparkles": return "星光"
+        case "house": return "居家"
+        case "airplane": return "出行"
+        case "briefcase": return "工作"
+        case "graduationcap": return "学习"
+        case "creditcard": return "财务"
+        case "heart": return "健康"
+        case "book.closed": return "阅读"
+        case "lightbulb": return "灵感"
+        case "chevron.left.forwardslash.chevron.right": return "代码"
+        case "pencil.line": return "写作"
+        case "map": return "规划"
+        case "calendar": return "日程"
+        case "checklist": return "清单"
+        case "bag": return "购物"
+        case "person.2": return "人脉"
+        case "envelope": return "邮件"
+        case "doc.text": return "文档"
+        case "folder": return "项目"
+        case "terminal": return "终端"
+        case "network": return "网络"
+        case "paintbrush": return "设计"
+        case "camera": return "影像"
+        case "music.note": return "音乐"
+        case "leaf": return "专注"
+        case "cup.and.saucer": return "日常"
+        case "fork.knife": return "饮食"
+        case "figure.run": return "运动"
+        case "gift": return "心意"
+        case "star": return "收藏"
+        default: return "图标"
+        }
+    }
+}
+
+// MARK: - Channel Profile Metadata (Session ID -> Lightweight Appearance Only)
+
+struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
+    let id: String
+    var name: String
+    var icon: String
+    var tint: ChannelTint
+    var note: String
+    var isPrimary: Bool
+    var updatedAt: Date
+
+    init(
+        id: String,
+        name: String,
+        icon: String = "sparkles",
+        tint: ChannelTint = .vermilion,
+        note: String = "",
+        isPrimary: Bool = false,
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.icon = icon
+        self.tint = tint
+        self.note = note
+        self.isPrimary = isPrimary
+        self.updatedAt = updatedAt
+    }
+
+    var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var trimmedNote: String {
+        note.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func matches(_ query: String) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return true }
+        return trimmedName.localizedCaseInsensitiveContains(q)
+            || trimmedNote.localizedCaseInsensitiveContains(q)
+    }
+}
+
+// MARK: - Channel Store
+
+@MainActor
+final class ChannelStore: ObservableObject {
+    static let storageKey = "app.zhaoxi.ultron.channels.v1"
+
+    /// 30 curated light-outline SF Symbols (backed by `ChannelIconCatalog`).
+    static var channelIcons: [String] { ChannelIconCatalog.all }
+
+    static func iconAccessibilityLabel(for symbol: String) -> String {
+        ChannelIconCatalog.accessibilityLabel(for: symbol)
+    }
+
+    @Published private(set) var profiles: [String: ChannelProfile] = [:]
+
+    /// Lightweight in-memory unread session tracking (never persisted to disk or UserDefaults).
+    @Published private(set) var unreadChannelIDs: Set<String> = []
+
+    var hasAnyUnread: Bool {
+        !unreadChannelIDs.isEmpty
+    }
+
+    let inMemory: Bool
+    private let defaults: UserDefaults
+
+    init(inMemory: Bool = false, defaults: UserDefaults = .standard) {
+        self.inMemory = inMemory
+        self.defaults = defaults
+        if !inMemory {
+            load()
+        }
+    }
+
+    func markUnread(_ sessionID: String) {
+        let cleanedID = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedID.isEmpty, !unreadChannelIDs.contains(cleanedID) else { return }
+        unreadChannelIDs.insert(cleanedID)
+    }
+
+    func clearUnread(_ sessionID: String) {
+        let cleanedID = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedID.isEmpty, unreadChannelIDs.contains(cleanedID) else { return }
+        unreadChannelIDs.remove(cleanedID)
+    }
+
+    func isUnread(_ sessionID: String) -> Bool {
+        let cleanedID = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedID.isEmpty else { return false }
+        return unreadChannelIDs.contains(cleanedID)
+    }
+
+    func clearAllUnread() {
+        guard !unreadChannelIDs.isEmpty else { return }
+        unreadChannelIDs.removeAll()
+    }
+
+    func profile(for id: String) -> ChannelProfile? {
+        profiles[id]
+    }
+
+    func primaryProfile() -> ChannelProfile? {
+        profiles.values
+            .filter(\.isPrimary)
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .first
+    }
+
+    func displayName(for conversation: Conversation) -> String {
+        if let name = profiles[conversation.id]?.trimmedName, !name.isEmpty {
+            return name
+        }
+        return conversation.label
+    }
+
+    /// Returns active conversations that have a `ChannelProfile`, ordered with the primary channel first,
+    /// followed by custom project channels sorted by most recent activity.
+    func pinnedProfiles(matching conversations: [Conversation]) -> [(Conversation, ChannelProfile)] {
+        let matched: [(Conversation, ChannelProfile)] = conversations.compactMap { conversation in
+            guard let profile = profiles[conversation.id] else { return nil }
+            return (conversation, profile)
+        }
+
+        return matched.sorted { lhs, rhs in
+            if lhs.1.isPrimary != rhs.1.isPrimary {
+                return lhs.1.isPrimary
+            }
+            let lhsDate = lhs.0.date ?? lhs.1.updatedAt
+            let rhsDate = rhs.0.date ?? rhs.1.updatedAt
+            if lhsDate != rhsDate {
+                return lhsDate > rhsDate
+            }
+            if lhs.1.updatedAt != rhs.1.updatedAt {
+                return lhs.1.updatedAt > rhs.1.updatedAt
+            }
+            return lhs.1.trimmedName.localizedStandardCompare(rhs.1.trimmedName) == .orderedAscending
+        }
+    }
+
+    func primaryMatch(in conversations: [Conversation]) -> (Conversation, ChannelProfile)? {
+        pinnedProfiles(matching: conversations).first { $0.1.isPrimary }
+    }
+
+    func secondaryProfiles(matching conversations: [Conversation]) -> [(Conversation, ChannelProfile)] {
+        pinnedProfiles(matching: conversations).filter { !$0.1.isPrimary }
+    }
+
+    func upsert(_ profile: ChannelProfile) {
+        let cleanedID = profile.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedID.isEmpty else { return }
+
+        var next = profiles
+        if profile.isPrimary {
+            for key in next.keys where key != cleanedID {
+                next[key]?.isPrimary = false
+            }
+        }
+
+        let cleanedName = String(profile.trimmedName.prefix(80))
+        let existingName = next[cleanedID]?.trimmedName ?? ""
+        let resolvedName = cleanedName.isEmpty
+            ? (existingName.isEmpty ? "未命名频道" : existingName)
+            : cleanedName
+        let resolvedIcon = profile.icon.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "sparkles"
+            : profile.icon
+        let cleanedNote = String(profile.trimmedNote.prefix(600))
+
+        next[cleanedID] = ChannelProfile(
+            id: cleanedID,
+            name: resolvedName,
+            icon: resolvedIcon,
+            tint: profile.tint,
+            note: cleanedNote,
+            isPrimary: profile.isPrimary,
+            updatedAt: profile.updatedAt
+        )
+
+        profiles = next
+        persistIfNeeded()
+    }
+
+    func setPrimary(sessionID: String, fallbackTitle: String) {
+        let cleanedID = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedID.isEmpty else { return }
+
+        var next = profiles
+        for key in next.keys where key != cleanedID {
+            next[key]?.isPrimary = false
+        }
+
+        let cleanedFallback = String(fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        if var existing = next[cleanedID] {
+            existing.isPrimary = true
+            existing.updatedAt = Date()
+            if existing.trimmedName.isEmpty {
+                existing.name = cleanedFallback.isEmpty ? "主频道" : cleanedFallback
+            }
+            next[cleanedID] = existing
+        } else {
+            next[cleanedID] = ChannelProfile(
+                id: cleanedID,
+                name: cleanedFallback.isEmpty ? "主频道" : cleanedFallback,
+                icon: "sparkles",
+                tint: .vermilion,
+                note: "",
+                isPrimary: true,
+                updatedAt: Date()
+            )
+        }
+
+        profiles = next
+        persistIfNeeded()
+    }
+
+    func remove(id: String) {
+        guard profiles[id] != nil else { return }
+        var next = profiles
+        next.removeValue(forKey: id)
+        profiles = next
+        persistIfNeeded()
+    }
+
+    /// Populates in-memory preview profiles & optional unread IDs only. Never touches `UserDefaults`.
+    func seedPreview(_ items: [ChannelProfile], unreadIDs: Set<String> = []) {
+        guard inMemory else { return }
+        var seeded: [String: ChannelProfile] = [:]
+        var hasPrimary = false
+        for item in items {
+            let cleanedID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanedID.isEmpty else { continue }
+            var copy = item
+            if copy.isPrimary {
+                if hasPrimary {
+                    copy.isPrimary = false
+                } else {
+                    hasPrimary = true
+                }
+            }
+            seeded[cleanedID] = copy
+        }
+        profiles = seeded
+        unreadChannelIDs = Set(
+            unreadIDs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+    }
+
+    // MARK: - Persistence
+
+    private func load() {
+        guard let data = defaults.data(forKey: Self.storageKey) else { return }
+        do {
+            let decoded = try JSONDecoder().decode([String: ChannelProfile].self, from: data)
+            profiles = normalizePrimary(decoded)
+        } catch {
+            profiles = [:]
+        }
+    }
+
+    private func persistIfNeeded() {
+        guard !inMemory else { return }
+        do {
+            let data = try JSONEncoder().encode(profiles)
+            defaults.set(data, forKey: Self.storageKey)
+        } catch {
+            // Keep in-memory state intact if serialization unexpectedly fails.
+        }
+    }
+
+    private func normalizePrimary(_ map: [String: ChannelProfile]) -> [String: ChannelProfile] {
+        let primaries = map.values.filter(\.isPrimary).sorted { $0.updatedAt > $1.updatedAt }
+        guard primaries.count > 1, let winnerID = primaries.first?.id else { return map }
+        var normalized = map
+        for key in normalized.keys where key != winnerID {
+            normalized[key]?.isPrimary = false
+        }
+        return normalized
+    }
+}
+
+// MARK: - Reusable Channel Icon Badge
+
+struct ChannelIconBadge: View {
+    let icon: String
+    let tint: ChannelTint
+    var size: CGFloat = 28
+    var cornerRadius: CGFloat? = nil
+    var emphasized: Bool = false
+    var isCircular: Bool = false
+    var symbolWeight: Font.Weight? = nil
+    var useBubbleWash: Bool = false
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let radius = isCircular ? (size * 0.5) : (cornerRadius ?? (size * 0.30))
+        let fg = tint.foreground(for: scheme)
+        let fill: Color = if useBubbleWash {
+            tint.userBubbleBackground(for: scheme)
+        } else if emphasized {
+            fg.opacity(scheme == .dark ? 0.26 : 0.16)
+        } else {
+            tint.wash(for: scheme)
+        }
+        let border = useBubbleWash
+            ? tint.userBubbleBorder(for: scheme)
+            : tint.stroke(for: scheme, emphasized: emphasized)
+        let resolvedWeight: Font.Weight = symbolWeight ?? (size >= 48 ? .regular : .medium)
+
+        ZStack {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(fill)
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .stroke(border, lineWidth: size >= 48 ? 0.85 : 0.65)
+            Image(systemName: icon)
+                .font(.system(size: size * 0.43, weight: resolvedWeight))
+                .foregroundStyle(fg)
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
