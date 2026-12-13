@@ -43,7 +43,10 @@ func ZhaoxiPing(sd C.int, raw *C.char) C.int {
 	if pong.Endpoint != "" {
 		return 1
 	}
-	if pong.DERPRegionID != 0 || pong.PeerRelay != "" {
+	if pong.PeerRelay != "" {
+		return 3
+	}
+	if pong.DERPRegionID != 0 {
 		return 2
 	}
 	return 0

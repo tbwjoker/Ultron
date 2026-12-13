@@ -1,8 +1,10 @@
-# 朝夕 · Zhaoxi
+# Ultron
 
-一个用 SwiftUI 编写的个人助理客户端，连接自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac。当前版本 0.4.0，仍处于个人测试阶段。
+一个用 SwiftUI 编写的个人助理客户端，连接自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac。当前版本 0.5.0，仍处于个人测试阶段。
 
-<img src="Preview.png" width="300" alt="朝夕的本机预览首页">
+<img src="Preview.png" width="290" alt="Ultron 对话示例"> <img src="History.png" width="290" alt="最近对话">
+
+截图来自独立模拟器演示构建，使用虚构对话，不代表已接入日历。
 
 ## 使用方式
 
@@ -13,7 +15,7 @@
 
 ## 对话记录与恢复
 
-登录后点首页右上角的时钟，可以查看、筛选最近 100 条对话，重新同步当前对话或新建对话。升级自 0.3.0 后首次使用请先选择一条记录。应用把上次选择的持久化会话 ID 存在当前设备的登录钥匙串中。不会把消息正文写入本地历史库。退出登录会清除此设备的续聊指针，服务器记录保留。
+登录后点左上角打开最近对话，右下角新建，上方图标同步当前会话，右上角进入设置。最近 100 条对话按日期分组，支持搜索标题与摘要。没有标题时优先使用首句。兼容的服务端最多为 8 条缺少摘要的记录补读前三行，不载入图片，不为生成标题调用模型。仍缺内容时显示短编号。升级自 0.3.0 后首次使用请先选择一条记录。应用把上次选择的持久化会话 ID 存在当前设备的登录钥匙串中。不会把消息正文写入本地历史库。退出登录会清除此设备的续聊指针，服务器记录保留。
 
 使用 session.list、session.resume 和原有的 WebSocket。前台恢复或网络切换后按持久化 ID 重新获取服务器快照，后续提交使用新连接返回的运行时 ID。一次同步失败最多额外重试两次，服务器仍在生成时最多再检查六次。没有收到发送确认时请先核对记录，客户端不会重发。恢复失败时可以手动同步或新建对话。
 
@@ -28,7 +30,7 @@
 open PersonalAssistant.xcodeproj
 ```
 
-选择 Zhaoxi scheme。真机需配置自己的签名团队和 Bundle ID。网络脚本从固定的 libtailscale 提交导出源码，在本机缓存目录加入 Network 下的桥接代码，以 ts_omit_logtail 标签编译三个 arm64 静态库。缓存路径为 ~/Library/Caches/PersonalAssistant。首次运行会下载 Go 模块，未包含预编译二进制。
+选择 Ultron scheme。真机需配置自己的签名团队和 Bundle ID。网络脚本从固定的 libtailscale 提交导出源码，在本机缓存目录加入 Network 下的桥接代码，以 ts_omit_logtail 标签编译三个 arm64 静态库。缓存路径为 ~/Library/Caches/PersonalAssistant。首次运行会下载 Go 模块，未包含预编译二进制。
 
 ## 私有配置
 

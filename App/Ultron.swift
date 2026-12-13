@@ -5,26 +5,6 @@ extension Color {
     static let jade = Color(red:0.23,green:0.43,blue:0.395)
 }
 
-struct Dawn: View {
-    var body: some View {
-        Canvas { c, size in
-            let w = size.width, h = size.height
-            let sun = CGRect(x:w*0.57-h*0.32,y:h*0.09,width:h*0.64,height:h*0.64)
-            c.fill(Path(ellipseIn:sun),with:.linearGradient(Gradient(colors:[.orange.opacity(0.68),.vermilion]),startPoint:.init(x:0,y:0),endPoint:.init(x:0,y:h)))
-            for i in 0..<22 {
-                var p = Path()
-                for n in 0...160 {
-                    let x = Double(n)/160, offset = Double(i)
-                    let y = 0.64 + 0.113*sin(x*7.5-2.1+offset*0.092) + 0.043*sin(x*13.4+offset*0.10) + offset*0.013
-                    let point = CGPoint(x:w*x,y:h*y)
-                    if n == 0 { p.move(to:point) } else { p.addLine(to:point) }
-                }
-                c.stroke(p, with:.linearGradient(.init(colors:[.clear,Color.jade.opacity(0.7),Color.jade.opacity(0.67),.clear]),startPoint:.zero,endPoint:.init(x:w,y:0)),lineWidth:0.85)
-            }
-        }.accessibilityHidden(true)
-    }
-}
-
 struct Item: Identifiable, Codable {
     var id = UUID()
     var text: String
@@ -33,10 +13,10 @@ struct Item: Identifiable, Codable {
 enum SectionID:String,CaseIterable {
     case chat = "助理", day = "今天", notes = "记忆"
     var icon:String {
-        switch self { case .chat:"bubble.left"; case .day:"sun.max"; case .notes:"bookmark" }
+        switch self { case .chat:"bubble.left"; case .day:"checklist"; case .notes:"bookmark" }
     }
 }
-@main struct ZhaoxiApp: App {
+@main struct UltronApp: App {
     var body: some Scene {
         WindowGroup { Home().frame(minWidth:300,minHeight:420) }
         #if os(macOS)
@@ -78,68 +58,94 @@ enum SectionID:String,CaseIterable {
     @State private var poll:Task<Void,Never>?
     @State private var editor:Item?
     @FocusState private var typing: Bool
-    private var paper:Color { theme == .dark ? Color(white:0.094) : Color(red:0.981,green:0.975,blue:0.954) }
+    private var paper:Color { theme == .dark ? Color(white:0.094) : Color(red:0.982,green:0.981,blue:0.974) }
     private var card:Color { theme == .dark ? Color(white:0.15) : .white }
     private var greeting:String {
         switch Calendar.current.component(.hour, from:Date()) { case 5..<11:"早上好";case 11..<14:"中午好";case 14..<18:"下午好";default:"晚上好" }
     }
+    private var pill:some View {
+        Capsule().fill(card).overlay(Capsule().stroke(.primary.opacity(0.06)))
+            .shadow(color:.black.opacity(0.06),radius:8,y:3)
+    }
+    private func openHistory() {
+        typing=false
+        if live {showHistory=true;loadHistory()} else {settings=true}
+    }
+    private func compose() {
+        do {
+            if live {try gateway.newChat()}
+            poll?.cancel();lines=[];draft="";status="";deltas=nil;needsSync=false
+            section = .chat
+            typing=true
+        } catch {status="无法更新本机登录记录。"}
+    }
+    private var header:some View {
+        ZStack {
+            HStack {
+                Button(action:openHistory) {
+                    Image(systemName:"line.3.horizontal").font(.body.weight(.medium)).frame(width:44,height:44).background(pill)
+                }.accessibilityLabel("最近对话").disabled(busy)
+                Spacer()
+                Button {settings=true} label:{
+                    Image(systemName:"person").font(.body.weight(.medium)).frame(width:44,height:44).background(pill)
+                        .overlay(alignment:.bottomTrailing){
+                            if live {Circle().fill(Color.jade).frame(width:9,height:9).padding(2).background(card,in:Circle())}
+                        }
+                }.accessibilityLabel("连接设置")
+            }
+            if section == .chat {
+                Button {if live && gateway.selected != nil {restore()} else {settings=true}} label:{
+                    AssistantMark().frame(width:36,height:36).padding(5).background(pill)
+                }.disabled(busy).accessibilityLabel("同步当前对话")
+            } else {Text(section.rawValue).font(.headline)}
+        }.padding(.horizontal,18).padding(.vertical,10)
+    }
+    private var dock:some View {
+        HStack(spacing:12) {
+            HStack(spacing:0) {
+                ForEach(SectionID.allCases,id:\.self) {page in
+                    Button {
+                        if section != page {section=page;draft="";status=""}
+                    } label:{
+                        Image(systemName:page.icon+(section==page && page != .day ? ".fill":""))
+                            .font(.system(size:19,weight:.medium)).foregroundStyle(section==page ? Color.primary:Color.secondary)
+                            .frame(maxWidth:.infinity,minHeight:43)
+                            .background(Color.primary.opacity(section==page ? 0.065:0),in:Capsule())
+                    }.accessibilityLabel(page.rawValue).accessibilityAddTraits(section==page ? .isSelected:[])
+                }
+            }.padding(5).background(pill)
+            Button(action:compose) {
+                Image(systemName:"square.and.pencil").font(.title3).frame(width:53,height:53).background(pill)
+            }.accessibilityLabel("新建对话").disabled(busy)
+        }.padding(.horizontal,20).padding(.bottom,8)
+    }
+    private var composer:some View {
+        HStack(alignment:.bottom,spacing:10) {
+            Menu {
+                Button("最近对话",systemImage:"clock",action:openHistory)
+                Button("新建对话",systemImage:"square.and.pencil",action:compose)
+                Button("重新同步",systemImage:"arrow.clockwise"){restore()}.disabled(gateway.selected==nil)
+            } label:{Image(systemName:"plus").frame(width:34,height:38).foregroundStyle(.secondary)}
+            .disabled(busy)
+            TextField(section == .chat ? (live ? "发消息…" : "添加待办，或输入「记住 …」") : (section == .notes ? "记下偏好…" : "添加今天的事…"),text:$draft,axis:.vertical)
+                .lineLimit(1...5).textFieldStyle(.plain).focused($typing).padding(.vertical,9).onSubmit(send)
+            Button(action:send) {
+                Image(systemName:busy ? "ellipsis" : section == .chat ? "arrow.up":"plus").font(.headline)
+                    .foregroundStyle(paper).frame(width:37,height:37)
+                    .background(Color.primary.opacity(trimmed.isEmpty ? 0.22:1),in:Circle())
+            }.disabled(busy || trimmed.isEmpty || (live && needsSync && section == .chat)).accessibilityLabel("发送")
+        }.padding(8).background(card,in:RoundedRectangle(cornerRadius:27))
+            .overlay(RoundedRectangle(cornerRadius:27).stroke(.primary.opacity(0.075)))
+            .shadow(color:.black.opacity(0.04),radius:7,y:3).padding(.horizontal,16).padding(.vertical,13)
+    }
     var body:some View {
         VStack(spacing:0) {
-            HStack {
-                Image(systemName:"sun.horizon.fill").foregroundStyle(Color.vermilion).font(.title2)
-                Text("朝夕").font(.title3.weight(.semibold)).tracking(3)
-                Spacer()
-                if live {
-                    Menu {
-                        Button("最近对话",systemImage:"clock"){showHistory=true;loadHistory()}
-                        Button("重新同步",systemImage:"arrow.clockwise"){restore()}.disabled(gateway.selected==nil)
-                        Button("新建对话",systemImage:"square.and.pencil") {
-                            do {
-                                try gateway.newChat()
-                                poll?.cancel();lines=[];draft="";status="";deltas=nil;needsSync=false
-                                section = .chat
-                            } catch {status="无法更新本机登录记录。"}
-                        }
-                    } label:{Image(systemName:"clock.arrow.circlepath").padding(9)}
-                    .accessibilityLabel("对话记录").disabled(busy)
-                }
-                Button { settings = true } label: {
-                    HStack(spacing:7) {
-                        Circle().fill(live ? Color.jade : .secondary.opacity(0.65)).frame(width:6,height:6)
-                        Text(live ? "Hermes":"本机预览").font(.footnote)
-                        Image(systemName:"chevron.down").font(.caption2)
-                    }.foregroundStyle(.secondary).padding(.horizontal,12).padding(.vertical,9)
-                        .background(.primary.opacity(0.045),in:Capsule())
-                }.accessibilityLabel("连接设置")
-            }.padding(.horizontal,22).padding(.vertical,14)
+            header
             if section == .chat { conversation }
             else { checklist }
             if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary).padding(.horizontal).padding(.vertical,5) }
-            HStack(alignment:.bottom,spacing:8) {
-                TextField(section == .chat ? (live ? "问问朝夕…" : "写条待办，或输入「记住 …」") : (section == .notes ? "记下偏好…" : "添加今天的事…"),text:$draft,axis:.vertical)
-                    .lineLimit(1...5).textFieldStyle(.plain).focused($typing).padding(.leading,10).padding(.vertical,12)
-                    .onSubmit(send)
-                Button(action:send) {
-                    Image(systemName:busy ? "ellipsis" : section == .chat ? "arrow.up":"plus").font(.headline)
-                        .foregroundStyle(.white).frame(width:42,height:42)
-                        .background(Color.vermilion.opacity(busy ? 0.5:1),in:Circle())
-                }.disabled(busy || trimmed.isEmpty || (live && needsSync && section == .chat)).accessibilityLabel("发送")
-            }.padding(9).background(card,in:RoundedRectangle(cornerRadius:28))
-                .overlay(RoundedRectangle(cornerRadius:28).stroke(.primary.opacity(0.08)))
-                .shadow(color:.black.opacity(0.045),radius:9,y:4).padding(.horizontal,17).padding(.vertical,10)
-            if !typing {
-                HStack {
-                    ForEach(SectionID.allCases,id:\.self) { page in
-                        Button {
-                            section=page;draft="";status=""
-                        } label:{
-                            Label(page.rawValue,systemImage:page.icon).font(.subheadline.weight(section == page ? .semibold:.regular))
-                                .foregroundStyle(section == page ? Color.vermilion : Color.secondary)
-                                .frame(maxWidth:.infinity,minHeight:43).contentShape(Rectangle())
-                        }.accessibilityAddTraits(section == page ? .isSelected:[])
-                    }
-                }.padding(.horizontal,12).padding(.bottom,8)
-            }
+            composer
+            if !typing {dock}
         }.buttonStyle(.plain).frame(maxWidth:720).frame(maxWidth:.infinity).background(paper.ignoresSafeArea())
         .tint(Color.vermilion)
         .onAppear {
@@ -167,7 +173,7 @@ enum SectionID:String,CaseIterable {
         }
         .sheet(isPresented:$settings) { preferences }
         .sheet(isPresented:$showHistory) {
-            HistoryPicker(items:history,loading:busy,error:historyError,select:{ item in
+            HistoryPicker(items:history,current:gateway.selected,loading:busy,error:historyError,select:{ item in
                 showHistory=false
                 section = .chat
                 restore(item.id)
@@ -184,24 +190,33 @@ enum SectionID:String,CaseIterable {
         ScrollViewReader { scroll in
             ScrollView {
                 LazyVStack(spacing:18) {
-                    if lines.isEmpty {
-                        Dawn().frame(maxWidth:365).frame(height:132).padding(.top,32)
-                        Text(greeting+"。").font(.system(size: 32,weight:.medium,design:.serif)).tracking(1)
-                        Text(live ? "今天想从哪里开始？":"先把惦记的事放在这里。").foregroundStyle(.secondary)
-                        VStack(spacing:0) {
-                            shortcut("sun.max","看看今天",tasks.isEmpty ? "安排一天" : "\(tasks.filter{!$0.done}.count) 件待办") { section = .day }
-                            Divider().padding(.leading,49)
-                            shortcut("bookmark","记住一件事","仅本机") { section = .notes; typing = true }
-                        }.background(card.opacity(0.86),in:RoundedRectangle(cornerRadius:22)).padding(.top,21)
-                        if !live { Button("连接我的 Hermes") { settings=true }.foregroundStyle(Color.vermilion).font(.subheadline).padding(.vertical,7) }
+                    if lines.isEmpty && !busy {
+                        VStack(spacing:16) {
+                            Text(Date().formatted(.dateTime.month().day().weekday().locale(Locale(identifier:"zh_CN"))))
+                                .font(.subheadline).foregroundStyle(.secondary)
+                            Text(greeting+"，").font(.system(size:32,weight:.medium,design:.serif))
+                            Text("今天想聊点什么？").font(.system(size:29,weight:.regular,design:.serif)).padding(.top,-12)
+                            if !live {
+                                Button("连接我的 Hermes") {settings=true}
+                                    .font(.subheadline.weight(.medium)).foregroundStyle(paper)
+                                    .padding(.vertical,13).padding(.horizontal,23).background(Color.primary,in:Capsule()).padding(.top,8)
+                                Text("本机预览 · 仅保留到退出").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Button(action:openHistory) {
+                                    Label("继续之前的对话",systemImage:"clock.arrow.circlepath")
+                                        .font(.subheadline).padding(.vertical,13).padding(.horizontal,20).background(pill)
+                                }.padding(.top,8)
+                            }
+                        }.padding(.top,100)
                     }
                     ForEach(lines) { line in
-                        HStack(alignment:.top,spacing:9) {
-                            if line.mine { Spacer(minLength:38) }
-                            else { Image(systemName:"sun.horizon.fill").foregroundStyle(Color.vermilion).padding(.top,3) }
+                        HStack(alignment:.top) {
+                            if line.mine {Spacer(minLength:35)}
                             MessageBody(text:line.text,plain:line.mine || (busy && lines.last?.id == line.id))
-                                .padding(line.mine ? 13:0).background(line.mine ? Color.jade.opacity(0.12) : .clear,in:RoundedRectangle(cornerRadius:18))
-                            if !line.mine { Spacer(minLength:5) }
+                                .padding(.horizontal,15).padding(.vertical,12)
+                                .background(line.mine ? Color.primary:Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:20))
+                                .foregroundStyle(line.mine ? paper:Color.primary)
+                            if !line.mine {Spacer(minLength:8)}
                         }
                     }
                     if busy && !settings { ProgressView().controlSize(.small) }
@@ -210,17 +225,6 @@ enum SectionID:String,CaseIterable {
             }.scrollDismissesKeyboard(.interactively)
             .onChange(of:lines.last?.text) { _,_ in scroll.scrollTo("end",anchor:.bottom) }
             .onTapGesture { typing = false }
-        }
-    }
-    func shortcut(_ icon:String,_ title:String,_ tag:String,action:@escaping ()->Void)->some View {
-        Button(action:action) {
-            HStack(spacing:12) {
-                Image(systemName:icon).frame(width:22).foregroundStyle(Color.jade)
-                Text(title).font(.body.weight(.medium))
-                Spacer()
-                Text(tag).font(.footnote).foregroundStyle(.secondary)
-                Image(systemName:"chevron.right").font(.caption2).foregroundStyle(.secondary)
-            }.padding(17).contentShape(Rectangle())
         }
     }
     private var checklist:some View {
@@ -400,10 +404,10 @@ enum SectionID:String,CaseIterable {
                         }.disabled(busy || checking)
                     }
                     if let deltas { LabeledContent("上次回复的增量帧",value:String(deltas)) }
-                    Text("自动恢复上次对话。点首页时钟可切换对话。审批仍需在其他客户端处理。").font(.footnote)
+                    Text("自动恢复上次对话。左上角打开最近对话。审批仍需在其他客户端处理。").font(.footnote)
                 }
                 Section("Tailscale 私网") {
-                    Text("授权后，朝夕将作为独立设备加入你的网络。不接管系统 VPN。验证后可在上方切换通道，下次发言沿用原会话。").font(.footnote)
+                    Text("授权后，应用将作为独立设备加入你的网络。不接管系统 VPN。验证后可在上方切换通道，下次发言沿用原会话。").font(.footnote)
                     Text(network ? result : "内置网络未就绪")
                     Button(started ? "重新检测或授权":"连接 Tailscale") {checkTail(true)}.disabled(!network || checking || busy || Site.current.pin.isEmpty)
                     if started && !privateChat {

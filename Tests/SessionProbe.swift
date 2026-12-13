@@ -21,7 +21,10 @@ final class Fixture {
         switch method {
         case "session.list":
             precondition(!canonical || params["scope"] as? String=="stored")
-            result=["sessions":[["id":"stored1","title":"示例"],["id":"hidden","hidden":true],["id":"stored1"]]]
+            result=["sessions":[["id":"stored1","title":"未命名对话","message_count":6,"started_at":86400.0],["id":"hidden","hidden":true],["id":"stored1"]]]
+        case "session.transcript":
+            precondition(canonical && params["session_id"] as? String=="stored1")
+            result=["rows":[["role":"user","text":"整理明天的安排"]]]
         case "session.create":
             result=["session_id":"live1","stored_session_id":"stored1","messages":[]]
         case "session.resume":
@@ -55,6 +58,9 @@ final class Fixture {
             g.fixture=f.open
             let list=try await g.list()
             precondition(list.count==1 && list[0].id=="stored1")
+            precondition(list[0].count==6 && list[0].date != nil && list[0].label != "未命名对话")
+            if canonical {precondition(list[0].matches("明天"))}
+            precondition(!f.sent.contains("session.resume"))
             var output=""
             try await g.turn("你好"){output=$0}
             precondition(g.deltaCount==2 && output=="收到")
@@ -72,6 +78,9 @@ final class Fixture {
             precondition(g.selected==nil)
             print("PASS list, restore, stream, disconnect without resubmission, missing history, new chat. canonical =",canonical)
         }
+        let rows=try Conversation.list(["sessions":[["id":"111abc","title":""],["id":"222def","preview":"你好"],["id":"333ghi","title":"周末旅行","preview":"海边散步"]]])
+        precondition(Set(rows.map(\.label)).count==3 && rows[2].matches("海边") && rows[2].detail=="海边散步")
+        print("PASS distinct missing titles, preview search, no attachment during listing")
         let md=MarkdownPart.parse("hello\n```swift\nlet a = 3\n```\n|A|B|\n|---|:---:|\n|1|2|")
         precondition(md == [.paragraph("hello"),.code("swift","let a = 3"),.table([["A","B"],["1","2"]])])
         let old=try JSONDecoder().decode(Credentials.self,from:Data(#"{"access_token":"x","refresh_token":"y","provider":"self-hosted","expires_at":123}"#.utf8))

@@ -10,23 +10,42 @@ struct Line: Identifiable {
 
 struct Conversation: Identifiable {
     let id:String
-    let label:String
+    let title:String?
+    var opening:String?
+    let answer:String?
     let date:Date?
+    let count:Int
+    var label:String {
+        if let name=title ?? opening ?? answer {return String(name.prefix(100))}
+        return "对话 · " + String(id.suffix(6))
+    }
+    var detail:String? {
+        [opening,answer].compactMap{$0}.first{String($0.prefix(100)) != label}
+    }
+    func matches(_ query:String) -> Bool {
+        let q=query.trimmingCharacters(in:.whitespacesAndNewlines)
+        return q.isEmpty || [label,opening,answer].compactMap{$0}.contains{$0.localizedCaseInsensitiveContains(q)}
+    }
+    static func clean(_ value:Any?) -> String? {
+        guard let raw=value as? String else {return nil}
+        let text=raw.split(whereSeparator:{$0.isWhitespace}).joined(separator:" ")
+        guard !text.isEmpty,!["未命名对话","新对话","untitled","new chat","untitled conversation"].contains(text.lowercased()) else {return nil}
+        return String(text.prefix(240))
+    }
     static func list(_ result:[String:Any]) throws -> [Self] {
         guard let rows=result["sessions"] as? [[String:Any]] else {throw GateError.invalid}
         var seen=Set<String>()
         return rows.compactMap { row in
             guard let id=(row["resolved_id"] as? String) ?? (row["id"] as? String) ?? (row["session_id"] as? String),
-                  !id.isEmpty,seen.insert(id).inserted,row["archived"] as? Bool != true,
-                  row["hidden"] as? Bool != true else {return nil}
-            let label=["title","preview","root_title"].compactMap { row[$0] as? String }
-                .map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.first{!$0.isEmpty} ?? "未命名对话"
+                  !id.isEmpty,row["archived"] as? Bool != true,row["hidden"] as? Bool != true,
+                  seen.insert(id).inserted else {return nil}
             let time=(row["last_active_at"] as? Double) ?? (row["started_at"] as? Double)
-            return Self(id:id,label:String(label.prefix(100)),date:time.map(Date.init(timeIntervalSince1970:)))
+            let date=time.flatMap{$0>0 ? Date(timeIntervalSince1970:$0):nil}
+            return Self(id:id,title:clean(row["title"]) ?? clean(row["root_title"]),opening:clean(row["preview"]),
+                        answer:clean(row["last_reply"]),date:date,count:row["message_count"] as? Int ?? 0)
         }
     }
 }
-
 struct Transcript {
     let runtime:String
     let stored:String

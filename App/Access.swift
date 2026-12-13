@@ -115,7 +115,7 @@ enum PKCE {
                 conn.receive(minimumIncompleteLength:1,maximumLength:8192) { [weak self] data,_,_,_ in
                     guard let data, let line = String(decoding:data,as:UTF8.self).components(separatedBy:"\r\n").first,
                           let code = PKCE.readCode(line,state:state) else { conn.cancel(); return }
-                    let answer = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nReturn to Zhaoxi."
+                    let answer = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nReturn to the app."
                     conn.send(content:Data(answer.utf8),completion:.contentProcessed { _ in conn.cancel() })
                     Task { @MainActor in self?.finish(.success(code)) }
                 }

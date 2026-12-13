@@ -23,6 +23,7 @@ enum NetworkProbe {
     private var deadline: Task<Void,Never>?
     private(set) var selected:String?
     private var running=false
+    private var openings=[String:String]()
     #if SESSION_TEST
     var fixture: (() -> ChatSocket)?
     #endif
@@ -84,6 +85,7 @@ enum NetworkProbe {
     }
     func forget() -> Bool {
         close()
+        openings.removeAll()
         selected=nil
         memory = nil
         return Vault.remove()
@@ -174,6 +176,9 @@ enum NetworkProbe {
         let data=try await request(ws,stored == nil ? "session.create":"session.resume",params)
         let snapshot=try Transcript(data,requested:stored)
         if snapshot.stored != selected { try select(snapshot.stored) }
+        if let opening=Conversation.clean(snapshot.lines.first(where:{$0.mine})?.text) {
+            openings[snapshot.stored]=opening
+        }
         sessionID=snapshot.runtime
         running=snapshot.running
         return snapshot
@@ -191,7 +196,20 @@ enum NetworkProbe {
         do {
             let ws=try await open()
             let params:Object=authority ? ["scope":"stored","limit":100,"picker":true] : ["limit":100]
-            return try Conversation.list(await request(ws,"session.list",params))
+            var rows=try Conversation.list(await request(ws,"session.list",params))
+            var remaining=8
+            for index in rows.indices where rows[index].opening==nil {
+                let id=rows[index].id
+                rows[index].opening=openings[id]
+                guard authority,remaining>0,rows[index].title==nil,rows[index].opening==nil else {continue}
+                remaining-=1
+                // Read only the opening rows. Never resume a conversation just to label it.
+                guard let result=try? await request(ws,"session.transcript",["session_id":id,"order":"oldest","limit":3,"inline_images":false]),
+                      let messages=result["rows"] as? [Object] else {break}
+                let first=messages.first{$0["role"] as? String=="user"}
+                rows[index].opening=Conversation.clean(first?["text"]) ?? Conversation.clean(first?["content"])
+            }
+            return rows
         } catch {close();throw error}
     }
     func resume(_ id:String) async throws -> Transcript {
@@ -212,6 +230,7 @@ enum NetworkProbe {
             guard let sid = sessionID else { throw GateError.invalid }
             var params:Object = ["session_id":sid,"text":text]
             if authority { params["submission_id"] = UUID().uuidString.lowercased() }
+            if let key=selected,openings[key]==nil,let summary=Conversation.clean(text) {openings[key]=summary}
             streaming=true
             defer {streaming=false}
             let id = try await rpc(ws,"prompt.submit",params)

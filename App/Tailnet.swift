@@ -104,7 +104,8 @@ actor Tailnet {
                 guard let ip=info.address(for:pin) else { return .message("已入网，未找到指定 VPS。请检查网络账号与访问规则。") }
                 switch ZhaoxiPing(n,ip) {
                 case 1:return .message("VPS 已响应 · 直连")
-                case 2:return .message("VPS 已响应 · 中继")
+                case 2:return .message("VPS 已响应 · DERP")
+                case 3:return .message("VPS 已响应 · Peer Relay")
                 case 0:return .message("VPS 已响应")
                 default:return .message("已入网，VPS 未响应。请稍后重新检测。")
                 }
