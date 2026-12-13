@@ -1,6 +1,6 @@
 # Ultron
 
-一个用 SwiftUI 编写的个人助理客户端，连接自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac。当前版本 0.6.0，仍处于个人测试阶段。
+一个用 SwiftUI 编写的个人助理客户端，连接自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac。当前版本 0.7.0，仍处于个人测试阶段。
 
 <img src="Preview.png" width="290" alt="Ultron 对话示例"> <img src="History.png" width="290" alt="最近对话">
 
@@ -10,8 +10,8 @@
 
 - 打开应用即可预览。输入一条待办，或以「记住」开头添加偏好。今天和记忆页只保存在内存中，退出进程即清空。
 - 配置自己的服务后，从右上角进入连接设置。系统浏览器通过 self-hosted OIDC 登录，回环回调校验 state 和 PKCE。应用使用设备钥匙串存放登录凭据。清除本机登录不会撤销服务器授权。
-- 聊天默认使用配置的公网 HTTPS 和 WSS。点击「连接 Tailscale」，在浏览器授权后回到应用。通过节点与证书验证后，点击「仅用 Tailscale 聊天」。切换时会关闭当前连接，并尝试重新附加到所选会话。
-- 私网偏好跨启动保留。令牌兑换、刷新、取票和消息经应用内 tsnet，断线不会自动降级为公网或重发消息。浏览器授权仍需访问原始 HTTPS 域名。应用不安装系统 VPN，也不能保证底层网络不受其他 VPN 影响。
+- 聊天仅通过内置 Tailscale。先在连接设置中授权 Tailscale，检测私网后使用 Authentik 登录。开始登录前会检查私网 TLS 和服务身份。旧版公网偏好不再生效。
+- 令牌兑换、刷新、取票和消息经应用内 tsnet，断线不会自动降级为公网或重发消息。浏览器授权仍需通过原始 HTTPS 域名访问 GET /auth/native/authorize、GET /auth/callback 和身份提供方。公网代理可关闭 Dashboard 和全部业务 API。应用不安装系统 VPN，也不能保证底层网络不受其他 VPN 影响。
 
 ## 对话记录与恢复
 
@@ -61,7 +61,7 @@ SIM_DEVICE=UDID ./Scripts/check-network.sh
 SIM_DEVICE=UDID ./Scripts/check-sessions.sh
 ```
 
-测试使用本地临时控制服务及两个合成节点，覆盖 PKCE、模拟授权、目标识别、探测、断线拒绝、证书不匹配、匿名拒绝、HTTPS 取票和 WebSocket 回显。会话探针使用两种协议的模拟回复，检查历史切换、流式、中断不重发、旧登录格式和 Markdown 解析。测试不访问正式 Hermes。
+测试使用本地临时控制服务及合成节点，覆盖 PKCE、模拟授权、目标识别、探测、断线拒绝、证书不匹配、匿名拒绝、三节点中继优先、私网备用、HTTPS 取票和 WebSocket 回显。会话探针使用两种协议的模拟回复，检查历史切换、流式、中断不重发、旧登录格式和 Markdown 解析。测试不访问正式 Hermes。
 
 ## 当前限制
 

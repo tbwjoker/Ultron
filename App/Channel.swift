@@ -29,10 +29,8 @@ enum ChatSocket {
     #if SESSION_TEST
     case test(Fixture)
     #endif
-    case web(URLSessionWebSocketTask)
     case tunnel(Channel,Int32)
     var running:Bool {
-        if case .web(let s)=self {return s.state == .running}
         return true
     }
     func close() {
@@ -40,7 +38,6 @@ enum ChatSocket {
         #if SESSION_TEST
         case .test:break
         #endif
-        case .web(let s):s.cancel(with:.goingAway,reason:nil)
         case .tunnel(_,let id): Task.detached {ZhaoxiEnd(id)}
         }
     }
@@ -49,7 +46,6 @@ enum ChatSocket {
         #if SESSION_TEST
         case .test(let f):try f.send(body)
         #endif
-        case .web(let s):try await s.send(.string(body))
         case .tunnel(let c,let id):_ = try await c.call("send",body:body,stream:id)
         }
     }
@@ -58,12 +54,6 @@ enum ChatSocket {
         #if SESSION_TEST
         case .test(let f):return try f.read()
         #endif
-        case .web(let s):
-            switch try await s.receive() {
-            case .string(let t):return Data(t.utf8)
-            case .data(let d):return d
-            @unknown default:throw GateError.invalid
-            }
         case .tunnel(let c,let id):return try await c.call("read",stream:id)
         }
     }

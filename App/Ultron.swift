@@ -40,8 +40,6 @@ enum SectionID:String,CaseIterable {
     @State private var status = ""
     @State private var network = false
     @Environment(\.openURL) private var openURL
-    @AppStorage("privateChat") private var privateChat=false
-    @State private var verified=false
     private var tail:Tailnet {gateway.tail}
     @State private var checking = false
     @State private var waiting = false
@@ -169,7 +167,7 @@ enum SectionID:String,CaseIterable {
             if live && phase == .active && gateway.selected != nil {
                 if busy {
                     gateway.networkChangedDuringOperation()
-                } else if privateChat && !needsSync {
+                } else if !needsSync {
                     busy=true
                     Task {
                         let usable=await gateway.stillConnected()
@@ -339,16 +337,15 @@ enum SectionID:String,CaseIterable {
                 deltas=gateway.deltaCount
                 needsSync=false
             } catch GateError.denied { status="授权失效，请在连接设置里重新登录。" }
-            catch GateError.cancelled { status="此操作需要确认，请回到 Conduit 处理。" }
+            catch GateError.cancelled { status="此操作需要确认，当前版本暂不支持审批。" }
             catch {
                 needsSync=gateway.selected != nil
                 if needsSync && !pendingSync {scheduleSync(1)}
-                status=privateChat ? "私网请求中断，未切换公网或重发。请检查连接。" : "对话中断，请先核对服务器历史。没有自动重发。" }
+                status="私网请求中断，未切换公网或重发。请检查连接。" }
         }
     }
     private func checkTail(_ browser:Bool) {
         guard !checking else {return}
-        verified=false
         started=true
         waiting=false
         checking=true
@@ -367,7 +364,6 @@ enum SectionID:String,CaseIterable {
                         do {
                             let channel=try await tail.channel()
                             let relayed=try await channel.check()
-                            verified=true
                             let path=Site.current.relayPin == nil ? text : (relayed ? "腾讯中继":"Oracle 私网备用")
                             result=path+" · Hermes TLS 已验证"
                         } catch { result=text+" · Hermes 私网验证失败" }
@@ -381,7 +377,7 @@ enum SectionID:String,CaseIterable {
             Form {
                 Section("账户") {
                     Text(Gateway.root)
-                    Text("浏览器经 Cloudflare 登录 Authentik。私网模式下，令牌交换和聊天只走 Tailscale。模型仍由服务器调用。").font(.footnote)
+                    Text("浏览器经 Cloudflare 登录 Authentik。令牌交换和聊天只走 Tailscale。模型仍由服务器调用。").font(.footnote)
                     Button(live ? "重新登录":"使用 Authentik 登录") {
                         busy=true;status=""
                         Task {
@@ -389,7 +385,7 @@ enum SectionID:String,CaseIterable {
                             do {
                                 try await gateway.login()
                                 gateway.close();lines=[];draft="";live=true;settings=false;needsSync=false;pendingSync=true
-                            } catch { status="未完成登录，请检查网络和钥匙串权限。" }
+                            } catch { status="未完成登录，请先检测 Tailscale 私网并检查钥匙串权限。" }
                         }
                     }.disabled(busy || checking || Site.current.pin.isEmpty)
                     if live {
@@ -402,35 +398,14 @@ enum SectionID:String,CaseIterable {
                     if !status.isEmpty {Text(status).font(.caption)}
                 }
                 Section("连接") {
-                    LabeledContent("聊天通道",value:privateChat ? "仅 Tailscale" : "HTTPS · 公网")
-                    if privateChat || verified {
-                        Button(privateChat ? "切换到公网 HTTPS":"仅用 Tailscale 聊天") {
-                            gateway.close()
-                            privateChat.toggle()
-                            restore()
-                            deltas=nil
-                            status=privateChat ? "已选择仅私网，断线不会切回公网。" : "已切换至公网 HTTPS。"
-                        }.disabled(busy || checking)
-                    }
+                    LabeledContent("聊天通道",value:"仅 Tailscale")
                     if let deltas { LabeledContent("上次回复的增量帧",value:String(deltas)) }
-                    Text("自动恢复上次对话。左上角打开最近对话。审批仍需在其他客户端处理。").font(.footnote)
+                    Text("自动恢复上次对话。左上角打开最近对话。暂不支持审批和推送。").font(.footnote)
                 }
                 Section("Tailscale 私网") {
-                    Text("授权后，应用将作为独立设备加入你的网络。不接管系统 VPN。验证后可在上方切换通道，下次发言沿用原会话。").font(.footnote)
+                    Text("授权后，应用将作为独立设备加入你的网络。不接管系统 VPN。请先连接私网，再使用 Authentik 登录。").font(.footnote)
                     Text(network ? result : "内置网络未就绪")
                     Button(started ? "重新检测或授权":"连接 Tailscale") {checkTail(true)}.disabled(!network || checking || busy || Site.current.pin.isEmpty)
-                    if started && !privateChat {
-                        Button("断开私网，保留授权") {
-                            waiting=false
-                            checking=true
-                            Task {
-                                result = await tail.stop() ? "已断开" : "请退出应用以断开"
-                                verified=false
-                                started=false
-                                checking=false
-                            }
-                        }.disabled(checking || busy)
-                    }
                 }
             }.formStyle(.grouped).navigationTitle("连接设置")
             .toolbar { ToolbarItem(placement:.confirmationAction) {Button("完成"){settings=false}.disabled(busy)} }

@@ -11,9 +11,7 @@ enum NetworkProbe {
 }
 @MainActor final class Gateway {
     static let root = Site.current.root
-    private let http: URLSession
     let tail: Tailnet
-    private var usePrivate:Bool { UserDefaults.standard.bool(forKey:"privateChat") }
     private var socket: ChatSocket?
     private var sessionID: String?
     private var authority = false
@@ -32,29 +30,11 @@ enum NetworkProbe {
         #if !SESSION_TEST
         selected=Vault.read()?.lastSession
         #endif
-        let c = URLSessionConfiguration.ephemeral
-        c.httpCookieStorage = nil
-        c.urlCredentialStorage = nil
-        c.urlCache = nil
-        c.timeoutIntervalForRequest = 20
-        http = URLSession(configuration:c,delegate:NoRedirect(),delegateQueue:nil)
     }
     private func post(_ path:String, _ body:[String:String], bearer:String? = nil) async throws -> Data {
-        if usePrivate {
-            let c=try await tail.channel()
-            let json=String(decoding:try JSONEncoder().encode(body),as:UTF8.self)
-            return try await c.call(path,body:json,bearer:bearer ?? "")
-        }
-        var r = URLRequest(url:URL(string:Self.root+path)!)
-        r.httpMethod = "POST"
-        r.httpBody = try JSONEncoder().encode(body)
-        r.setValue("application/json",forHTTPHeaderField:"Content-Type")
-        if let bearer { r.setValue("Bearer "+bearer,forHTTPHeaderField:"Authorization") }
-        let (b,response) = try await http.data(for:r)
-        let status = (response as? HTTPURLResponse)?.statusCode
-        if status == 401 { throw GateError.denied }
-        guard status == 200 else { throw GateError.unavailable }
-        return b
+        let c=try await tail.channel()
+        let json=String(decoding:try JSONEncoder().encode(body),as:UTF8.self)
+        return try await c.call(path,body:json,bearer:bearer ?? "")
     }
     private func store(_ data:Data) throws {
         var v = try JSONDecoder().decode(Credentials.self,from:data)
@@ -64,6 +44,8 @@ enum NetworkProbe {
         memory = v
     }
     func login() async throws {
+        let channel=try await tail.channel()
+        _ = try await channel.check()
         let login = Login()
         let verifier = PKCE.random()
         let code = try await login.authorize(verifier:verifier)
@@ -151,24 +133,10 @@ enum NetworkProbe {
         let token = (memory ?? v).access_token
         let data = try await post("/api/auth/ws-ticket",[:],bearer:token)
         guard let ticket = (try JSONSerialization.jsonObject(with:data) as? Object)?["ticket"] as? String, !ticket.isEmpty else { throw GateError.invalid }
-        let ws:ChatSocket
-        if usePrivate {
-            let c=try await tail.channel()
-            let reply=try await c.call("/api/ws",bearer:token,ticket:ticket)
-            guard let id=Int32(String(decoding:reply,as:UTF8.self)),id>0 else {throw GateError.invalid}
-            ws = .tunnel(c,id)
-        } else {
-            var url = URLComponents(string:Self.root + "/api/ws")!
-            url.scheme = "wss"
-            url.queryItems = [.init(name:"ticket",value:ticket)]
-            var req = URLRequest(url:url.url!)
-            req.setValue("Bearer "+token,forHTTPHeaderField:"Authorization")
-            let task = http.webSocketTask(with:req)
-            task.maximumMessageSize=4<<20
-            task.resume()
-            ws = .web(task)
-        }
-        return ws
+        let c=try await tail.channel()
+        let reply=try await c.call("/api/ws",bearer:token,ticket:ticket)
+        guard let id=Int32(String(decoding:reply,as:UTF8.self)),id>0 else {throw GateError.invalid}
+        return .tunnel(c,id)
     }
     private func open() async throws -> ChatSocket {
         if let socket,socket.running {return socket}
