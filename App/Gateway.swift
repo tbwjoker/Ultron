@@ -91,10 +91,35 @@ enum NetworkProbe {
         return Vault.remove()
     }
     private var streaming=false
-    func interruptStream() {
-        if streaming {close()}
+    private var grace:Task<Void,Never>?
+    func networkChangedDuringOperation() {
+        guard streaming, grace == nil else {return}
+        grace=Task { [weak self] in
+            do {try await Task.sleep(for:.seconds(5))} catch {return}
+            guard !Task.isCancelled,let self,self.streaming else {return}
+            self.close()
+        }
+    }
+    private func clearGrace() {
+        grace?.cancel()
+        grace=nil
+    }
+    // Only called when no other operation owns the WebSocket reader.
+    func stillConnected() async -> Bool {
+        guard !streaming,!running,sessionID != nil,let ws=socket,ws.running else {return false}
+        #if !SESSION_TEST
+        guard let v=memory ?? Vault.read(),v.expires_at > Date().timeIntervalSince1970+60 else {return false}
+        #endif
+        timeout(2)
+        defer {deadline?.cancel()}
+        do {
+            let params:Object=authority ? ["scope":"stored","limit":1,"picker":true] : ["limit":1]
+            _=try Conversation.list(await request(ws,"session.list",params))
+            return socket != nil
+        } catch {close();return false}
     }
     func close() {
+        clearGrace()
         deadline?.cancel()
         socket?.close()
         socket = nil
@@ -232,7 +257,7 @@ enum NetworkProbe {
             if authority { params["submission_id"] = UUID().uuidString.lowercased() }
             if let key=selected,openings[key]==nil,let summary=Conversation.clean(text) {openings[key]=summary}
             streaming=true
-            defer {streaming=false}
+            defer {clearGrace();streaming=false}
             let id = try await rpc(ws,"prompt.submit",params)
             var answer = ""
             while true {
@@ -244,6 +269,7 @@ enum NetworkProbe {
                 switch e["type"] as? String {
                 case "message.delta":
                     guard !fragment.isEmpty else { continue }
+                    clearGrace()
                     deltaCount += 1
                     answer += fragment
                     update(answer)

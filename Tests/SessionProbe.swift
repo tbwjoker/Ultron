@@ -5,9 +5,12 @@ final class Fixture {
     var queue=[Object]()
     var sent=[String]()
     var drop=false
+    var broken=false
+    var opens=0
     let canonical:Bool
     init(_ canonical:Bool){self.canonical=canonical}
     func open()->ChatSocket {
+        opens+=1
         queue=[["params":["type":"gateway.ready","payload":["session_authority":canonical]]]]
         return .test(self)
     }
@@ -20,6 +23,7 @@ final class Fixture {
         var result:Object=[:]
         switch method {
         case "session.list":
+            if broken {throw GateError.unavailable}
             precondition(!canonical || params["scope"] as? String=="stored")
             result=["sessions":[["id":"stored1","title":"未命名对话","message_count":6,"started_at":86400.0],["id":"hidden","hidden":true],["id":"stored1"]]]
         case "session.transcript":
@@ -64,9 +68,15 @@ final class Fixture {
             var output=""
             try await g.turn("你好"){output=$0}
             precondition(g.deltaCount==2 && output=="收到")
-            g.close()
+            let alive=await g.stillConnected()
+            precondition(alive && f.opens==1 && f.sent.last=="session.list")
+            f.broken=true
+            let offline=await g.stillConnected()
+            precondition(!offline)
+            f.broken=false
             precondition(g.selected=="stored1")
             let snapshot=try await g.resume(g.selected!)
+            precondition(f.opens==2)
             precondition(snapshot.lines.map(\.text)==["你好","收到"])
             f.drop=true
             do {try await g.turn("续聊"){_ in};fatalError("expected dropped connection")} catch GateError.unavailable {}
@@ -76,7 +86,7 @@ final class Fixture {
             precondition(g.selected=="stored1" && f.sent.filter{$0=="prompt.submit"}.count==2 && f.sent.filter{$0=="session.create"}.count==1)
             try g.newChat()
             precondition(g.selected==nil)
-            print("PASS list, restore, stream, disconnect without resubmission, missing history, new chat. canonical =",canonical)
+            print("PASS live socket reuse, broken socket recovery, list, restore, stream, disconnect without resubmission, missing history, new chat. canonical =",canonical)
         }
         let rows=try Conversation.list(["sessions":[["id":"111abc","title":""],["id":"222def","preview":"你好"],["id":"333ghi","title":"周末旅行","preview":"海边散步"]]])
         precondition(Set(rows.map(\.label)).count==3 && rows[2].matches("海边") && rows[2].detail=="海边散步")

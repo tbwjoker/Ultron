@@ -167,8 +167,16 @@ enum SectionID:String,CaseIterable {
         }
         .onChange(of:paths.revision) { _,_ in
             if live && phase == .active && gateway.selected != nil {
-                if busy {pendingSync=true;gateway.interruptStream()}
-                else {restore()}
+                if busy {
+                    gateway.networkChangedDuringOperation()
+                } else if privateChat && !needsSync {
+                    busy=true
+                    Task {
+                        let usable=await gateway.stillConnected()
+                        if !usable {pendingSync=true}
+                        finishOperation()
+                    }
+                } else {restore()}
             }
         }
         .sheet(isPresented:$settings) { preferences }
