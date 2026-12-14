@@ -234,7 +234,6 @@ struct HistoryPicker: View {
                 if isDrawer {
                     VStack(spacing: 0) {
                         drawerHeader
-                        drawerSearchBar
                         channelList(model)
                     }
                     .background(palette.drawerPlane.ignoresSafeArea())
@@ -324,57 +323,10 @@ struct HistoryPicker: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.85)))
             }
             Spacer(minLength: 8)
-            Button {
-                Haptics.tap()
-                createChannel()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 14.5, weight: .medium))
-                    .foregroundStyle(palette.ink)
-                    .floatingCircleSurface(palette, size: 34)
-            }
-            .buttonStyle(PressScaleStyle(scale: 0.92))
-            .accessibilityLabel("新建频道")
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 10)
-    }
-
-    private var drawerSearchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 13.5, weight: .regular))
-                .foregroundStyle(palette.tertiaryInk)
-            TextField("搜索频道", text: $query)
-                .textFieldStyle(.plain)
-                .font(.subheadline)
-                .foregroundStyle(palette.ink)
-                #if os(iOS)
-                .submitLabel(.search)
-                #endif
-            if !query.isEmpty {
-                Button {
-                    Haptics.soft()
-                    query = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundStyle(palette.tertiaryInk)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("清除搜索")
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(palette.hairline, lineWidth: 0.6)
-        )
-        .padding(.horizontal, 16)
-        .padding(.bottom, 6)
     }
 
     // MARK: - Row Backgrounds
@@ -845,7 +797,7 @@ struct HistoryPicker: View {
                         editChannel(item)
                     }
                 } label: {
-                    Label("自定义 #\(menuDisplayName(for: item, profile: profile))", systemImage: "square.and.pencil")
+                    Label("自定义 #\(menuDisplayName(for: item, profile: profile))", systemImage: "paintpalette")
                 }
 
                 Button {
@@ -1005,10 +957,19 @@ private struct ProjectChannelRow: View {
                     useBubbleWash: isCurrent
                 )
 
-                Text(verbatim: titleText)
-                    .font(.subheadline.weight((isCurrent || isUnread) ? .semibold : .medium))
-                    .foregroundStyle(profile == nil && !isCurrent ? palette.secondaryInk : palette.ink)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: titleText)
+                        .font(.subheadline.weight((isCurrent || isUnread) ? .semibold : .medium))
+                        .foregroundStyle(profile == nil && !isCurrent ? palette.secondaryInk : palette.ink)
+                        .lineLimit(1)
+                    if let note = profile?.note.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !note.isEmpty {
+                        Text(note)
+                            .font(.caption2)
+                            .foregroundStyle(palette.tertiaryInk)
+                            .lineLimit(1)
+                    }
+                }
 
                 Spacer(minLength: 8)
 

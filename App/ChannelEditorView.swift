@@ -32,6 +32,7 @@ struct ChannelEditorView: View {
     @State private var selectedTemplateID: String? = nil
     @State private var pickerExpanded: Bool
     @State private var hasAppliedInitialFocus = false
+    @State private var isSaving = false
     #if os(iOS)
     @State private var sheetDetent: PresentationDetent
     #endif
@@ -238,12 +239,19 @@ struct ChannelEditorView: View {
                     .foregroundStyle(palette.secondaryInk)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(confirmTitle) {
+                    Button {
                         commitSave()
+                    } label: {
+                        if isSaving {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text(confirmTitle)
+                        }
                     }
                     .fontWeight(.semibold)
                     .foregroundStyle(canSave ? Color.vermilion : palette.tertiaryInk)
-                    .disabled(!canSave)
+                    .disabled(!canSave || isSaving)
                 }
             }
         }
@@ -475,7 +483,7 @@ struct ChannelEditorView: View {
                 }
 
                 LazyVGrid(columns: iconColumns, spacing: 6) {
-                    ForEach(ChannelIconCatalog.all, id: \.self) { symbol in
+                    ForEach((ChannelIconCatalog.all + ["target"]), id: \.self) { symbol in
                         let isSelected = symbol == icon
                         Button {
                             Haptics.soft()
@@ -902,7 +910,8 @@ struct ChannelEditorView: View {
     }
 
     private func commitSave() {
-        guard canSave else { return }
+        guard canSave, !isSaving else { return }
+        isSaving = true
         let pendingRule = newRuleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalRules = pendingRule.isEmpty
             ? ChannelProfile.sanitizeRules(channelRules)
