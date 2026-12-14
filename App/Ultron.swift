@@ -837,6 +837,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var isSubmittingServerRequestID: String?
     @State private var snoozedServerRequestIDs: Set<String> = []
     @State private var clarifyDrafts: [String: ClarifyDraftState] = [:]
+    @State private var clarifyReviews: [String: ClarifyAnswerSummary] = [:]
+    @State private var submittedClarifySummaries: [ClarifyAnswerSummary] = []
+    @State private var clarifySummaryAnchors: [String: UUID] = [:]
     @State private var recentlySnoozedClarifyID: String? = nil
     @State private var clarifySnoozeUndoTask: Task<Void, Never>?
     @State private var pendingArchiveConversation: Conversation?
@@ -1223,10 +1226,25 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             return false
         }
         if case .clarify(let clarify) = request,
-           snoozedServerRequestIDs.contains(clarify.id) {
+           (snoozedServerRequestIDs.contains(clarify.id) || clarify.questions.count > 1) {
             return false
         }
         return true
+    }
+
+    private var inlineClarifyRequest: ClarifyRequest? {
+        guard let request = frontServerRequest,
+              case .clarify(let clarify) = request,
+              clarify.questions.count > 1,
+              !snoozedServerRequestIDs.contains(clarify.id) else { return nil }
+        return clarify
+    }
+
+    private var activeClarifyReview: ClarifyAnswerSummary? {
+        guard let request = inlineClarifyRequest,
+              let review = clarifyReviews[request.id],
+              review.request == request else { return nil }
+        return review
     }
 
     private func resolvedTaskSessionID(for task: UltronTask) -> String? {
@@ -1348,6 +1366,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var composerActionState: ComposerActionState {
+        if let review = activeClarifyReview {
+            return isSubmittingServerRequestID == nil && pendingServerRequests.contains(where: { $0.id == review.id })
+                ? .ready : .empty
+        }
         if isSending {
             return trimmed.isEmpty ? .sending : .queueReady
         }
@@ -2966,6 +2988,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                     lastLineID: lastLineID,
                                     lastUserLineID: lastUserLineID
                                 )
+                                ForEach(submittedClarifySummaries.filter {
+                                    $0.request.sessionID == activeSessionID && clarifySummaryAnchors[$0.id] == line.id
+                                }) { summary in
+                                    ClarifyAnswerSummaryCard(summary: summary, palette: palette)
+                                }
                                 if line.id == lastLineID {
                                     Text("Ultron 是 AI，可能会出错。")
                                         .font(.caption2)
@@ -2975,6 +3002,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             }
                             .id(line.id)
                             .transition(messageRowTransition(mine: line.mine))
+                        }
+
+                        ForEach(submittedClarifySummaries.filter { summary in
+                            summary.request.sessionID == activeSessionID
+                                && !lines.contains(where: { $0.id == clarifySummaryAnchors[summary.id] })
+                        }) { summary in
+                            ClarifyAnswerSummaryCard(summary: summary, palette: palette)
+                        }
+                        if let clarify = inlineClarifyRequest {
+                            inlineChatClarifyCard(clarify)
+                                .id("inline-clarify-\(clarify.id)")
                         }
 
                         if isSending && (lines.last?.mine == true) {
@@ -3079,6 +3117,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         hasUnreadBelowBottom = true
                         unreadBelowBottomCount = max(1, unreadBelowBottomCount + 1)
                     }
+                }
+            }
+            .onChange(of: inlineClarifyRequest?.id) { _, id in
+                if id != nil, scrollBox.pinnedToBottom {
+                    scrollToBottom(scroll, animated: true)
                 }
             }
             .onChange(of: lines.last?.text) { _, _ in
@@ -5329,8 +5372,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 .transition(scrollButtonTransition)
                             }
 
-                            serverRequestCard(request)
-                                .id(request.id)
+                            if inlineClarifyRequest == nil {
+                                serverRequestCard(request)
+                                    .id(request.id)
+                            }
                         }
                         .padding(.horizontal, ClarifyCardMetrics.horizontalOuterPadding)
                         .animation(
@@ -6257,6 +6302,50 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         )
     }
 
+    @ViewBuilder
+    private func inlineChatClarifyCard(_ clarify: ClarifyRequest) -> some View {
+        if let review = activeClarifyReview {
+            ClarifyAnswerSummaryCard(
+                summary: review,
+                palette: palette,
+                isSubmitting: isSubmittingServerRequestID == clarify.id,
+                onEdit: { editClarifyReview(clarify.id) }
+            )
+        } else {
+            ClarifyRequestCard(
+                request: clarify,
+                palette: palette,
+                accentColor: activeChannelTint.foreground(for: theme),
+                presentationStyle: .inlineThread,
+                isSubmitting: isSubmittingServerRequestID == clarify.id,
+                draft: clarifyDraftBinding(for: clarify.id),
+                onSubmit: { answers in
+                    typing = false
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        clarifyReviews[clarify.id] = ClarifyAnswerSummary(request: clarify, answers: answers)
+                    }
+                    scrollToBottomFromOverlay()
+                }
+            )
+            HStack {
+                Button("跳过") { handleClarify(clarify, answers: nil) }
+                Spacer()
+                Button("暂时隐藏") { snoozeClarifyRequest(clarify) }
+            }
+            .font(.caption)
+            .foregroundStyle(palette.secondaryInk)
+            .buttonStyle(.plain)
+            .disabled(isSubmittingServerRequestID != nil)
+        }
+    }
+
+    private func editClarifyReview(_ id: String) {
+        guard isSubmittingServerRequestID == nil else { return }
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            clarifyReviews.removeValue(forKey: id)
+        }
+    }
+
     private func clarifyQuestionPreview(for clarify: ClarifyRequest) -> String {
         guard let raw = clarify.questions.first?.question else { return "" }
         return raw
@@ -6273,12 +6362,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         clearClarifySnoozeUndoTimer()
         snoozedServerRequestIDs.removeAll()
         clarifyDrafts.removeAll()
+        clarifyReviews.removeAll()
         recentlySnoozedClarifyID = nil
     }
 
     private func clearClarifyTransientState(for requestID: String) {
         snoozedServerRequestIDs.remove(requestID)
         clarifyDrafts.removeValue(forKey: requestID)
+        clarifyReviews.removeValue(forKey: requestID)
         if recentlySnoozedClarifyID == requestID {
             clearClarifySnoozeUndoTimer()
             recentlySnoozedClarifyID = nil
@@ -6472,8 +6563,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     /// `answers` 为 nil 表示跳过这次追问。
     private func handleClarify(_ clarify: ClarifyRequest, answers: [String: String?]?) {
         guard isSubmittingServerRequestID == nil else { return }
+        let summaryAnchor = lines.last?.id
         let finish = {
             UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                if clarify.questions.count > 1, let answers,
+                   !submittedClarifySummaries.contains(where: { $0.id == clarify.id }) {
+                    submittedClarifySummaries.append(ClarifyAnswerSummary(request: clarify, answers: answers))
+                    clarifySummaryAnchors[clarify.id] = summaryAnchor
+                }
                 pendingServerRequests.removeAll { $0.id == clarify.id }
                 clearClarifyTransientState(for: clarify.id)
             }
@@ -7254,9 +7351,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let fieldLeadingInset: CGFloat = holdingChatMic ? 0 : 2
 
         return AdaptiveComposerContainer(
-            text: holdingChatMic ? "" : draft,
+            text: holdingChatMic ? "" : (activeClarifyReview?.prefillText ?? draft),
             sessionIdentity: currentDraftKey,
-            hasLeading: !holdingChatMic,
+            hasLeading: !holdingChatMic && activeClarifyReview == nil,
             leadingReserveWidth: 36,
             trailingTypingReserveWidth: UltronDockMetrics.composerActionSize,
             cornerRadiusSingle: UltronDockMetrics.composerCornerRadius,
@@ -7269,7 +7366,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             inlineFieldLeadingInset: fieldLeadingInset,
             appliesGlassShell: true,
             leading: {
-                composerQuickMenu
+                if activeClarifyReview == nil { composerQuickMenu }
             },
             field: {
                 if holdingChatMic {
@@ -7290,6 +7387,29 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         VoiceLiveElapsedLeaf(engine: voiceEngine, palette: palette)
                     }
                     .padding(.leading, 8)
+                    .padding(.vertical, 6)
+                } else if let review = activeClarifyReview {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("此回复由提问卡片整理，请在发送前核对。")
+                            .font(.caption2)
+                            .foregroundStyle(palette.tertiaryInk)
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(verbatim: review.prefillText)
+                                .font(.subheadline)
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button { editClarifyReview(review.id) } label: {
+                                Image(systemName: "pencil")
+                                    .frame(width: 32, height: 32)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(palette.secondaryInk)
+                            .disabled(isSubmittingServerRequestID != nil)
+                            .help("修改回答")
+                            .accessibilityLabel("修改回答")
+                        }
+                    }
                     .padding(.vertical, 6)
                 } else {
                     TextField(
@@ -7313,7 +7433,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             },
             trailing: {
                     HStack(spacing: 6) {
-                        if !holdingChatMic && composerActionState != .sending {
+                        if !holdingChatMic && composerActionState != .sending && activeClarifyReview == nil {
                         Button {
                             startVoiceCapture(eveningUnload: false, target: .chat)
                         } label: {
@@ -7357,7 +7477,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } else {
                     Button(action: handlePrimaryComposerAction) {
                         ZStack {
-                            if composerActionState == .sending {
+                            if let review = activeClarifyReview, isSubmittingServerRequestID == review.id {
+                                ProgressView().controlSize(.small).tint(palette.composerActionForeground)
+                            } else if composerActionState == .sending {
                                 Image(systemName: "stop.fill")
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(Color.white)
@@ -7489,6 +7611,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var sendButtonBackground: Color {
+        if activeClarifyReview != nil { return palette.composerActionFill }
         switch composerActionState {
         case .sending: return Color.vermilion.opacity(0.88)
         case .needsSync: return Color.amberWarm
@@ -11185,6 +11308,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func handlePrimaryComposerAction() {
+        if let review = activeClarifyReview {
+            handleClarify(review.request, answers: review.answers)
+            return
+        }
         switch composerActionState {
         case .voice:
             startVoiceCapture(eveningUnload: false)
@@ -16232,7 +16359,7 @@ private struct UltronSheetCornerModifier: ViewModifier {
 
 // MARK: - Compact Wrapping Flow Layout for Follow-Up & Starter Chips
 
-private struct FlowChipLayout: Layout {
+struct FlowChipLayout: Layout {
     var horizontalSpacing: CGFloat = 8
     var verticalSpacing: CGFloat = 8
 

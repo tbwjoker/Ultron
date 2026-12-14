@@ -97,6 +97,20 @@ struct ClarifyDraftState: Equatable, Sendable {
                 expandedCustomInputQIDs.remove(question.qid)
             }
         }
+        if Self.isOtherChoice(option) {
+            let selected = question.multiSelect
+                ? (multiSelections[question.qid] ?? []).contains(option)
+                : singleSelections[question.qid] == option
+            if selected {
+                expandedCustomInputQIDs.insert(question.qid)
+            } else {
+                clearAndCollapseCustomInput(for: question.qid)
+            }
+        }
+    }
+
+    static func isOtherChoice(_ option: String) -> Bool {
+        ["其他", "其它", "other"].contains(option.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
     /// 更新指定题目的自由输入内容（单选输入非空文本时自动清空单选 Radio）
@@ -107,7 +121,9 @@ struct ClarifyDraftState: Equatable, Sendable {
             customInputs[question.qid] = text
             if !question.multiSelect,
                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                singleSelections.removeValue(forKey: question.qid)
+                if !Self.isOtherChoice(singleSelections[question.qid] ?? "") {
+                    singleSelections.removeValue(forKey: question.qid)
+                }
             }
         }
     }
@@ -140,11 +156,11 @@ struct ClarifyDraftState: Equatable, Sendable {
             let selected = multiSelections[question.qid] ?? []
             var ordered: [String] = []
             if let choices = question.choices {
-                for c in choices where selected.contains(c) {
+            for c in choices where selected.contains(c) && (custom.isEmpty || !Self.isOtherChoice(c)) {
                     ordered.append(c)
                 }
             }
-            for s in selected where !ordered.contains(s) {
+            for s in selected where !ordered.contains(s) && (custom.isEmpty || !Self.isOtherChoice(s)) {
                 ordered.append(s)
             }
             if !custom.isEmpty && !ordered.contains(custom) {
@@ -182,6 +198,68 @@ struct ClarifyDraftState: Equatable, Sendable {
             }
         }
         return false
+    }
+}
+
+/// 审核与只读摘要共用同一份结构化答案，不将展示文本反向解析成协议字段。
+struct ClarifyAnswerSummary: Identifiable, Equatable {
+    let request: ClarifyRequest
+    let answers: [String: String?]
+
+    var id: String { request.id }
+
+    func answerText(for question: ClarifyQuestion) -> String {
+        guard let value = answers[question.qid] ?? nil else { return "已跳过" }
+        if question.multiSelect,
+           let values = try? JSONDecoder().decode([String].self, from: Data(value.utf8)) {
+            return values.joined(separator: "、")
+        }
+        return value
+    }
+
+    var prefillText: String {
+        request.questions.map { "\($0.question)\n\(answerText(for: $0))" }
+            .joined(separator: "\n\n")
+    }
+}
+
+struct ClarifyAnswerSummaryCard: View {
+    let summary: ClarifyAnswerSummary
+    let palette: UltronPalette
+    var isSubmitting = false
+    var onEdit: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(summary.request.questions) { question in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: question.question)
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryInk)
+                    Text(verbatim: summary.answerText(for: question))
+                        .font(.subheadline)
+                        .foregroundStyle(palette.ink)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            if let onEdit {
+                Button(action: onEdit) {
+                    Label("修改回答", systemImage: "pencil")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(palette.secondaryInk)
+                .disabled(isSubmitting)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .opacity(isSubmitting ? 0.35 : 1)
+        .padding(16)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(palette.hairline, lineWidth: 0.75)
+        }
     }
 }
 

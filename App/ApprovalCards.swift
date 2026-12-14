@@ -476,11 +476,13 @@ private struct ClarifyRequestCardContent: View {
         let cardShape = RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
 
         VStack(alignment: .leading, spacing: 13) {
-            headerSection
-
-            if !request.questions.isEmpty {
-                questionsContainer
+            VStack(alignment: .leading, spacing: 13) {
+                headerSection
+                if !request.questions.isEmpty {
+                    questionsContainer
+                }
             }
+            .opacity(isSubmitting ? 0.35 : 1)
 
             confirmButton
         }
@@ -576,7 +578,6 @@ private struct ClarifyRequestCardContent: View {
         .padding(.trailing, -6)
         .padding(.top, -5)
         .disabled(isSubmitting)
-        .opacity(isSubmitting ? 0.35 : 1)
         .accessibilityLabel(onDismissTemporarily != nil ? "暂时隐藏提问卡片" : "取消补充说明")
     }
 
@@ -648,14 +649,30 @@ private struct ClarifyRequestCardContent: View {
 
         return VStack(alignment: .leading, spacing: showCustomInput ? 8 : 4) {
             if !choices.isEmpty {
-                VStack(alignment: .leading, spacing: presentationStyle == .inlineThread ? 0 : 2) {
-                    ForEach(Array(choices.enumerated()), id: \.offset) { offset, option in
-                        if presentationStyle == .inlineThread && offset > 0 {
-                            Rectangle()
-                                .fill(palette.hairline.opacity(0.75))
-                                .frame(height: 0.5)
+                if !isSingleQuestion {
+                    if choices.contains(where: { $0.count > 12 || $0.contains("\n") }) {
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                            ForEach(Array(choices.enumerated()), id: \.offset) { _, option in
+                                compactChoice(option, for: question, isGrid: true)
+                            }
                         }
-                        choiceOptionRow(option, for: question)
+                    } else {
+                        FlowChipLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                            ForEach(Array(choices.enumerated()), id: \.offset) { _, option in
+                                compactChoice(option, for: question, isGrid: false)
+                            }
+                        }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: presentationStyle == .inlineThread ? 0 : 2) {
+                        ForEach(Array(choices.enumerated()), id: \.offset) { offset, option in
+                            if presentationStyle == .inlineThread && offset > 0 {
+                                Rectangle()
+                                    .fill(palette.hairline.opacity(0.75))
+                                    .frame(height: 0.5)
+                            }
+                            choiceOptionRow(option, for: question)
+                        }
                     }
                 }
             }
@@ -667,10 +684,42 @@ private struct ClarifyRequestCardContent: View {
                             ? .opacity
                             : .opacity.combined(with: .move(edge: .top))
                     )
-            } else {
+            } else if !choices.contains(where: ClarifyDraftState.isOtherChoice) {
                 expandCustomInputTrigger(for: question)
             }
         }
+    }
+
+    private func compactChoice(_ option: String, for question: ClarifyQuestion, isGrid: Bool) -> some View {
+        let selected = question.multiSelect
+            ? (draft.multiSelections[question.qid] ?? []).contains(option)
+            : draft.singleSelections[question.qid] == option
+        return Button {
+            toggleChoice(option, for: question)
+            if ClarifyDraftState.isOtherChoice(option), draft.isCustomInputVisible(for: question) {
+                pendingFocusQuestionID = question.qid
+            }
+        } label: {
+            Text(verbatim: option)
+                .font(.subheadline.weight(selected ? .medium : .regular))
+                .foregroundStyle(palette.ink)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12)
+                .padding(.vertical, isGrid ? 12 : 9)
+                .frame(maxWidth: isGrid ? .infinity : nil, minHeight: 40, alignment: .leading)
+                .background(
+                    selected ? accentColor.opacity(palette.isDark ? 0.22 : 0.10) : palette.surface,
+                    in: RoundedRectangle(cornerRadius: isGrid ? 8 : 20)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: isGrid ? 8 : 20)
+                        .strokeBorder(selected ? accentColor.opacity(0.65) : palette.hairline, lineWidth: 1)
+                }
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.98))
+        .disabled(isSubmitting)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func choiceOptionRow(_ option: String, for question: ClarifyQuestion) -> some View {
@@ -705,7 +754,6 @@ private struct ClarifyRequestCardContent: View {
         }
         .buttonStyle(ClarifyOptionRowButtonStyle(palette: palette))
         .disabled(isSubmitting)
-        .opacity(isSubmitting ? 0.65 : 1)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityHint(
             question.multiSelect
@@ -739,7 +787,6 @@ private struct ClarifyRequestCardContent: View {
         }
         .buttonStyle(.plain)
         .disabled(isSubmitting)
-        .opacity(isSubmitting ? 0.45 : 1)
         .accessibilityLabel(question.multiSelect ? "展开其他补充输入框" : "展开其他回答输入框")
     }
 
@@ -829,7 +876,7 @@ private struct ClarifyRequestCardContent: View {
                         .environment(\.colorScheme, palette.isDark ? .light : .dark)
                         #endif
                 } else {
-                    Text("确认")
+                    Text(isSingleQuestion ? "确认" : "提交")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(isActiveStyle ? palette.composerActionForeground : palette.tertiaryInk)
                 }
