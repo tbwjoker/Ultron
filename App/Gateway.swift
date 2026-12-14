@@ -1139,6 +1139,7 @@ import CryptoKit
             try Task.checkCancellation()
             if reuseUnattached, case GateError.unavailable = error {
                 recordDiagnostic("resume.retry")
+                timeout(35)
                 do {return try await attach(open(),stored:id)}
                 catch {
                     close()
@@ -1178,6 +1179,7 @@ import CryptoKit
             } catch GateError.unavailable where reusedUnattached {
                 recordDiagnostic("turn.attach_retry")
                 close()
+                timeout(Self.turnTimeoutSeconds)
                 ws = try await open()
                 _ = try await attach(ws, stored: selected)
             }
