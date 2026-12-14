@@ -797,6 +797,95 @@ import CryptoKit
             }
         } catch {close();throw error}
     }
+
+    // MARK: - Scheduled Routines & Inbox (`cron.manage`, `inbox.list`, `inbox.read`)
+
+    private func performRoutineRPC<T>(
+        _ method: String,
+        _ params: Object,
+        parse: (Object) throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        guard !streaming, !running else { throw RoutineError.busy }
+        timeout(30)
+        defer { deadline?.cancel() }
+        do {
+            let ws = try await open()
+            let result = try await request(ws, method, params)
+            return try parse(result)
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    func listRoutines() async throws -> [RoutineJob] {
+        try await performRoutineRPC(
+            "cron.manage",
+            ["action": "list", "include_disabled": true],
+            parse: RoutineJob.parseList
+        )
+    }
+
+    func pauseRoutine(_ jobID: String) async throws {
+        try await performRoutineRPC(
+            "cron.manage",
+            ["action": "pause", "name": jobID],
+            parse: RoutineJob.ensureSuccess
+        )
+    }
+
+    func resumeRoutine(_ jobID: String) async throws {
+        try await performRoutineRPC(
+            "cron.manage",
+            ["action": "resume", "name": jobID],
+            parse: RoutineJob.ensureSuccess
+        )
+    }
+
+    func removeRoutine(_ jobID: String) async throws {
+        try await performRoutineRPC(
+            "cron.manage",
+            ["action": "remove", "name": jobID],
+            parse: RoutineJob.ensureSuccess
+        )
+    }
+
+    func addRoutine(
+        name: String,
+        schedule: String,
+        prompt: String,
+        deliver: String = "inbox"
+    ) async throws -> RoutineAddResult {
+        try await performRoutineRPC(
+            "cron.manage",
+            [
+                "action": "add",
+                "name": name,
+                "schedule": schedule,
+                "prompt": prompt,
+                "deliver": deliver
+            ],
+            parse: RoutineAddResult.parse
+        )
+    }
+
+    func listRoutineInbox() async throws -> RoutineInboxList {
+        try await performRoutineRPC(
+            "inbox.list",
+            [:],
+            parse: RoutineInboxList.parse
+        )
+    }
+
+    func markRoutineInboxRead(_ sessionID: String, read: Bool = true) async throws {
+        try await performRoutineRPC(
+            "inbox.read",
+            ["session_id": sessionID, "read": read],
+            parse: RoutineJob.ensureSuccess
+        )
+    }
+
     private func negotiateCapabilities(_ ws: ChatSocket) async throws {
         let id = try await rpc(ws, "client.capabilities", ["server_requests": true])
         while true {

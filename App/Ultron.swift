@@ -657,11 +657,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 @main struct UltronApp: App {
     @AppStorage(UltronSettingsKeys.appearance) private var appearanceMode = "system"
 
-    #if os(iOS)
     init() {
+        #if os(iOS)
         SafeAreaRepair.install()
+        #endif
+        RoutineNotificationDelegate.install()
     }
-    #endif
 
     private var preferredColorSchemeOverride: ColorScheme? {
         #if DEBUG
@@ -759,6 +760,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @StateObject private var taskStore: TaskStore
     @StateObject private var documentStore: DocumentStore
     @StateObject private var lifeRhythm: LifeRhythmStore
+    @StateObject private var routineStore: RoutineStore
+    @State private var routineTask: Task<Void, Never>?
     @State private var voiceEngineBox: VoiceEngineBox
     @State private var voiceCaptureState: VoiceCaptureEngine.CaptureState = .idle
     @StateObject private var snapshotCache: SnapshotCache
@@ -874,7 +877,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let inMemory = scene != nil
         let initialTab: MainTab = {
             switch scene {
-            case .v11TodayHealth, .v12TodayPanoramic, .v12TodayNoWatch, .v15DuetTasks, .v15CalmEmpty, .v200DuetTasks, .v210TasksBranchDoc, .v220DuetTasks:
+            case .v11TodayHealth, .v12TodayPanoramic, .v12TodayNoWatch, .v15DuetTasks, .v15CalmEmpty, .v200DuetTasks, .v210TasksBranchDoc, .v220DuetTasks, .routines:
                 return .today
             case .v11MemoryTab, .v15DotChronicle, .v200CloudMemory, .v220DuetNotes:
                 return .memory
@@ -898,6 +901,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         _taskStore = StateObject(wrappedValue: TaskStore(inMemory: inMemory))
         _documentStore = StateObject(wrappedValue: DocumentStore(inMemory: inMemory))
         _lifeRhythm = StateObject(wrappedValue: LifeRhythmStore(inMemory: inMemory))
+        _routineStore = StateObject(wrappedValue: RoutineStore(inMemory: inMemory))
         _voiceEngineBox = State(initialValue: VoiceEngineBox(inMemory: inMemory))
         _snapshotCache = StateObject(wrappedValue: SnapshotCache(inMemory: inMemory))
     }
@@ -1056,7 +1060,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         case .chat:
             return channels.hasAnyUnread || !queuedPrompts.isEmpty
         case .today:
-            return selectedTab != .today && (taskStore.hasPendingBadge || overdueRemindersCount > 0)
+            return selectedTab != .today && (taskStore.hasPendingBadge || overdueRemindersCount > 0 || routineStore.hasUnreadInbox)
         case .memory:
             return pendingMemoryCandidate != nil
         }
@@ -1132,7 +1136,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var gatewayBusy: Bool {
-        isSending || syncState.isSyncing || historyLoading || trashLoading || authBusy || probing
+        isSending || syncState.isSyncing || historyLoading || trashLoading || authBusy || probing || routineStore.isPending
     }
 
     private var isVoiceActive: Bool {
@@ -1144,7 +1148,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var canSendNow: Bool {
-        !trimmed.isEmpty && !isSending && !probing && !syncState.isForegroundSyncing && !requiresExplicitSyncBeforeSend && pendingServerRequests.isEmpty
+        !trimmed.isEmpty && !isSending && !probing && !syncState.isForegroundSyncing && !requiresExplicitSyncBeforeSend && pendingServerRequests.isEmpty && !routineStore.isPending
     }
 
     private var composerActionState: ComposerActionState {
@@ -1675,6 +1679,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             if live && (needsSync || silentRetryPending || pendingRestoreSessionID != nil) {
                 restore(pendingRestoreSessionID ?? silentRetrySessionID)
             }
+            if live {
+                refreshRoutines()
+            }
             Task(priority: .utility) {
                 await contextBridge.refreshAllStatuses()
                 if contextBridge.hasAnyAuthorization {
@@ -1696,6 +1703,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
             queueDrainTask?.cancel()
             cancelSilentHistoryPrewarm()
+            routineTask?.cancel()
+            routineTask = nil
             needsSync = activeSessionID != nil
             if !isSending {
                 clearPendingServerRequests()
@@ -2551,7 +2560,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             zoomNamespace: documentZoomNS,
             onReminderCompletedToast: { item in
                 handleReminderCompletedWithUndo(item)
-            }
+            },
+            routineStore: routineStore,
+            onCreateRoutine: createRoutineFromTasks,
+            onToggleRoutinePause: toggleRoutinePauseFromTasks,
+            onDeleteRoutine: deleteRoutineFromTasks,
+            onOpenRoutineInboxItem: openRoutineInboxItemFromTasks
         )
         .overlay(alignment: .bottom) {
             todayBottomOverlay(
@@ -2679,6 +2693,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         if tab == .today && !isPreviewMode {
             lifeRhythm.reloadFromStorage()
+            if live {
+                refreshRoutines()
+            }
             Task(priority: .utility) {
                 await contextBridge.refreshAllStatuses()
                 if contextBridge.hasAnyAuthorization {
@@ -7025,6 +7042,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 // Quietly pre-warm history so the channel drawer is ready on first swipe.
                 loadHistory(silent: !history.isEmpty)
             }
+            refreshRoutines()
         }
         lifeRhythm.reloadFromStorage()
         recordNightActiveAnchorIfNeeded(label: "夜间打开 Ultron")
@@ -7248,6 +7266,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             taskStore.seedPreview([])
             documentStore.seedPreviewDocuments([])
             lifeRhythm.seedPreview(schedule: SleepSchedule(), signals: [], focusName: nil)
+            routineStore.seedPreview(jobs: [], inbox: [])
             voiceEngine.seedPreview(listening: false, transcript: "", audioLevel: 0, elapsedSeconds: 0)
             voiceCaptureState = .idle
             cloudSync.seedPreview(status: .synced(Date()), revision: 4)
@@ -8007,6 +8026,33 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 currentSessionDate = Date()
                 isSending = true
                 syncState = .idle
+            case .routines:
+                let chatLines = PreviewScene.sampleV220DuetChatLines
+                selectedTab = .today
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV220History
+                channels.seedPreview(PreviewScene.sampleV220Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV220Tasks)
+                documentStore.seedPreviewDocuments(PreviewScene.sampleV220Documents(for: chatLines))
+                routineStore.seedPreview(
+                    jobs: PreviewScene.sampleRoutineJobs,
+                    inbox: PreviewScene.sampleRoutineInbox
+                )
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    health: .authorized,
+                    notification: .authorized,
+                    contacts: .authorized,
+                    location: .authorized,
+                    snapshot: PreviewScene.sampleV15TodayPulseSnapshot
+                )
+                cloudSync.seedPreview(status: .synced(Date()), revision: 6)
+                previewSessionID = PreviewScene.primarySessionID
+                lines = []
+                currentTitle = nil
+                syncState = .idle
             }
             backfillLineTimestamps()
             if cachedFollowUpChips.isEmpty {
@@ -8291,7 +8337,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if historyLoading && historyIsSilent {
             cancelSilentHistoryPrewarm()
         }
-        guard !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else {
+        guard !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading && !routineStore.isPending else {
             if let revisionContext {
                 clearRevisionIfMatching(token: revisionContext.token)
             }
@@ -9865,7 +9911,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     ) -> Bool {
         let preservesDraft = (revisionContext != nil)
         let raw = (overrideText ?? trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty && !isSending && pendingServerRequests.isEmpty && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else {
+        guard !raw.isEmpty && !isSending && pendingServerRequests.isEmpty && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading && !routineStore.isPending else {
             if let revisionContext {
                 clearRevisionIfMatching(token: revisionContext.token)
             }
@@ -10643,7 +10689,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func restore(_ choice: String? = nil, attempt: Int = 0) {
         guard !isPreviewMode else { return }
         guard live, let id = choice ?? pendingRestoreSessionID ?? gateway.selected else { return }
-        guard !isSending && !probing && !(historyLoading && !historyIsSilent) && !trashLoading else {
+        guard !isSending && !probing && !(historyLoading && !historyIsSilent) && !trashLoading && !routineStore.isPending else {
             pendingSync = true
             if let choice { pendingChoice = choice }
             return
@@ -10925,6 +10971,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         } else if pendingTrashReload && phase == .active && !gatewayBusy {
             pendingTrashReload = false
             loadTrash()
+        } else if !isPreviewMode && live && phase == .active && !needsSync && queuedPrompts.isEmpty && pendingServerRequests.isEmpty && !gatewayBusy {
+            refreshRoutines()
         }
     }
 
@@ -10941,6 +10989,158 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         } else if pendingTrashReload && phase == .active && !gatewayBusy {
             pendingTrashReload = false
             loadTrash()
+        } else if !isPreviewMode && live && phase == .active && selectedTab == .today && !gatewayBusy {
+            refreshRoutines()
+        }
+    }
+
+    // MARK: - Scheduled Routines & Inbox Operations (Single-Socket Serialized)
+
+    private func refreshRoutines() {
+        guard !isPreviewMode,
+              live,
+              !gatewayBusy,
+              pendingServerRequests.isEmpty,
+              cleanupHistoryTask == nil else {
+            return
+        }
+        routineTask?.cancel()
+        routineTask = Task {
+            defer {
+                routineTask = nil
+                finishRoutineOperation()
+            }
+            guard !Task.isCancelled, !gatewayBusy, pendingServerRequests.isEmpty else { return }
+            await routineStore.refresh(using: gateway)
+        }
+    }
+
+    private func finishRoutineOperation() {
+        if pendingSync && phase == .active && !gatewayBusy {
+            pendingSync = false
+            let next = pendingChoice
+            pendingChoice = nil
+            restore(next)
+        } else if pendingTrashReload && phase == .active && !gatewayBusy {
+            pendingTrashReload = false
+            loadTrash()
+        }
+    }
+
+    private func createRoutineFromTasks(
+        prompt: String,
+        date: Date,
+        repeatKind: RoutineRepeatKind
+    ) async -> String? {
+        #if DEBUG
+        if isPreviewMode {
+            let error = await routineStore.addRoutine(
+                prompt: prompt,
+                date: date,
+                repeatKind: repeatKind,
+                using: gateway
+            )
+            if error == nil {
+                showToast("已新建定时任务")
+            }
+            return error
+        }
+        #endif
+        guard live else {
+            return "请先连接 Hermes 后再新建定时任务"
+        }
+        guard !gatewayBusy, pendingServerRequests.isEmpty, cleanupHistoryTask == nil else {
+            return RoutineError.busy.localizedDescription
+        }
+        defer { finishRoutineOperation() }
+        let error = await routineStore.addRoutine(
+            prompt: prompt,
+            date: date,
+            repeatKind: repeatKind,
+            using: gateway
+        )
+        if error == nil {
+            showToast("已新建定时任务")
+        }
+        return error
+    }
+
+    private func toggleRoutinePauseFromTasks(_ job: RoutineJob) {
+        #if DEBUG
+        if isPreviewMode {
+            Task {
+                _ = await routineStore.togglePause(job, using: gateway)
+                showToast(job.isPaused ? "已继续定时任务" : "已暂停定时任务")
+            }
+            return
+        }
+        #endif
+        guard live else {
+            showToast("请先连接 Hermes", icon: "wifi.slash", iconColor: .amberWarm)
+            return
+        }
+        guard !gatewayBusy, pendingServerRequests.isEmpty, cleanupHistoryTask == nil else {
+            showToast(RoutineError.busy.localizedDescription, icon: "clock", iconColor: .amberWarm)
+            return
+        }
+        Task {
+            defer { finishRoutineOperation() }
+            if let error = await routineStore.togglePause(job, using: gateway) {
+                showToast(error, icon: "exclamationmark.circle", iconColor: .amberWarm, duration: 3.0)
+            } else {
+                showToast(job.isPaused ? "已继续定时任务" : "已暂停定时任务")
+            }
+        }
+    }
+
+    private func deleteRoutineFromTasks(_ job: RoutineJob) {
+        #if DEBUG
+        if isPreviewMode {
+            Task {
+                _ = await routineStore.remove(job, using: gateway)
+                showToast("已删除定时任务")
+            }
+            return
+        }
+        #endif
+        guard live else {
+            showToast("请先连接 Hermes", icon: "wifi.slash", iconColor: .amberWarm)
+            return
+        }
+        guard !gatewayBusy, pendingServerRequests.isEmpty, cleanupHistoryTask == nil else {
+            showToast(RoutineError.busy.localizedDescription, icon: "clock", iconColor: .amberWarm)
+            return
+        }
+        Task {
+            defer { finishRoutineOperation() }
+            if let error = await routineStore.remove(job, using: gateway) {
+                showToast(error, icon: "exclamationmark.circle", iconColor: .amberWarm, duration: 3.0)
+            } else {
+                showToast("已删除定时任务")
+            }
+        }
+    }
+
+    private func openRoutineInboxItemFromTasks(_ item: RoutineInboxItem) {
+        #if DEBUG
+        if isPreviewMode {
+            routineStore.markInboxReadLocally(item.sessionID)
+            jumpToSessionFromTasks(item.sessionID)
+            return
+        }
+        #endif
+        guard live else {
+            jumpToSessionFromTasks(item.sessionID)
+            return
+        }
+        guard !gatewayBusy, pendingServerRequests.isEmpty, cleanupHistoryTask == nil else {
+            showToast(RoutineError.busy.localizedDescription, icon: "clock", iconColor: .amberWarm)
+            return
+        }
+        Task {
+            await routineStore.markInboxRead(sessionID: item.sessionID, using: gateway)
+            finishRoutineOperation()
+            jumpToSessionFromTasks(item.sessionID)
         }
     }
 
@@ -10954,7 +11154,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             historyError = ""
             return
         }
-        guard !gatewayBusy else { return }
+        let routineRefresh = routineTask
+        guard !gatewayBusy || (routineRefresh != nil && !isSending && !syncState.isSyncing
+            && !historyLoading && !trashLoading && !authBusy && !probing) else { return }
 
         historyTaskGeneration += 1
         let gen = historyTaskGeneration
@@ -10983,6 +11185,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
             guard !Task.isCancelled && gen == historyTaskGeneration else { return }
             await awaitCleanupPredecessor(predecessor)
+            await routineRefresh?.value
             guard !Task.isCancelled && gen == historyTaskGeneration else { return }
             do {
                 let rows = try await gateway.list(archived: false)
@@ -12143,6 +12346,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     lastSeenSessionCount.removeAll()
                     channels.clearAllUnread()
                     snapshotCache.purgeAll()
+                    routineTask?.cancel()
+                    routineTask = nil
+                    routineStore.reset()
                 }
                 live = true
                 documentStore.switchNamespace(nextNamespace)
@@ -12247,6 +12453,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             snapshotCache.purgeAll()
             documentStore.resetForLogout()
             cloudSync.reset()
+            routineTask?.cancel()
+            routineTask = nil
+            routineStore.reset()
             needsSync = false
             pendingSync = false
             silentRetryPending = false

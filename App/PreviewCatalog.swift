@@ -52,6 +52,7 @@ enum PreviewScene: String {
     case v220DuetWorkspace = "v220-duet-workspace"
     case approvalCard = "approval-card"
     case clarifyCard = "clarify-card"
+    case routines
 
     static var current: PreviewScene? {
         let args = ProcessInfo.processInfo.arguments
@@ -1712,6 +1713,64 @@ enum PreviewScene: String {
                 pinned: false,
                 createdAt: now.addingTimeInterval(-6 * 3600),
                 updatedAt: now.addingTimeInterval(-2 * 3600)
+            )
+        ]
+    }
+
+    // MARK: - Routines Preview Fixtures (Strictly In-Memory)
+
+    static var sampleRoutineJobs: [RoutineJob] {
+        let cal = Calendar.current
+        let now = Date()
+        let startOfToday = cal.startOfDay(for: now)
+        let startOfTomorrow = cal.date(byAdding: .day, value: 1, to: startOfToday)
+            ?? startOfToday.addingTimeInterval(86_400)
+        let tomorrowNine = cal.date(bySettingHour: 9, minute: 0, second: 0, of: startOfTomorrow)
+            ?? startOfTomorrow.addingTimeInterval(9 * 3600)
+
+        return [
+            RoutineJob(
+                id: "preview-routine-daily-brief",
+                name: "每日早间简报与重点日程汇总",
+                promptPreview: "汇总今天的重要日程、待办提醒与天气变化，用三条要点提醒我",
+                schedule: "0 9 * * *",
+                repeatLabel: "每天",
+                deliver: "inbox",
+                nextRunAt: tomorrowNine,
+                lastRunAt: now.addingTimeInterval(-18 * 60),
+                lastStatus: "ok",
+                enabled: true,
+                state: "active",
+                pausedAt: nil
+            ),
+            RoutineJob(
+                id: "preview-routine-weekly-review",
+                name: "每周五项目进展周报整理",
+                promptPreview: "整理本周各频道的关键决策、已完成任务与下周需要跟进的事项",
+                schedule: "30 17 * * 5",
+                repeatLabel: "重复",
+                deliver: "inbox",
+                nextRunAt: nil,
+                lastRunAt: now.addingTimeInterval(-5 * 86_400),
+                lastStatus: "ok",
+                enabled: false,
+                state: "paused",
+                pausedAt: now.addingTimeInterval(-86_400)
+            )
+        ]
+    }
+
+    static var sampleRoutineInbox: [RoutineInboxItem] {
+        let now = Date()
+        return [
+            RoutineInboxItem(
+                sessionID: primarySessionID,
+                jobID: "preview-routine-daily-brief",
+                jobName: "每日早间简报与重点日程汇总",
+                deliveredAt: now.addingTimeInterval(-18 * 60),
+                preview: "今天上午 10:00 有项目例会，建议 09:30 前完成材料核对；下午 14:00–16:30 为完整专注时段，适合推进核心方案。",
+                unread: true,
+                running: false
             )
         ]
     }

@@ -861,6 +861,8 @@ struct LocalDataBridgeView: View {
     @State private var requestingContacts = false
     @State private var requestingLocation = false
     @State private var requestingNotifications = false
+    @State private var schedulingTestNotification = false
+    @State private var testNotificationStatus: String? = nil
     @State private var showShortcutsGuide: Bool
 
     init(
@@ -1257,18 +1259,18 @@ struct LocalDataBridgeView: View {
                     .textCase(nil)
             }
 
-            // Section 5: System Notification & APNs Readiness
+            // Section 5: Local Notifications
             Section {
                 notificationBridgeRow
                     .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
                     .listRowBackground(palette.surface)
             } header: {
-                Text("系统通知与推送准备")
+                Text("本机通知")
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(palette.secondaryInk)
                     .textCase(nil)
             } footer: {
-                Text("本机通知权限用于夜间轻提醒与未来远端静默唤醒；远端 APNs 接入后采用零正文私网唤醒设计。")
+                Text("当前仅支持本机通知，没有远程推送。App 被划掉后只有定时任务的到点提醒，任务执行结果的内容需要打开 App 后再拉取。")
                     .font(.footnote)
                     .foregroundStyle(palette.tertiaryInk)
             }
@@ -1812,7 +1814,7 @@ struct LocalDataBridgeView: View {
         )
     }
 
-    // MARK: - Notification / APNs Readiness Row
+    // MARK: - Local Notification Row
 
     private var notificationBridgeRow: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1827,7 +1829,7 @@ struct LocalDataBridgeView: View {
                     )
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("消息推送（APNs）")
+                    Text("本机通知")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(palette.ink)
                     statusBadge(for: bridge.notificationAccess, authorizedText: "本机已就绪")
@@ -1843,6 +1845,67 @@ struct LocalDataBridgeView: View {
                 .foregroundStyle(palette.secondaryInk)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if bridge.notificationAccess != .unavailable && bridge.notificationAccess != .restricted {
+                HStack(spacing: 10) {
+                    Button {
+                        triggerTestNotification()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if schedulingTestNotification {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Image(systemName: "bell.and.waves.left.and.right")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            Text("15 秒后发测试通知")
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundStyle(palette.ink)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6.5)
+                        .background(palette.surfaceSoft, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(palette.hairline, lineWidth: 0.65)
+                        )
+                    }
+                    .buttonStyle(PressScaleStyle(scale: 0.96))
+                    .disabled(schedulingTestNotification)
+
+                    if let status = testNotificationStatus {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(
+                                status == "已安排，现在可以划掉 App" ? Color.jade : Color.amberWarm
+                            )
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    private func triggerTestNotification() {
+        guard !schedulingTestNotification else { return }
+        Haptics.tap()
+        if bridge.inMemory {
+            testNotificationStatus = "已安排，现在可以划掉 App"
+            return
+        }
+        schedulingTestNotification = true
+        testNotificationStatus = nil
+        Task {
+            await bridge.requestNotificationAccess()
+            if bridge.notificationAccess == .authorized {
+                let ok = await RoutineNotificationScheduler.scheduleTestNotification()
+                testNotificationStatus = ok ? "已安排，现在可以划掉 App" : "未能安排测试通知，请稍后重试"
+            } else {
+                testNotificationStatus = "未获得通知权限，请在系统设置中开启"
+            }
+            schedulingTestNotification = false
         }
     }
 
@@ -1919,9 +1982,9 @@ struct LocalDataBridgeView: View {
     private var notificationExplanation: String {
         switch bridge.notificationAccess {
         case .authorized:
-            return "本机通知权限已就绪，可用于夜间温和轻提醒及未来服务端 APNs 零正文私网唤醒。"
+            return "只有本机通知，没有远程推送。App 被划掉后定时任务到点仍会提醒，但执行结果的内容需要打开 App 后再拉取。"
         case .notDetermined:
-            return "可提前申请本机通知权限；开启后支持每晚最多 1 次的温和休息轻提醒，及未来 APNs 零正文私网唤醒。"
+            return "只有本机通知，没有远程推送。开启后可在定时任务到点与夜间休息时弹出提醒；App 被划掉后只有到点提醒，结果内容要打开才拉取。"
         case .denied:
             return "当前未允许系统通知，可在系统设置中随时重新开启。"
         case .restricted:
@@ -2130,6 +2193,7 @@ struct TodayHubView: View {
     @ObservedObject private var observedTasks: TaskStore
     @ObservedObject private var observedChannels: ChannelStore
     @ObservedObject private var observedDocuments: DocumentStore
+    @ObservedObject private var observedRoutines: RoutineStore
     private let history: [Conversation]
     private let onDispatchTaskToUltron: ((UltronTask) -> Void)?
     private let onJumpToSession: ((String) -> Void)?
@@ -2138,10 +2202,15 @@ struct TodayHubView: View {
     private let onTaskCompletedToast: ((UltronTask) -> Void)?
     private let zoomNamespace: Namespace.ID?
     private let onReminderCompletedToast: ((ReminderDigest) -> Void)?
+    private let onCreateRoutine: ((_ prompt: String, _ date: Date, _ repeatKind: RoutineRepeatKind) async -> String?)?
+    private let onToggleRoutinePause: ((RoutineJob) -> Void)?
+    private let onDeleteRoutine: ((RoutineJob) -> Void)?
+    private let onOpenRoutineInboxItem: ((RoutineInboxItem) -> Void)?
 
     private static let fallbackTaskStore = TaskStore(inMemory: true)
     private static let fallbackChannelStore = ChannelStore(inMemory: true)
     private static let fallbackDocumentStore = DocumentStore(inMemory: true)
+    private static let fallbackRoutineStore = RoutineStore(inMemory: true)
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -2155,11 +2224,14 @@ struct TodayHubView: View {
 
     @State private var isReviewExpanded = true
     @State private var isActiveExpanded = true
+    @State private var isRoutinesExpanded = true
     @State private var isResolvedExpanded = false
     @State private var showAllReminders = false
 
     @State private var selectedTaskForDetail: UltronTask? = nil
     @State private var selectedReminderForDetail: ReminderDigest? = nil
+    @State private var showNewRoutineSheet = false
+    @State private var routinePendingDelete: RoutineJob? = nil
 
     @State private var localUndoToast: LocalUndoToast? = nil
     @State private var localToastDismissTask: Task<Void, Never>? = nil
@@ -2354,7 +2426,12 @@ struct TodayHubView: View {
         onOpenDocument: ((UltronDocument, String?) -> Void)? = nil,
         onTaskCompletedToast: ((UltronTask) -> Void)? = nil,
         zoomNamespace: Namespace.ID? = nil,
-        onReminderCompletedToast: ((ReminderDigest) -> Void)? = nil
+        onReminderCompletedToast: ((ReminderDigest) -> Void)? = nil,
+        routineStore: RoutineStore? = nil,
+        onCreateRoutine: ((_ prompt: String, _ date: Date, _ repeatKind: RoutineRepeatKind) async -> String?)? = nil,
+        onToggleRoutinePause: ((RoutineJob) -> Void)? = nil,
+        onDeleteRoutine: ((RoutineJob) -> Void)? = nil,
+        onOpenRoutineInboxItem: ((RoutineInboxItem) -> Void)? = nil
     ) {
         self.bridge = bridge
         self.memory = memory
@@ -2370,6 +2447,7 @@ struct TodayHubView: View {
         self._observedTasks = ObservedObject(wrappedValue: taskStore ?? Self.fallbackTaskStore)
         self._observedChannels = ObservedObject(wrappedValue: channels ?? Self.fallbackChannelStore)
         self._observedDocuments = ObservedObject(wrappedValue: documentStore ?? Self.fallbackDocumentStore)
+        self._observedRoutines = ObservedObject(wrappedValue: routineStore ?? Self.fallbackRoutineStore)
         self.history = history
         self.onDispatchTaskToUltron = onDispatchTaskToUltron
         self.onJumpToSession = onJumpToSession
@@ -2378,6 +2456,10 @@ struct TodayHubView: View {
         self.onTaskCompletedToast = onTaskCompletedToast
         self.zoomNamespace = zoomNamespace
         self.onReminderCompletedToast = onReminderCompletedToast
+        self.onCreateRoutine = onCreateRoutine
+        self.onToggleRoutinePause = onToggleRoutinePause
+        self.onDeleteRoutine = onDeleteRoutine
+        self.onOpenRoutineInboxItem = onOpenRoutineInboxItem
         _ = previewExpandPulseDetail
     }
 
@@ -2525,11 +2607,14 @@ struct TodayHubView: View {
         let buckets = filteredTaskBuckets
         let appleReminders = filteredAppleReminders
         let docsByTaskID = derivedCache.documentsByTaskID(store: observedDocuments)
+        let routineUnreadInbox = filteredRoutineInbox
+        let routineJobs = filteredRoutineJobs
+        let hasRoutineItems = !routineUnreadInbox.isEmpty || !routineJobs.isEmpty
         let hasReviewItems = !buckets.review.isEmpty
         let hasActiveItems = !buckets.important.isEmpty || !appleReminders.isEmpty
         let hasResolvedItems = !buckets.resolved.isEmpty
         let hasOpenItems = hasReviewItems || hasActiveItems
-        let showEmptyState = !hasOpenItems && (trimmedSearchQuery.isEmpty || !hasResolvedItems)
+        let showEmptyState = !hasOpenItems && !hasRoutineItems && (trimmedSearchQuery.isEmpty || !hasResolvedItems)
 
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 20) {
@@ -2560,7 +2645,7 @@ struct TodayHubView: View {
                         }
                     }
 
-                    if hasActiveItems || hasResolvedItems {
+                    if hasActiveItems {
                         Rectangle()
                             .fill(palette.hairline)
                             .frame(height: 0.5)
@@ -2587,9 +2672,24 @@ struct TodayHubView: View {
                     calmEmptyStateView
                 }
 
+                if hasReviewItems || hasActiveItems || showEmptyState {
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(height: 0.5)
+                }
+
+                scheduledRoutinesSection(
+                    unreadInbox: routineUnreadInbox,
+                    jobs: routineJobs
+                )
+
                 if hasResolvedItems {
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(height: 0.5)
+
                     resolvedTasksSection(buckets.resolved)
-                        .padding(.top, hasOpenItems ? 8 : 4)
+                        .padding(.top, 2)
                 }
 
                 if let toast = localUndoToast {
@@ -2614,8 +2714,12 @@ struct TodayHubView: View {
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: selectedChannelID)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isReviewExpanded)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isActiveExpanded)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isRoutinesExpanded)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isResolvedExpanded)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: observedTasks.tasks)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: observedRoutines.jobs)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: observedRoutines.inbox)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: observedRoutines.errorMessage)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: observedDocuments.documents)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: bridge.snapshot)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: localUndoToast?.id)
@@ -2687,6 +2791,34 @@ struct TodayHubView: View {
                     completeReminder(reminder)
                 }
             )
+        }
+        .sheet(isPresented: $showNewRoutineSheet) {
+            NewRoutineSheet { prompt, date, repeatKind in
+                if let onCreateRoutine {
+                    return await onCreateRoutine(prompt, date, repeatKind)
+                }
+                return "请先连接 Hermes 后再新建定时任务"
+            }
+        }
+        .alert(
+            "删除定时任务？",
+            isPresented: Binding(
+                get: { routinePendingDelete != nil },
+                set: { if !$0 { routinePendingDelete = nil } }
+            ),
+            presenting: routinePendingDelete
+        ) { job in
+            Button("取消", role: .cancel) {
+                routinePendingDelete = nil
+            }
+            Button("删除", role: .destructive) {
+                let target = job
+                routinePendingDelete = nil
+                Haptics.warning()
+                onDeleteRoutine?(target)
+            }
+        } message: { _ in
+            Text("该任务不会再运行，此操作无法撤销。")
         }
     }
 
@@ -3281,6 +3413,284 @@ struct TodayHubView: View {
                 }
             }
         }
+    }
+
+    // MARK: - 3.5 Scheduled Routines & Unread Inbox Section ("已计划 · N")
+
+    private var filteredRoutineInbox: [RoutineInboxItem] {
+        let unread = observedRoutines.unreadInboxItems
+        guard !trimmedSearchQuery.isEmpty else { return unread }
+        return unread.filter {
+            $0.jobName.localizedCaseInsensitiveContains(trimmedSearchQuery)
+                || $0.preview.localizedCaseInsensitiveContains(trimmedSearchQuery)
+        }
+    }
+
+    private var filteredRoutineJobs: [RoutineJob] {
+        let jobs = observedRoutines.jobs
+        guard !trimmedSearchQuery.isEmpty else { return jobs }
+        return jobs.filter {
+            $0.displayName.localizedCaseInsensitiveContains(trimmedSearchQuery)
+                || $0.promptPreview.localizedCaseInsensitiveContains(trimmedSearchQuery)
+                || $0.schedule.localizedCaseInsensitiveContains(trimmedSearchQuery)
+        }
+    }
+
+    private func scheduledRoutinesSection(
+        unreadInbox: [RoutineInboxItem],
+        jobs: [RoutineJob]
+    ) -> some View {
+        let totalCount = jobs.count + unreadInbox.count
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Button {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        isRoutinesExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if !unreadInbox.isEmpty {
+                            Circle()
+                                .fill(Color.vermilion)
+                                .frame(width: 6, height: 6)
+                        }
+                        Text("已计划 · \(totalCount)")
+                            .font(.system(size: 14, weight: unreadInbox.isEmpty ? .regular : .semibold).monospacedDigit())
+                            .foregroundStyle(palette.secondaryInk)
+                            .contentTransition(.numericText(value: Double(totalCount)))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(palette.secondaryInk.opacity(0.85))
+                            .rotationEffect(.degrees(isRoutinesExpanded ? 0 : -90))
+                        if observedRoutines.isLoading {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    openNewRoutineSheet()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("新建")
+                            .font(.system(size: 13.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.vermilion)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4.5)
+                    .background(palette.vermilionWash, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.95))
+                .accessibilityLabel("新建定时任务")
+            }
+
+            if let error = observedRoutines.errorMessage, !error.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.amberWarm)
+                        .padding(.top, 1.5)
+                    Text(verbatim: error)
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryInk)
+                        .lineSpacing(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        observedRoutines.errorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.tertiaryInk)
+                            .padding(4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭错误提示")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(palette.amberWash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .transition(.opacity)
+            }
+
+            if isRoutinesExpanded {
+                if unreadInbox.isEmpty && jobs.isEmpty {
+                    Text(
+                        trimmedSearchQuery.isEmpty
+                            ? "暂无定时任务，点右侧「新建」让 Ultron 按时提醒或自动汇总。"
+                            : "未找到与「\(trimmedSearchQuery)」相关的定时任务"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(palette.tertiaryInk)
+                    .lineSpacing(2.5)
+                    .padding(.vertical, 2)
+                    .transition(.opacity)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        ForEach(unreadInbox) { item in
+                            routineInboxRow(item)
+                        }
+
+                        ForEach(jobs) { job in
+                            routineJobRow(job)
+                        }
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+        }
+    }
+
+    private func openNewRoutineSheet() {
+        Haptics.tap()
+        if !bridge.inMemory {
+            Task {
+                await bridge.requestNotificationAccess()
+            }
+        }
+        showNewRoutineSheet = true
+    }
+
+    private func routineInboxRow(_ item: RoutineInboxItem) -> some View {
+        let previewText = item.preview.isEmpty
+            ? (item.running ? "正在执行定时任务…" : "定时任务已完成，打开查看结果")
+            : item.preview
+
+        return Button {
+            Haptics.tap()
+            if let onOpenRoutineInboxItem {
+                onOpenRoutineInboxItem(item)
+            } else {
+                onJumpToSession?(item.sessionID)
+            }
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(Color.vermilion)
+                        .frame(width: 8, height: 8)
+                }
+                .frame(width: 22, height: 22)
+                .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 3.5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(verbatim: item.jobName)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 6)
+
+                        if let delivered = item.deliveredAt {
+                            Text(Self.formatTaskRelativeTime(delivered))
+                                .font(.system(size: 13).monospacedDigit())
+                                .foregroundStyle(palette.tertiaryInk)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Text(verbatim: previewText)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(palette.secondaryInk)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .lineSpacing(2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.tertiaryInk)
+                    .padding(.top, 5)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("未读定时任务结果：\(item.jobName)")
+    }
+
+    private func routineJobRow(_ job: RoutineJob) -> some View {
+        let isJobPending = observedRoutines.pendingJobIDs.contains(job.id)
+        let subtitle = job.subtitleLabel()
+
+        return Menu {
+            Button {
+                Haptics.soft()
+                onToggleRoutinePause?(job)
+            } label: {
+                Label(
+                    job.isPaused ? "继续" : "暂停",
+                    systemImage: job.isPaused ? "play.circle" : "pause.circle"
+                )
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                Haptics.warning()
+                routinePendingDelete = job
+            } label: {
+                Label("删除…", systemImage: "trash")
+            }
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: job.isPaused ? "pause.circle" : "clock")
+                    .font(.system(size: 18, weight: .regular))
+                    .foregroundStyle(job.isPaused ? palette.tertiaryInk : palette.secondaryInk)
+                    .frame(width: 22, height: 22)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 3.5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(verbatim: job.displayName)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(job.isPaused ? palette.secondaryInk : palette.ink)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        Spacer(minLength: 6)
+
+                        if isJobPending {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else if let repeatBadge = job.repeatBadge {
+                            Text(verbatim: repeatBadge)
+                                .font(.system(size: 13))
+                                .foregroundStyle(palette.tertiaryInk)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Text(verbatim: subtitle)
+                        .font(.system(size: 13.5).monospacedDigit())
+                        .foregroundStyle(job.isPaused ? Color.amberWarm : palette.tertiaryInk)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .contentShape(Rectangle())
+            .opacity(isJobPending ? 0.65 : 1.0)
+        }
+        #if os(macOS)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        #else
+        .buttonStyle(.plain)
+        #endif
+        .disabled(isJobPending)
+        .accessibilityLabel("\(job.displayName)，\(subtitle)")
     }
 
     // MARK: - 4. 1:1 Duet 历史 · N > Section
@@ -5497,6 +5907,225 @@ struct MemoryHubView: View {
             return "昨天"
         }
         return chronicleMonthDayFormatter.string(from: date)
+    }
+}
+
+private struct NewRoutineSheet: View {
+    let onSubmit: (_ prompt: String, _ date: Date, _ repeatKind: RoutineRepeatKind) async -> String?
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var prompt: String = ""
+    @State private var scheduledDate: Date = NewRoutineSheet.defaultInitialDate()
+    @State private var repeatKind: RoutineRepeatKind = .once
+    @State private var isSubmitting = false
+    @State private var errorText: String? = nil
+    @FocusState private var promptFocused: Bool
+
+    private var palette: UltronPalette { UltronPalette(scheme: scheme) }
+
+    private var trimmedPrompt: String {
+        prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSubmit: Bool {
+        !trimmedPrompt.isEmpty && !isSubmitting
+    }
+
+    private static func defaultInitialDate() -> Date {
+        let cal = Calendar.current
+        let now = Date()
+        if let nextHour = cal.date(byAdding: .hour, value: 1, to: now) {
+            let comps = cal.dateComponents([.year, .month, .day, .hour], from: nextHour)
+            if let rounded = cal.date(from: comps), rounded > now {
+                return rounded
+            }
+        }
+        return now.addingTimeInterval(3600)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    promptCard
+                    repeatAndTimeCard
+
+                    if let errorText, !errorText.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.amberWarm)
+                                .padding(.top, 1.5)
+                            Text(verbatim: errorText)
+                                .font(.footnote)
+                                .foregroundStyle(palette.ink)
+                                .lineSpacing(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(13)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(palette.amberWash, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .ultronScrollEdgeSoft(.vertical)
+            .background(palette.paper.ignoresSafeArea())
+            .navigationTitle("新建定时任务")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        Haptics.tap()
+                        dismiss()
+                    }
+                    .foregroundStyle(palette.secondaryInk)
+                    .disabled(isSubmitting)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        commit()
+                    } label: {
+                        if isSubmitting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("确定")
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .foregroundStyle(canSubmit ? Color.vermilion : palette.tertiaryInk)
+                    .disabled(!canSubmit)
+                }
+            }
+            .interactiveDismissDisabled(isSubmitting)
+        }
+        .tint(Color.vermilion)
+        .presentationDragIndicator(.visible)
+        .modifier(CapabilitiesSheetModifier())
+    }
+
+    private var promptCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("内容")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.secondaryInk)
+
+                TextField("例如：每天早上汇总今日日程和重点待办", text: $prompt, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.body)
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(3...7)
+                    .focused($promptFocused)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(
+                        promptFocused ? palette.focusBorder : palette.hairline,
+                        lineWidth: promptFocused ? 1.1 : 0.65
+                    )
+            )
+
+            if !trimmedPrompt.isEmpty {
+                Text("任务名称：\(RoutineJob.derivedName(from: trimmedPrompt))")
+                    .font(.caption)
+                    .foregroundStyle(palette.tertiaryInk)
+                    .padding(.horizontal, 6)
+            } else {
+                Text("必填，任务名称自动取内容前 20 个字。")
+                    .font(.caption)
+                    .foregroundStyle(palette.tertiaryInk)
+                    .padding(.horizontal, 6)
+            }
+        }
+        .animation(
+            UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion),
+            value: promptFocused
+        )
+    }
+
+    private var repeatAndTimeCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("重复")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.secondaryInk)
+
+                Picker("重复", selection: $repeatKind) {
+                    ForEach(RoutineRepeatKind.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+            }
+
+            Rectangle()
+                .fill(palette.hairline)
+                .frame(height: 0.6)
+
+            if repeatKind == .once {
+                DatePicker(
+                    "时间",
+                    selection: $scheduledDate,
+                    in: Date()...,
+                    displayedComponents: [.date, .hourAndMinute]
+                )
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(palette.ink)
+                .environment(\.locale, Locale(identifier: "zh_Hans_CN"))
+            } else {
+                DatePicker(
+                    "时间",
+                    selection: $scheduledDate,
+                    displayedComponents: .hourAndMinute
+                )
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(palette.ink)
+                .environment(\.locale, Locale(identifier: "zh_Hans_CN"))
+            }
+        }
+        .padding(16)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 0.65)
+        )
+    }
+
+    private func commit() {
+        guard canSubmit else { return }
+        Haptics.tap()
+        promptFocused = false
+        isSubmitting = true
+        errorText = nil
+        let capturedPrompt = trimmedPrompt
+        let capturedDate = scheduledDate
+        let capturedRepeat = repeatKind
+
+        Task { @MainActor in
+            let failure = await onSubmit(capturedPrompt, capturedDate, capturedRepeat)
+            isSubmitting = false
+            if let failure {
+                Haptics.warning()
+                errorText = failure
+            } else {
+                Haptics.success()
+                dismiss()
+            }
+        }
     }
 }
 

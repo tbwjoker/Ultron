@@ -36,6 +36,11 @@ final class Fixture {
     var promptsOnResume:[Object]?=nil
     var onClientReply:((Object)->Void)?=nil
     var promptReplies=[(String,Object)]()
+    var routineCalls=[(String,Object)]()
+    var routineError:String?=nil
+    var cronJobsResponse:[Object]?=nil
+    var cronAddResponse:Object?=nil
+    var inboxListResponse:Object?=nil
     let canonical:Bool
     init(_ canonical:Bool){self.canonical=canonical}
     func enqueue(_ frame:Object) {
@@ -148,6 +153,36 @@ final class Fixture {
                 enqueue(["method":"event","params":["session_id":sid,"type":"message."+kind,"payload":["text":text]]])
             }
             return
+        case "cron.manage":
+            routineCalls.append((method,params))
+            if let err=routineError {
+                result=["success":false,"error":err]
+                break
+            }
+            switch params["action"] as? String {
+            case "list":
+                result=["success":true,"jobs":cronJobsResponse ?? [Object]()]
+            case "pause","resume","remove":
+                result=["success":true]
+            case "add":
+                result=cronAddResponse ?? ["success":true,"job_id":"job-added-1","next_run_at":"2026-12-15T09:00:00+08:00"]
+            default:
+                fatalError("unexpected cron.manage action")
+            }
+        case "inbox.list":
+            routineCalls.append((method,params))
+            if let err=routineError {
+                result=["success":false,"error":err]
+                break
+            }
+            result=inboxListResponse ?? ["items":[Object](),"unread_count":0]
+        case "inbox.read":
+            routineCalls.append((method,params))
+            if let err=routineError {
+                result=["success":false,"error":err]
+                break
+            }
+            result=["success":true]
         default: fatalError("unexpected method")
         }
         enqueue(["id":id,"result":result])
@@ -668,6 +703,142 @@ final class Fixture {
         precondition(waiting.openRequests.map(\.id) == ["p9"] && promptResumeGW.hasPendingServerRequests)
         promptResumeGW.close()
         print("PASS authority approval/clarify events answered by respond RPC, resume prompts")
+
+        // 4h. 定时任务与收件箱 RPC：验证 cron.manage (list/pause/resume/remove/add)、inbox.list/read 参数、解析与错误抛出
+        do {
+            let gw = Gateway()
+            let fix = Fixture(true)
+            gw.fixture = fix.open
+            fix.cronJobsResponse = [
+                [
+                    "job_id": "job-1",
+                    "name": "早间简报",
+                    "prompt_preview": "汇总今天日程",
+                    "schedule": "0 9 * * *",
+                    "repeat": "daily",
+                    "deliver": "inbox",
+                    "next_run_at": "2026-12-15T09:00:00.250+08:00",
+                    "last_run_at": "2026-12-14T09:00:00+08:00",
+                    "last_status": "ok",
+                    "enabled": true,
+                    "state": "active",
+                    "paused_at": NSNull()
+                ],
+                [
+                    "job_id": "job-2",
+                    "name": "每周复盘",
+                    "prompt_preview": "整理本周要点",
+                    "schedule": "30 17 * * 5",
+                    "repeat": ["times": NSNull(), "completed": 2] as [String: Any],
+                    "deliver": "inbox",
+                    "next_run_at": NSNull(),
+                    "last_run_at": "2026-12-11T09:30:00.123456Z",
+                    "last_status": "ok",
+                    "enabled": false,
+                    "state": "paused",
+                    "paused_at": "2026-12-13T10:00:00+08:00"
+                ]
+            ]
+            let jobs = try await gw.listRoutines()
+            precondition(jobs.count == 2)
+            precondition(jobs[0].id == "job-1" && jobs[0].name == "早间简报" && jobs[0].promptPreview == "汇总今天日程")
+            precondition(jobs[0].enabled && !jobs[0].isPaused && jobs[0].nextRunAt != nil && jobs[0].lastRunAt != nil)
+            precondition(jobs[1].id == "job-2" && !jobs[1].enabled && jobs[1].isPaused && jobs[1].nextRunAt == nil && jobs[1].lastRunAt != nil && jobs[1].pausedAt != nil)
+            precondition(fix.routineCalls.count == 1 && fix.routineCalls[0].0 == "cron.manage")
+            precondition(fix.routineCalls[0].1["action"] as? String == "list" && fix.routineCalls[0].1["include_disabled"] as? Bool == true)
+
+            try await gw.pauseRoutine("job-1")
+            precondition(fix.routineCalls.last?.0 == "cron.manage")
+            precondition(fix.routineCalls.last?.1["action"] as? String == "pause" && fix.routineCalls.last?.1["name"] as? String == "job-1")
+
+            try await gw.resumeRoutine("job-2")
+            precondition(fix.routineCalls.last?.0 == "cron.manage")
+            precondition(fix.routineCalls.last?.1["action"] as? String == "resume" && fix.routineCalls.last?.1["name"] as? String == "job-2")
+
+            try await gw.removeRoutine("job-2")
+            precondition(fix.routineCalls.last?.0 == "cron.manage")
+            precondition(fix.routineCalls.last?.1["action"] as? String == "remove" && fix.routineCalls.last?.1["name"] as? String == "job-2")
+
+            fix.cronAddResponse = [
+                "success": true,
+                "job_id": "job-3",
+                "next_run_at": "2026-12-16T08:30:00+08:00",
+                "job": [
+                    "job_id": "job-3",
+                    "name": "提醒喝水",
+                    "prompt_preview": "提醒我喝一杯水",
+                    "schedule": "2026-12-16T08:30:00+08:00",
+                    "deliver": "inbox",
+                    "next_run_at": "2026-12-16T08:30:00+08:00",
+                    "enabled": true,
+                    "state": "active"
+                ] as [String: Any]
+            ]
+            let added = try await gw.addRoutine(name: "提醒喝水", schedule: "2026-12-16T08:30:00+08:00", prompt: "提醒我喝一杯水")
+            precondition(added.jobID == "job-3" && added.nextRunAt != nil && added.job?.id == "job-3")
+            precondition(fix.routineCalls.last?.0 == "cron.manage")
+            precondition(fix.routineCalls.last?.1["action"] as? String == "add")
+            precondition(fix.routineCalls.last?.1["name"] as? String == "提醒喝水")
+            precondition(fix.routineCalls.last?.1["schedule"] as? String == "2026-12-16T08:30:00+08:00")
+            precondition(fix.routineCalls.last?.1["prompt"] as? String == "提醒我喝一杯水")
+            precondition(fix.routineCalls.last?.1["deliver"] as? String == "inbox")
+
+            fix.inboxListResponse = [
+                "items": [
+                    [
+                        "session_id": "sess-inbox-1",
+                        "job_id": "job-1",
+                        "job_name": "早间简报",
+                        "delivered_at": 1797240000.0,
+                        "preview": "今天有两场重要会议",
+                        "unread": true,
+                        "running": false
+                    ] as [String: Any]
+                ],
+                "unread_count": 1
+            ]
+            let inbox = try await gw.listRoutineInbox()
+            precondition(inbox.unreadCount == 1 && inbox.items.count == 1)
+            precondition(inbox.items[0].sessionID == "sess-inbox-1" && inbox.items[0].jobID == "job-1")
+            precondition(inbox.items[0].jobName == "早间简报" && inbox.items[0].preview == "今天有两场重要会议")
+            precondition(inbox.items[0].unread && !inbox.items[0].running && inbox.items[0].deliveredAt != nil)
+            precondition(fix.routineCalls.last?.0 == "inbox.list" && fix.routineCalls.last?.1.isEmpty == true)
+
+            try await gw.markRoutineInboxRead("sess-inbox-1")
+            precondition(fix.routineCalls.last?.0 == "inbox.read")
+            precondition(fix.routineCalls.last?.1["session_id"] as? String == "sess-inbox-1" && fix.routineCalls.last?.1["read"] as? Bool == true)
+
+            fix.routineError = "任务不存在"
+            do {
+                try await gw.pauseRoutine("missing")
+                fatalError("expected RoutineError.server for pauseRoutine")
+            } catch RoutineError.server(let msg) {
+                precondition(msg == "任务不存在")
+            }
+            do {
+                _ = try await gw.addRoutine(name: "无效", schedule: "bad", prompt: "test")
+                fatalError("expected RoutineError.server for addRoutine")
+            } catch RoutineError.server(let msg) {
+                precondition(msg == "任务不存在")
+            }
+            do {
+                _ = try await gw.listRoutines()
+                fatalError("expected RoutineError.server for listRoutines")
+            } catch RoutineError.server(let msg) {
+                precondition(msg == "任务不存在")
+            }
+
+            var shanghaiCal = Calendar(identifier: .gregorian)
+            shanghaiCal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+            let refNow = RoutineDateCodec.parseISO8601("2026-12-14T19:25:00+08:00")!
+            let targetTime = RoutineDateCodec.parseISO8601("2026-12-14T09:00:00+08:00")!
+            let localExpected = RoutineDateCodec.parseISO8601("2026-12-15T09:00:30+08:00")!
+            let utcMismatch = RoutineDateCodec.parseISO8601("2026-12-15T09:00:00Z")!
+            precondition(RoutineDateCodec.dailyCronExpression(for: targetTime, calendar: shanghaiCal) == "0 9 * * *")
+            precondition(RoutineDateCodec.matchesLocalNextDailyRun(serverNextRunAt: localExpected, targetTime: targetTime, referenceDates: [refNow], tolerance: 120, calendar: shanghaiCal))
+            precondition(!RoutineDateCodec.matchesLocalNextDailyRun(serverNextRunAt: utcMismatch, targetTime: targetTime, referenceDates: [refNow], tolerance: 120, calendar: shanghaiCal))
+        }
+        print("PASS cron.manage list/pause/resume/remove/add, inbox.list/read, error propagation & ISO8601/cron timezone check")
 
         // 5. StructuredUserMessage parser (all 4 kinds, old & new orders) + Conversation.clean
         let plainMsg = StructuredUserMessage.parse("帮我看看 array[0] 和 [图片] 是什么")
