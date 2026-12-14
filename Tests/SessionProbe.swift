@@ -118,6 +118,19 @@ final class Fixture {
             if let openReqs = openRequestsOnResume {result["open_requests"]=openReqs}
             if canonical {result["display_messages"]=result["messages"];result["messages"]=[]}
             if emptyProjection {result["display_messages"]=[];result["message_count"]=1}
+        case "session.mutate" where params["operation"] as? String=="delete":
+            precondition(canonical && params["session_id"] as? String=="stored1" && params["expected_revision"] as? Int==7
+                && params["expected_generation"] as? Int==3 && (params["payload"] as? [String:Any])?.isEmpty==true)
+            result=["operation":"delete","session_id":"stored1","revision":8]
+        case "session.active_list":
+            precondition(!canonical)
+            result=["sessions":[["id":"live9","session_key":"stored1"],["id":"other","session_key":"stored2"]]]
+        case "session.close":
+            precondition(!canonical && params["session_id"] as? String=="live9")
+            result=["closed":true]
+        case "session.delete":
+            precondition(!canonical && sent.contains("session.close"))
+            result=["deleted":params["session_id"] as! String]
         case "session.archive","session.mutate":
             precondition(params["session_id"] as? String=="stored1")
             if canonical {
@@ -226,7 +239,7 @@ final class Fixture {
             g.fixtureRead={path in
                 if path=="/api/ultron-trash" {return ["sessions":[["id":"stored1","archived":f.archived,"message_count":2]]]}
                 precondition(path=="/api/sessions/stored1/mutation-snapshot")
-                return ["exists":true,"session_id":"stored1","runtime_revision":7]
+                return ["exists":true,"session_id":"stored1","runtime_revision":7,"runtime_generation":3]
             }
             if canonical {
                 f.emptyProjection=true
@@ -240,6 +253,10 @@ final class Fixture {
             let restored=try await g.list(archived:true)
             precondition(restored.isEmpty && !f.archived)
             print("PASS archive, clear selected, restore",canonical)
+            try await g.deleteSession("stored1")
+            precondition(f.sent.filter{$0=="session.mutate"}.count==(canonical ? 3:0))
+            precondition(f.sent.contains("session.delete") != canonical && f.sent.contains("session.close") != canonical)
+            print("PASS permanent delete",canonical)
             try g.newChat()
             precondition(g.selected==nil)
             print("PASS live socket reuse, broken socket recovery, list, restore, stream, disconnect without resubmission, missing history, new chat. canonical =",canonical)

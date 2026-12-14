@@ -798,20 +798,31 @@ import CryptoKit
         } catch {close();throw error}
     }
 
-    /// Permanent. The server refuses a session that is still live, so archive it first.
+    /// Permanent. An authority backend deletes through the fenced `session.mutate`; a standalone one
+    /// refuses a session that is still live, so close it first.
     func deleteSession(_ id:String) async throws {
         timeout(35)
         defer {deadline?.cancel()}
         do {
             let ws=try await open()
-            // Archiving leaves an opened session live, and the server refuses to delete a live one.
-            let active=try await request(ws,"session.active_list",[:])
-            for row in active["sessions"] as? [Object] ?? [] where row["session_key"] as? String==id {
-                guard let runtime=row["id"] as? String else {throw GateError.invalid}
-                _=try await request(ws,"session.close",["session_id":runtime])
+            if authority {
+                let state=try await privateRead("/api/sessions/"+id+"/mutation-snapshot")
+                guard state["exists"] as? Bool == true,state["session_id"] as? String == id,
+                      let revision=state["runtime_revision"] as? Int,revision>=0,
+                      let generation=state["runtime_generation"] as? Int,generation>=0 else {throw GateError.invalid}
+                let result=try await request(ws,"session.mutate",["session_id":id,"request_id":UUID().uuidString,
+                    "expected_revision":revision,"expected_generation":generation,"operation":"delete","payload":Object()])
+                guard result["operation"] as? String=="delete",result["session_id"] as? String==id else {throw GateError.invalid}
+            } else {
+                // Archiving leaves an opened session live, and the server refuses to delete a live one.
+                let active=try await request(ws,"session.active_list",[:])
+                for row in active["sessions"] as? [Object] ?? [] where row["session_key"] as? String==id {
+                    guard let runtime=row["id"] as? String else {throw GateError.invalid}
+                    _=try await request(ws,"session.close",["session_id":runtime])
+                }
+                let result=try await request(ws,"session.delete",["session_id":id])
+                guard result["deleted"] as? String==id else {throw GateError.invalid}
             }
-            let result=try await request(ws,"session.delete",["session_id":id])
-            guard result["deleted"] as? String==id else {throw GateError.invalid}
             openings[id]=nil
         } catch {close();throw error}
     }
