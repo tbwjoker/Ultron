@@ -225,7 +225,7 @@ final class DocumentAnnotationStore: ObservableObject {
         var occurrenceByBlockKey: [String: Int] = Dictionary(minimumCapacity: blocks.count)
 
         for block in blocks {
-            let normalized = normalizeExcerpt(block.text)
+            let normalized = sanitize(block.text, limit: maxExcerptLength)
             guard !normalized.isEmpty else { continue }
             let occurrence = blockKeysByNormalizedText[normalized, default: []].count
             blockKeysByNormalizedText[normalized, default: []].append(block.key)

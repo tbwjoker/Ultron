@@ -129,10 +129,11 @@ private enum DocumentDateFormatters {
         if elapsed >= 60 && elapsed < 3600 {
             return "\(max(1, Int(elapsed / 60)))分钟"
         }
-        if calendar.isDateInToday(date) {
+        if calendar.isDate(date, inSameDayAs: now) {
             return "今天 \(hourMinute.string(from: date))"
         }
-        if calendar.isDateInYesterday(date) {
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
             return "昨天 \(hourMinute.string(from: date))"
         }
         return monthDay.string(from: date)
@@ -610,6 +611,15 @@ struct DocumentSheetView: View {
             }
         }
         .onChange(of: documentID) { _, newID in
+            cancelEditing()
+            editTitleDraft = ""
+            editContentDraft = ""
+            editKindDraft = .note
+            revisionInstruction = ""
+            collapsedSectionIDs = []
+            showVersionHistory = false
+            showDeleteConfirmation = false
+            dismissedUndoBannerVersion = nil
             activeAnnotationComposer = nil
             activeAnnotationsList = nil
             annotationStore.switchDocument(newID)
