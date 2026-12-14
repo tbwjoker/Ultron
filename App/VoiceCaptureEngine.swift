@@ -229,7 +229,11 @@ final class VoiceCaptureEngine: ObservableObject {
                             if !self.transcript.isEmpty {
                                 _ = self.stop()
                             } else {
+                                self.captureGeneration &+= 1
+                                self.cancelTimer()
                                 self.teardownSession(cancelRecognition: true)
+                                self.audioLevel = 0
+                                self.elapsedSeconds = 0
                                 self.state = .error(errorDescription)
                             }
                         }
@@ -263,7 +267,7 @@ final class VoiceCaptureEngine: ObservableObject {
         captureGeneration &+= 1
         cancelTimer()
         if !inMemory {
-            teardownSession(cancelRecognition: false)
+            teardownSession(cancelRecognition: true)
         }
         transcript = finalText
         audioLevel = 0
