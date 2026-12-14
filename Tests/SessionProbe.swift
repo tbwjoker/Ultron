@@ -1743,6 +1743,30 @@ final class Fixture {
         precondition(merged.defaultTone == .concise)
         let union = CloudSyncPayload.merge(base: nil, local: local, remote: remote)
         precondition(union.tasks.count == 4)
+        let documentBaseline = CloudSyncPayload(
+            revision: 3,
+            documents: [UltronDocument(title: "本地文档", content: "初稿")]
+        )
+        var changedDocument = documentBaseline
+        changedDocument.documents[0].content = "本地新稿"
+        precondition(!CloudSyncEngine.localNeedsMerge(
+            local: documentBaseline,
+            base: documentBaseline,
+            hasPendingChanges: false,
+            payloadBudgetExceeded: false
+        ))
+        precondition(CloudSyncEngine.localNeedsMerge(
+            local: documentBaseline,
+            base: documentBaseline,
+            hasPendingChanges: false,
+            payloadBudgetExceeded: true
+        ))
+        precondition(CloudSyncEngine.localNeedsMerge(
+            local: changedDocument,
+            base: documentBaseline,
+            hasPendingChanges: false,
+            payloadBudgetExceeded: false
+        ))
         print("PASS three-way merge: newest edit wins, one-sided deletion sticks, base-less union keeps data")
 
         // 10e. CloudSyncEngine end to end across two devices sharing a fake VPS (seed, apply, conflict merge, deletion, offline).

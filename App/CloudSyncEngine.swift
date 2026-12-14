@@ -695,6 +695,18 @@ final class CloudSyncEngine: ObservableObject {
     private static let maxConflictRetries = 2
     private static let maxConcurrentMergeRetries = 3
 
+    static func localNeedsMerge(
+        local: CloudSyncPayload,
+        base: CloudSyncPayload?,
+        hasPendingChanges: Bool,
+        payloadBudgetExceeded: Bool
+    ) -> Bool {
+        hasPendingChanges
+            || payloadBudgetExceeded
+            || (base == nil && !local.isEmpty)
+            || (base.map { !local.hasSameContent(as: $0) } ?? false)
+    }
+
     // In-memory namespace bookkeeping (mirrors persisted keys when `inMemory == true`).
     private struct MemoryNamespaceState {
         var revision: Int = 0
@@ -1389,7 +1401,12 @@ final class CloudSyncEngine: ObservableObject {
         }
 
         // A device that has never synced (no base) but holds data must merge, never be overwritten.
-        let localNeedsMerge = hasPendingChanges || (base == nil && !local.isEmpty)
+        let localNeedsMerge = Self.localNeedsMerge(
+            local: local,
+            base: base,
+            hasPendingChanges: hasPendingChanges,
+            payloadBudgetExceeded: payloadBudgetExceeded
+        )
 
         if remote.revision > revision || (local.isEmpty && !remote.isEmpty && !hasPendingChanges) {
             if localNeedsMerge {
