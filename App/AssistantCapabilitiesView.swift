@@ -2206,6 +2206,9 @@ struct TodayHubView: View {
     private let onToggleRoutinePause: ((RoutineJob) -> Void)?
     private let onDeleteRoutine: ((RoutineJob) -> Void)?
     private let onOpenRoutineInboxItem: ((RoutineInboxItem) -> Void)?
+    private let onOpenTask: ((UltronTask, String?) -> Void)?
+    private let runningTaskIDs: Set<UUID>
+    private let pendingInputTaskIDs: Set<UUID>
 
     private static let fallbackTaskStore = TaskStore(inMemory: true)
     private static let fallbackChannelStore = ChannelStore(inMemory: true)
@@ -2242,6 +2245,7 @@ struct TodayHubView: View {
     @State private var pendingRemindersByID: [String: ReminderDigest] = [:]
     @State private var activeReminderWriteIDs: Set<String> = []
     @State private var pendingDocumentAfterDetailDismiss: UltronDocument? = nil
+    @State private var isHubVisible = false
     @State private var derivedCache = DerivedCache()
 
     private struct LocalUndoToast: Identifiable {
@@ -2297,7 +2301,7 @@ struct TodayHubView: View {
             let historyMatches: Bool = {
                 guard let cached = cachedChannelHistoryTokens else { return false }
                 var idx = 0
-                for conv in history where profiles[conv.id] != nil {
+                for conv in history where profiles[conv.id]?.isArchived == false {
                     guard idx < cached.count,
                           cached[idx].id == conv.id,
                           cached[idx].date == conv.date else {
@@ -2313,7 +2317,7 @@ struct TodayHubView: View {
                 return cachedChannelOptions
             }
             let tokens = history.compactMap { conv -> ChannelHistoryToken? in
-                guard profiles[conv.id] != nil else { return nil }
+                guard profiles[conv.id]?.isArchived == false else { return nil }
                 return ChannelHistoryToken(id: conv.id, date: conv.date)
             }
             let value = compute()
@@ -2431,7 +2435,10 @@ struct TodayHubView: View {
         onCreateRoutine: ((_ prompt: String, _ date: Date, _ repeatKind: RoutineRepeatKind) async -> String?)? = nil,
         onToggleRoutinePause: ((RoutineJob) -> Void)? = nil,
         onDeleteRoutine: ((RoutineJob) -> Void)? = nil,
-        onOpenRoutineInboxItem: ((RoutineInboxItem) -> Void)? = nil
+        onOpenRoutineInboxItem: ((RoutineInboxItem) -> Void)? = nil,
+        onOpenTask: ((UltronTask, String?) -> Void)? = nil,
+        runningTaskIDs: Set<UUID> = [],
+        pendingInputTaskIDs: Set<UUID> = []
     ) {
         self.bridge = bridge
         self.memory = memory
@@ -2460,10 +2467,27 @@ struct TodayHubView: View {
         self.onToggleRoutinePause = onToggleRoutinePause
         self.onDeleteRoutine = onDeleteRoutine
         self.onOpenRoutineInboxItem = onOpenRoutineInboxItem
+        self.onOpenTask = onOpenTask
+        self.runningTaskIDs = runningTaskIDs
+        self.pendingInputTaskIDs = pendingInputTaskIDs
         _ = previewExpandPulseDetail
     }
 
     private var palette: UltronPalette { UltronPalette(scheme: scheme) }
+
+    private var isIndicatorAnimationActive: Bool {
+        isActiveTab && isHubVisible
+    }
+
+    private static var bottomDockClearance: CGFloat {
+        // Reserve breathing room above the floating 3-tab dock (`barHeight`) + floating task composer (`composerMinHeight`)
+        // plus inter-bar spacing & fade headroom, anchored to `UltronDockMetrics`.
+        UltronDockMetrics.barHeight + UltronDockMetrics.composerMinHeight + 54
+    }
+
+    private static func taskZoomSourceID(for taskID: UUID) -> String {
+        "today-task-\(taskID.uuidString)"
+    }
 
     private var duetEmerald: Color {
         palette.isDark
@@ -2504,7 +2528,7 @@ struct TodayHubView: View {
         }
 
         let remainingProfiles = observedChannels.profiles.values
-            .filter { !seen.contains($0.id) }
+            .filter { !seen.contains($0.id) && !$0.isArchived }
             .sorted { lhs, rhs in
                 if lhs.isPrimary != rhs.isPrimary {
                     return lhs.isPrimary
@@ -2532,6 +2556,7 @@ struct TodayHubView: View {
         for task in observedTasks.tasks {
             guard let cid = task.channelID?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !cid.isEmpty,
+                  observedChannels.profile(for: cid)?.isArchived != true,
                   seen.insert(cid).inserted else { continue }
             let fallbackName = task.channelName?.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedName = (fallbackName?.isEmpty == false) ? (fallbackName ?? "频道") : "关联频道"
@@ -2700,8 +2725,8 @@ struct TodayHubView: View {
             .frame(maxWidth: 740, alignment: .leading)
             .padding(.horizontal, 20)
             .padding(.top, 12)
-            // Reserve constant bottom breathing room (>= 156pt) above the independent floating Duet task-entry bar + 3-tab dock overlay.
-            .padding(.bottom, 164)
+            // Reserve bottom breathing room above the floating Duet task-entry bar + 3-tab dock overlay via `UltronDockMetrics`.
+            .padding(.bottom, Self.bottomDockClearance)
             .frame(maxWidth: .infinity)
         }
         .scrollDisabled(scrollDisabled)
@@ -2731,6 +2756,14 @@ struct TodayHubView: View {
                 await bridge.refreshSnapshot()
             }
         }
+        .onAppear {
+            isHubVisible = true
+        }
+        .onChange(of: observedChannels.profiles) { _, profiles in
+            if let selected = selectedChannelID, profiles[selected]?.isArchived == true {
+                selectedChannelID = nil
+            }
+        }
         .onChange(of: isActiveTab) { wasActive, isNowActive in
             if wasActive && !isNowActive {
                 searchFieldFocused = false
@@ -2738,6 +2771,7 @@ struct TodayHubView: View {
             }
         }
         .onDisappear {
+            isHubVisible = false
             cleanupOnLeaveOrDisappear()
         }
         .sheet(item: $selectedTaskForDetail, onDismiss: {
@@ -3066,20 +3100,7 @@ struct TodayHubView: View {
                     ForEach(tasks) { task in
                         let linkedDocs = docsByTaskID[task.id] ?? []
                         VStack(alignment: .leading, spacing: 8) {
-                            DuetSwipeableTaskRow(
-                                palette: palette,
-                                reduceMotion: reduceMotion,
-                                onComplete: { completeTask(task) },
-                                onTap: {
-                                    Haptics.tap()
-                                    selectedTaskForDetail = task
-                                }
-                            ) {
-                                duetTaskRowContent(task)
-                            }
-                            .contextMenu {
-                                taskContextMenu(for: task)
-                            }
+                            swipeableTaskRow(task)
 
                             ForEach(linkedDocs) { doc in
                                 linkedDocumentBranchCard(doc, taskID: task.id)
@@ -3135,201 +3156,254 @@ struct TodayHubView: View {
         }
     }
 
-    private func duetTaskRowContent(_ task: UltronTask) -> some View {
-        let isReview = task.status == .awaitingReview
+    @ViewBuilder
+    private func applyTaskZoomSource<Row: View>(_ row: Row, id: String) -> some View {
+        if let zoomNamespace {
+            row.ultronZoomSource(id: id, in: zoomNamespace, cornerRadius: 12)
+        } else {
+            row
+        }
+    }
+
+    private func openTask(_ task: UltronTask, zoomSourceID: String?) {
+        Haptics.tap()
+        searchFieldFocused = false
+        if let onOpenTask {
+            onOpenTask(task, zoomSourceID)
+        } else {
+            selectedTaskForDetail = task
+        }
+    }
+
+    private func swipeableTaskRow(_ task: UltronTask) -> some View {
         let isCompleting = completingTaskIDs.contains(task.id)
+        let isRunning = runningTaskIDs.contains(task.id)
+        let hasPendingInput = pendingInputTaskIDs.contains(task.id)
+        let indicatorState = TaskIndicatorState.resolve(
+            for: task,
+            isRunning: isRunning,
+            isCompleting: isCompleting,
+            hasPendingInputRequest: hasPendingInput
+        )
+        let zoomID = Self.taskZoomSourceID(for: task.id)
+
+        let row = DuetSwipeableTaskRow(
+            palette: palette,
+            reduceMotion: reduceMotion,
+            isDimmed: isCompleting,
+            leadingDisabled: isCompleting,
+            leadingAccessibilityLabel: "标记「\(task.trimmedTitle)」为完成",
+            leadingAccessibilityValue: indicatorState.accessibilityLabel,
+            onLeadingTap: {
+                confirmCompleteTaskWithCheckmark(task)
+            },
+            onComplete: {
+                completeTask(task)
+            },
+            onTap: {
+                guard !completingTaskIDs.contains(task.id) else { return }
+                openTask(task, zoomSourceID: zoomNamespace != nil ? zoomID : nil)
+            },
+            leading: {
+                TaskStatusIndicatorView(
+                    state: indicatorState,
+                    size: .row,
+                    palette: palette,
+                    isActive: isIndicatorAnimationActive,
+                    phaseSeed: task.id.hashValue
+                )
+                .padding(.top, 1)
+            },
+            bodyContent: {
+                duetTaskRowBody(task, indicatorState: indicatorState, isCompleting: isCompleting)
+            }
+        )
+
+        return applyTaskZoomSource(row, id: zoomID)
+            .contextMenu {
+                taskContextMenu(for: task)
+            }
+    }
+
+    private func duetTaskRowBody(
+        _ task: UltronTask,
+        indicatorState: TaskIndicatorState,
+        isCompleting: Bool
+    ) -> some View {
         let summaryText = task.trimmedNote ?? task.sourceLinePreview
+        let resolvedChannelName: String? = {
+            if let cid = task.channelID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !cid.isEmpty,
+               let profileName = observedChannels.profile(for: cid)?.trimmedName,
+               !profileName.isEmpty {
+                return profileName
+            }
+            let fallback = task.channelName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (fallback?.isEmpty == false) ? fallback : nil
+        }()
         let showChannel = selectedChannelID == nil
             && explicitlySelectedAllChannels
-            && task.channelName?.isEmpty == false
+            && resolvedChannelName != nil
 
         let plainSubtitleParts: [String] = [
             task.dueLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
-            showChannel ? task.channelName?.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            showChannel ? resolvedChannelName : nil,
             summaryText?.trimmingCharacters(in: .whitespacesAndNewlines)
         ].compactMap { part in
             guard let part, !part.isEmpty else { return nil }
             return part
         }
+        let combinedSummary = plainSubtitleParts.isEmpty ? nil : plainSubtitleParts.joined(separator: " · ")
 
-        return HStack(alignment: .top, spacing: 12) {
-            Button {
-                confirmCompleteTaskWithCheckmark(task)
-            } label: {
-                ZStack {
-                    if isCompleting {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(duetEmerald)
-                            .transition(.scale(scale: 0.70).combined(with: .opacity))
-                    } else if isReview {
-                        Circle()
-                            .stroke(palette.tertiaryInk.opacity(palette.isDark ? 0.28 : 0.24), lineWidth: 1.8)
-                        Circle()
-                            .trim(from: 0.0, to: 0.64)
-                            .stroke(
-                                AngularGradient(
-                                    gradient: Gradient(stops: [
-                                        .init(color: duetReviewBrown.opacity(0.18), location: 0.0),
-                                        .init(color: duetReviewBrown, location: 0.42),
-                                        .init(color: duetReviewBrown.opacity(0.62), location: 0.64)
-                                    ]),
-                                    center: .center
-                                ),
-                                style: StrokeStyle(lineWidth: 1.85, lineCap: .round)
-                            )
-                            .rotationEffect(.degrees(-82))
-                    } else {
-                        Circle()
-                            .stroke(
-                                task.isStarred
-                                    ? duetReviewBrown.opacity(0.60)
-                                    : palette.tertiaryInk.opacity(palette.isDark ? 0.42 : 0.36),
-                                lineWidth: 1.5
-                            )
-                    }
-                }
-                .frame(width: 22, height: 22)
-                .scaleEffect(isCompleting && !reduceMotion ? 1.14 : 1.0)
-                .animation(UltronMotion.resolve(UltronMotion.pop, reduceMotion: reduceMotion), value: isCompleting)
-                .padding(.top, 1)
-                .contentShape(Rectangle().inset(by: -8))
-            }
-            .buttonStyle(.plain)
-            .disabled(isCompleting)
-            .accessibilityLabel("标记「\(task.trimmedTitle)」为完成")
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(verbatim: task.trimmedTitle)
+                    .font(.system(size: 16, weight: .semibold))
+                    .strikethrough(isCompleting, color: palette.tertiaryInk.opacity(0.75))
+                    .foregroundStyle(isCompleting ? palette.tertiaryInk : palette.ink)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(verbatim: task.trimmedTitle)
-                        .font(.system(size: 16, weight: .semibold))
-                        .strikethrough(isCompleting, color: palette.tertiaryInk.opacity(0.75))
-                        .foregroundStyle(isCompleting ? palette.tertiaryInk : palette.ink)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                Spacer(minLength: 6)
 
-                    Spacer(minLength: 6)
-
-                    Text(Self.formatTaskRelativeTime(task.updatedAt))
-                        .font(.system(size: 13).monospacedDigit())
-                        .foregroundStyle(palette.tertiaryInk)
-                        .lineLimit(1)
-                }
-
-                if isReview {
-                    let promptTag = Self.reviewPromptBadge(for: task)
-                    let fallbackSummary: String? = {
-                        if let summaryText, !summaryText.isEmpty {
-                            return summaryText
-                        }
-                        if showChannel, let ch = task.channelName, !ch.isEmpty {
-                            return ch
-                        }
-                        return nil
-                    }()
-                    Text(Self.reviewSubtitleAttributedString(
-                        prefix: promptTag,
-                        summary: fallbackSummary,
-                        prefixColor: isCompleting ? duetEmerald : duetReviewBrown,
-                        summaryColor: palette.tertiaryInk
-                    ))
-                    .font(.system(size: 13.5))
+                Text(Self.formatTaskRelativeTime(task.updatedAt))
+                    .font(.system(size: 13).monospacedDigit())
+                    .foregroundStyle(palette.tertiaryInk)
                     .lineLimit(1)
-                    .truncationMode(.tail)
-                } else if !plainSubtitleParts.isEmpty {
-                    Text(verbatim: plainSubtitleParts.joined(separator: " · "))
+            }
+
+            switch indicatorState {
+            case .completing:
+                Text(Self.statusSubtitleAttributedString(
+                    prefix: "已完成",
+                    summary: combinedSummary,
+                    prefixColor: palette.taskReviewEmerald,
+                    summaryColor: palette.tertiaryInk
+                ))
+                .font(.system(size: 13.5))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            case .inProgress:
+                Text(Self.statusSubtitleAttributedString(
+                    prefix: "进行中",
+                    summary: combinedSummary,
+                    prefixColor: palette.taskRunningArc,
+                    summaryColor: palette.tertiaryInk
+                ))
+                .font(.system(size: 13.5))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            case .awaitingReview(needsInput: true):
+                Text(Self.statusSubtitleAttributedString(
+                    prefix: "需要您输入",
+                    summary: combinedSummary,
+                    prefixColor: palette.taskNeedsInputAmber,
+                    summaryColor: palette.tertiaryInk
+                ))
+                .font(.system(size: 13.5))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            case .awaitingReview(needsInput: false):
+                Text(Self.statusSubtitleAttributedString(
+                    prefix: "待审阅",
+                    summary: combinedSummary,
+                    prefixColor: palette.taskReviewEmerald,
+                    summaryColor: palette.tertiaryInk
+                ))
+                .font(.system(size: 13.5))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            case .todo, .resolved:
+                if let combinedSummary {
+                    Text(verbatim: combinedSummary)
                         .font(.system(size: 13.5))
                         .foregroundStyle(palette.tertiaryInk)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .opacity(isCompleting ? 0.72 : 1.0)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func appleReminderRow(_ item: ReminderDigest, referenceDate: Date) -> some View {
-        DuetSwipeableTaskRow(
+        let isCompleting = completingReminderIDs.contains(item.id)
+        let isWriting = activeReminderWriteIDs.contains(item.id)
+        let indicatorState: TaskIndicatorState = isCompleting
+            ? .completing
+            : .todo(isStarred: item.isHighPriority)
+
+        return DuetSwipeableTaskRow(
             palette: palette,
             reduceMotion: reduceMotion,
-            onComplete: { completeReminder(item) },
+            isDimmed: isCompleting,
+            leadingDisabled: isCompleting || isWriting,
+            leadingAccessibilityLabel: "标记「\(item.title)」为完成",
+            leadingAccessibilityValue: indicatorState.accessibilityLabel,
+            onLeadingTap: {
+                confirmCompleteReminderWithCheckmark(item)
+            },
+            onComplete: {
+                completeReminder(item)
+            },
             onTap: {
                 guard !completingReminderIDs.contains(item.id),
                       !activeReminderWriteIDs.contains(item.id) else { return }
                 Haptics.tap()
+                searchFieldFocused = false
                 selectedReminderForDetail = item
+            },
+            leading: {
+                TaskStatusIndicatorView(
+                    state: indicatorState,
+                    size: .row,
+                    palette: palette,
+                    isActive: isIndicatorAnimationActive,
+                    phaseSeed: item.id.hashValue
+                )
+                .padding(.top, 1)
+            },
+            bodyContent: {
+                appleReminderRowBody(item, referenceDate: referenceDate, isCompleting: isCompleting)
             }
-        ) {
-            appleReminderRowContent(item, referenceDate: referenceDate)
-        }
+        )
         .contextMenu {
             reminderContextMenu(for: item, referenceDate: referenceDate)
         }
     }
 
-    private func appleReminderRowContent(_ item: ReminderDigest, referenceDate: Date) -> some View {
+    private func appleReminderRowBody(
+        _ item: ReminderDigest,
+        referenceDate: Date,
+        isCompleting: Bool
+    ) -> some View {
         let dueText = item.dueLabel(relativeTo: referenceDate)
         let isOverdue = dueText?.hasPrefix("已过期") == true
-        let isCompleting = completingReminderIDs.contains(item.id)
-        let isWriting = activeReminderWriteIDs.contains(item.id)
 
-        return HStack(alignment: .top, spacing: 12) {
-            Button {
-                confirmCompleteReminderWithCheckmark(item)
-            } label: {
-                ZStack {
-                    if isCompleting {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(duetEmerald)
-                            .transition(.scale(scale: 0.70).combined(with: .opacity))
-                    } else {
-                        Circle()
-                            .stroke(
-                                item.isHighPriority
-                                    ? duetReviewBrown.opacity(0.65)
-                                    : palette.tertiaryInk.opacity(palette.isDark ? 0.36 : 0.32),
-                                lineWidth: 1.5
-                            )
-                    }
-                }
-                .frame(width: 22, height: 22)
-                .scaleEffect(isCompleting && !reduceMotion ? 1.14 : 1.0)
-                .animation(UltronMotion.resolve(UltronMotion.pop, reduceMotion: reduceMotion), value: isCompleting)
-                .padding(.top, 1)
-                .contentShape(Rectangle().inset(by: -8))
+        return VStack(alignment: .leading, spacing: 3.5) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(verbatim: item.title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .strikethrough(isCompleting, color: palette.tertiaryInk.opacity(0.75))
+                    .foregroundStyle(isCompleting ? palette.tertiaryInk : palette.ink)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+
+                Spacer(minLength: 6)
+
+                Text("提醒")
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.tertiaryInk)
             }
-            .buttonStyle(.plain)
-            .disabled(isCompleting || isWriting)
-            .accessibilityLabel("标记「\(item.title)」为完成")
 
-            VStack(alignment: .leading, spacing: 3.5) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(verbatim: item.title)
-                        .font(.system(size: 16, weight: .semibold))
-                        .strikethrough(isCompleting, color: palette.tertiaryInk.opacity(0.75))
-                        .foregroundStyle(isCompleting ? palette.tertiaryInk : palette.ink)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-
-                    Spacer(minLength: 6)
-
-                    Text("提醒")
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.tertiaryInk)
-                }
-
-                if let dueText {
-                    Text(dueText)
-                        .font(.system(size: 13.5).monospacedDigit())
-                        .foregroundStyle(isCompleting ? palette.tertiaryInk : (isOverdue ? duetReviewBrown : palette.tertiaryInk))
-                        .lineLimit(1)
-                }
+            if let dueText {
+                Text(dueText)
+                    .font(.system(size: 13.5).monospacedDigit())
+                    .foregroundStyle(isCompleting ? palette.tertiaryInk : (isOverdue ? duetReviewBrown : palette.tertiaryInk))
+                    .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .opacity(isCompleting ? 0.72 : 1.0)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -3418,9 +3492,11 @@ struct TodayHubView: View {
     // MARK: - 3.5 Scheduled Routines & Unread Inbox Section ("已计划 · N")
 
     private var filteredRoutineInbox: [RoutineInboxItem] {
-        let unread = observedRoutines.unreadInboxItems
-        guard !trimmedSearchQuery.isEmpty else { return unread }
-        return unread.filter {
+        let runningItems = observedRoutines.inbox.filter(\.running)
+        let unreadOnlyItems = observedRoutines.inbox.filter { $0.unread && !$0.running }
+        let activeItems = runningItems + unreadOnlyItems
+        guard !trimmedSearchQuery.isEmpty else { return activeItems }
+        return activeItems.filter {
             $0.jobName.localizedCaseInsensitiveContains(trimmedSearchQuery)
                 || $0.preview.localizedCaseInsensitiveContains(trimmedSearchQuery)
         }
@@ -3441,6 +3517,7 @@ struct TodayHubView: View {
         jobs: [RoutineJob]
     ) -> some View {
         let totalCount = jobs.count + unreadInbox.count
+        let hasUnreadInbox = unreadInbox.contains(where: \.unread)
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
@@ -3451,7 +3528,7 @@ struct TodayHubView: View {
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        if !unreadInbox.isEmpty {
+                        if hasUnreadInbox {
                             Circle()
                                 .fill(Color.vermilion)
                                 .frame(width: 6, height: 6)
@@ -3568,6 +3645,7 @@ struct TodayHubView: View {
 
         return Button {
             Haptics.tap()
+            searchFieldFocused = false
             if let onOpenRoutineInboxItem {
                 onOpenRoutineInboxItem(item)
             } else {
@@ -3575,13 +3653,24 @@ struct TodayHubView: View {
             }
         } label: {
             HStack(alignment: .top, spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(Color.vermilion)
-                        .frame(width: 8, height: 8)
+                if item.running {
+                    TaskStatusIndicatorView(
+                        state: .inProgress,
+                        size: .row,
+                        palette: palette,
+                        isActive: isIndicatorAnimationActive,
+                        phaseSeed: item.id.hashValue
+                    )
+                    .padding(.top, 1)
+                } else {
+                    ZStack {
+                        Circle()
+                            .fill(Color.vermilion)
+                            .frame(width: 8, height: 8)
+                    }
+                    .frame(width: 22, height: 22)
+                    .padding(.top, 1)
                 }
-                .frame(width: 22, height: 22)
-                .padding(.top, 1)
 
                 VStack(alignment: .leading, spacing: 3.5) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -3600,12 +3689,25 @@ struct TodayHubView: View {
                         }
                     }
 
-                    Text(verbatim: previewText)
+                    if item.running {
+                        Text(Self.statusSubtitleAttributedString(
+                            prefix: "进行中",
+                            summary: previewText,
+                            prefixColor: palette.taskRunningArc,
+                            summaryColor: palette.secondaryInk
+                        ))
                         .font(.system(size: 13.5))
-                        .foregroundStyle(palette.secondaryInk)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                         .lineSpacing(2)
+                    } else {
+                        Text(verbatim: previewText)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(palette.secondaryInk)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .lineSpacing(2)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -3617,7 +3719,7 @@ struct TodayHubView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("未读定时任务结果：\(item.jobName)")
+        .accessibilityLabel(item.running ? "正在执行的定时任务：\(item.jobName)" : "未读定时任务结果：\(item.jobName)")
     }
 
     private func routineJobRow(_ job: RoutineJob) -> some View {
@@ -3645,11 +3747,22 @@ struct TodayHubView: View {
             }
         } label: {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: job.isPaused ? "pause.circle" : "clock")
-                    .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(job.isPaused ? palette.tertiaryInk : palette.secondaryInk)
-                    .frame(width: 22, height: 22)
+                if isJobPending {
+                    TaskStatusIndicatorView(
+                        state: .inProgress,
+                        size: .row,
+                        palette: palette,
+                        isActive: isIndicatorAnimationActive,
+                        phaseSeed: job.id.hashValue
+                    )
                     .padding(.top, 1)
+                } else {
+                    Image(systemName: job.isPaused ? "pause.circle" : "clock")
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle(job.isPaused ? palette.tertiaryInk : palette.secondaryInk)
+                        .frame(width: 22, height: 22)
+                        .padding(.top, 1)
+                }
 
                 VStack(alignment: .leading, spacing: 3.5) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -3661,10 +3774,7 @@ struct TodayHubView: View {
 
                         Spacer(minLength: 6)
 
-                        if isJobPending {
-                            ProgressView()
-                                .controlSize(.mini)
-                        } else if let repeatBadge = job.repeatBadge {
+                        if let repeatBadge = job.repeatBadge {
                             Text(verbatim: repeatBadge)
                                 .font(.system(size: 13))
                                 .foregroundStyle(palette.tertiaryInk)
@@ -3711,73 +3821,92 @@ struct TodayHubView: View {
             if isResolvedExpanded {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     ForEach(items) { task in
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 20, weight: .regular))
-                                .foregroundStyle(duetEmerald.opacity(0.65))
-                                .frame(width: 22, height: 22)
-                                .padding(.top, 1)
-
-                            Button {
-                                Haptics.tap()
-                                selectedTaskForDetail = task
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2.5) {
-                                    Text(verbatim: task.trimmedTitle)
-                                        .font(.system(size: 15.5, weight: .regular))
-                                        .strikethrough(true, color: palette.tertiaryInk.opacity(0.65))
-                                        .foregroundStyle(palette.secondaryInk)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-
-                                    if let resolvedAt = task.resolvedAt {
-                                        Text("完成于 \(Self.formatTaskRelativeTime(resolvedAt))")
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(palette.tertiaryInk)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                Haptics.soft()
-                                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                                    observedTasks.restoreStatus(task.id, to: .active)
-                                }
-                            } label: {
-                                Text("恢复")
-                                    .font(.footnote)
-                                    .foregroundStyle(palette.tertiaryInk)
-                                    .padding(.vertical, 2)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .contextMenu {
-                            Button {
-                                Haptics.soft()
-                                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                                    observedTasks.restoreStatus(task.id, to: .active)
-                                }
-                            } label: {
-                                Label("恢复为未完成", systemImage: "arrow.uturn.backward")
-                            }
-                            Button(role: .destructive) {
-                                Haptics.warning()
-                                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                                    observedTasks.remove(task.id)
-                                }
-                            } label: {
-                                Label("删除", systemImage: "trash")
-                            }
-                        }
+                        resolvedTaskRow(task)
                     }
                 }
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
+    }
+
+    private func resolvedTaskRow(_ task: UltronTask) -> some View {
+        let zoomID = Self.taskZoomSourceID(for: task.id)
+        let row = HStack(alignment: .top, spacing: 12) {
+            Button {
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    observedTasks.restoreStatus(task.id, to: .active)
+                }
+            } label: {
+                TaskStatusIndicatorView(
+                    state: .resolved,
+                    size: .row,
+                    palette: palette,
+                    isActive: false,
+                    phaseSeed: task.id.hashValue
+                )
+                .padding(.top, 1)
+                .contentShape(Rectangle().inset(by: -8))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("恢复「\(task.trimmedTitle)」为未完成")
+
+            Button {
+                openTask(task, zoomSourceID: zoomNamespace != nil ? zoomID : nil)
+            } label: {
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text(verbatim: task.trimmedTitle)
+                        .font(.system(size: 15.5, weight: .regular))
+                        .strikethrough(true, color: palette.tertiaryInk.opacity(0.65))
+                        .foregroundStyle(palette.secondaryInk)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    if let resolvedAt = task.resolvedAt {
+                        Text("完成于 \(Self.formatTaskRelativeTime(resolvedAt))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(palette.tertiaryInk)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    observedTasks.restoreStatus(task.id, to: .active)
+                }
+            } label: {
+                Text("恢复")
+                    .font(.footnote)
+                    .foregroundStyle(palette.tertiaryInk)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+
+        return applyTaskZoomSource(row, id: zoomID)
+            .contextMenu {
+                Button {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        observedTasks.restoreStatus(task.id, to: .active)
+                    }
+                } label: {
+                    Label("恢复为未完成", systemImage: "arrow.uturn.backward")
+                }
+                Button(role: .destructive) {
+                    Haptics.warning()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        observedTasks.remove(task.id)
+                    }
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+            }
     }
 
     // MARK: - Section Header, Context Menu, Completion & Local Undo Fallback
@@ -3812,7 +3941,7 @@ struct TodayHubView: View {
         .buttonStyle(.plain)
     }
 
-    private static func reviewSubtitleAttributedString(
+    private static func statusSubtitleAttributedString(
         prefix: String,
         summary: String?,
         prefixColor: Color,
@@ -4140,14 +4269,6 @@ struct TodayHubView: View {
         }
     }
 
-    private static func reviewPromptBadge(for task: UltronTask) -> String {
-        let joined = [task.title, task.note ?? "", task.sourceLinePreview ?? ""].joined(separator: " ")
-        if joined.contains("输入") || joined.contains("补充") || joined.contains("澄清") || joined.contains("?") || joined.contains("？") {
-            return "需要您输入"
-        }
-        return "待您确认"
-    }
-
     private static let taskMonthDayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_Hans_CN")
@@ -4191,7 +4312,7 @@ struct TodayHubView: View {
 
 // MARK: - Claude Duet Right-Swipe-to-Complete Interactive Teaching Row
 
-private struct DuetSwipeableTaskRow<Content: View>: View {
+private struct DuetSwipeableTaskRow<Leading: View, BodyContent: View>: View {
     private struct SwipeGestureData: Equatable {
         var isActive: Bool = false
         var offset: CGFloat = 0
@@ -4200,13 +4321,20 @@ private struct DuetSwipeableTaskRow<Content: View>: View {
 
     let palette: UltronPalette
     let reduceMotion: Bool
+    let isDimmed: Bool
+    let leadingDisabled: Bool
+    let leadingAccessibilityLabel: String
+    let leadingAccessibilityValue: String
+    let onLeadingTap: () -> Void
     let onComplete: () -> Void
     let onTap: () -> Void
-    @ViewBuilder let content: () -> Content
+    @ViewBuilder let leading: () -> Leading
+    @ViewBuilder let bodyContent: () -> BodyContent
 
     @GestureState private var gestureData = SwipeGestureData()
     @State private var swipeIntentHorizontal: Bool? = nil
     @State private var crossedThreshold = false
+    @State private var lastHorizontalSwipeEndedAt: Date = .distantPast
 
     private let completeThreshold: CGFloat = 92
 
@@ -4220,6 +4348,13 @@ private struct DuetSwipeableTaskRow<Content: View>: View {
 
     private var isReadyToComplete: Bool {
         dragOffset >= completeThreshold
+    }
+
+    private var canFireTap: Bool {
+        !gestureData.isActive
+            && dragOffset < 4
+            && swipeIntentHorizontal != true
+            && Date().timeIntervalSince(lastHorizontalSwipeEndedAt) > 0.25
     }
 
     private static func resolveHorizontalIntent(current: Bool?, translation: CGSize) -> Bool? {
@@ -4289,33 +4424,48 @@ private struct DuetSwipeableTaskRow<Content: View>: View {
                 .opacity(min(1.0, Double(dragOffset / 34.0)))
             }
 
-            Button {
-                guard !gestureData.isActive && dragOffset < 4 && swipeIntentHorizontal != true else { return }
-                onTap()
-            } label: {
-                ZStack(alignment: .leading) {
-                    content()
-                        .opacity(isTeachingVisible ? 0 : 1)
-
-                    if isTeachingVisible {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(isReadyToComplete ? "松手即可标记为完成" : "向右滑动可标记为完成")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(isReadyToComplete ? Color.jade : palette.ink)
-                            Text("或向左滑动保持未完成")
-                                .font(.caption)
-                                .foregroundStyle(palette.secondaryInk)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .transition(.opacity)
+            ZStack(alignment: .leading) {
+                HStack(alignment: .top, spacing: 12) {
+                    Button {
+                        guard canFireTap else { return }
+                        onLeadingTap()
+                    } label: {
+                        leading()
+                            .contentShape(Rectangle().inset(by: -8))
                     }
+                    .buttonStyle(.plain)
+                    .disabled(leadingDisabled)
+                    .accessibilityLabel(leadingAccessibilityLabel)
+                    .accessibilityValue(leadingAccessibilityValue)
+
+                    Button {
+                        guard canFireTap else { return }
+                        onTap()
+                    } label: {
+                        bodyContent()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .padding(.vertical, 3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.paper)
-                .contentShape(Rectangle())
+                .opacity(isTeachingVisible ? 0 : (isDimmed ? 0.72 : 1.0))
+
+                if isTeachingVisible {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(isReadyToComplete ? "松手即可标记为完成" : "向右滑动可标记为完成")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(isReadyToComplete ? Color.jade : palette.ink)
+                        Text("或向左滑动保持未完成")
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryInk)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .transition(.opacity)
+                }
             }
-            .buttonStyle(.plain)
+            .padding(.vertical, 3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.paper)
             .offset(x: dragOffset)
             .animation(
                 gestureData.isActive
@@ -4358,6 +4508,9 @@ private struct DuetSwipeableTaskRow<Content: View>: View {
                 }
                 .onEnded { value in
                     let wasHorizontal = swipeIntentHorizontal == true
+                    if wasHorizontal {
+                        lastHorizontalSwipeEndedAt = Date()
+                    }
                     resetTransientState()
                     guard wasHorizontal else { return }
 
@@ -4377,6 +4530,7 @@ private struct DuetSwipeableTaskRow<Content: View>: View {
             }
         }
         .onDisappear {
+            lastHorizontalSwipeEndedAt = .distantPast
             resetTransientState()
         }
     }
