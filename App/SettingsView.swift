@@ -259,9 +259,9 @@ struct SettingsView: View {
 
     private var appVersion: String {
         let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "2.1.0"
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "2.2.0"
         let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "19"
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "20"
         return "\(ver) (\(build))"
     }
 
@@ -817,7 +817,7 @@ struct SettingsView: View {
             let prefCount = memoryStore.enabledPreferenceEntries.count
             NavigationLink(value: Destination.memoryPrivacy) {
                 SettingsNavRowContent(
-                    icon: "book.closed",
+                    icon: "square.and.pencil",
                     title: "记忆",
                     subtitle: "跨设备同步至私网 VPS · 写入 Hermes USER.md",
                     trailing: prefCount > 0 ? "\(prefCount) 条" : nil,

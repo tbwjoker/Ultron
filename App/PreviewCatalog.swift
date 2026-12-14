@@ -45,6 +45,11 @@ enum PreviewScene: String {
     case v210DocSheet = "v210-doc-sheet"
     case v210ChannelHub = "v210-channel-hub"
     case v210TasksBranchDoc = "v210-tasks-branch-doc"
+    case v220DuetChat = "v220-duet-chat"
+    case v220DuetTasks = "v220-duet-tasks"
+    case v220DuetDocSheet = "v220-duet-doc-sheet"
+    case v220DuetNotes = "v220-duet-notes"
+    case v220DuetWorkspace = "v220-duet-workspace"
 
     static var current: PreviewScene? {
         let args = ProcessInfo.processInfo.arguments
@@ -1412,6 +1417,254 @@ enum PreviewScene: String {
                 pinned: false,
                 createdAt: now.addingTimeInterval(-4 * 3600),
                 updatedAt: now.addingTimeInterval(-50 * 60)
+            )
+        ]
+    }
+
+    // MARK: - v2.2.0 1:1 Claude Duet Visual Parity Fixtures (Strictly In-Memory)
+
+    static let v220ResolvedChecklistTaskID = UUID(uuidString: "22000000-0000-4000-8000-000000000101")!
+    static let v220PendingTaskID = UUID(uuidString: "22000000-0000-4000-8000-000000000102")!
+
+    static var sampleV220Channels: [ChannelProfile] {
+        let now = Date()
+        return [
+            ChannelProfile(
+                id: primarySessionID,
+                name: "全部",
+                icon: "sparkles",
+                tint: .vermilion,
+                note: "日常随手问询、日程整理与灵感速记",
+                isPrimary: true,
+                updatedAt: now.addingTimeInterval(-6 * 60)
+            ),
+            ChannelProfile(
+                id: v15MovingChannelSessionID,
+                name: "搬家规划",
+                icon: "checkmark.square",
+                tint: .blush,
+                note: "太仓搬家日程预约、水电网过户与时间清单",
+                isPrimary: false,
+                updatedAt: now.addingTimeInterval(-3 * 60),
+                defaultTone: .concise,
+                channelRules: [
+                    "清单按 12 月 21 日搬家倒推并标出最晚截止日"
+                ]
+            ),
+            ChannelProfile(
+                id: "demo-1",
+                name: "东京出差",
+                icon: "airplane",
+                tint: .slate,
+                note: "周二至周五东京差旅安排",
+                isPrimary: false,
+                updatedAt: now.addingTimeInterval(-45 * 60)
+            ),
+            ChannelProfile(
+                id: "demo-2",
+                name: "设计系统",
+                icon: "paintbrush",
+                tint: .coral,
+                note: "纸面质感、Liquid Glass 克制原则与动效手感沉淀",
+                isPrimary: false,
+                updatedAt: now.addingTimeInterval(-3 * 3600)
+            )
+        ]
+    }
+
+    static var sampleV220History: [Conversation] {
+        let now = Date()
+        let movingConv = Conversation(
+            id: v15MovingChannelSessionID,
+            title: "太仓搬家时间清单与预约",
+            opening: "帮我整理 12 月 21 日搬家的时间清单，顺便定好太仓搬家的日期和预约",
+            answer: "对，刚才浏览器打开 3 个页面全失败了，电走网上国网和宽带打运营商热线不受影响。",
+            date: now.addingTimeInterval(-3 * 60),
+            count: 5
+        )
+        return [movingConv] + sampleHistory
+    }
+
+    static var sampleV220DuetChatLines: [Line] {
+        [
+            Line(
+                mine: true,
+                text: "帮我整理一份 12 月 21 日搬家的时间清单，顺便把太仓搬家日期和水电网要确认的事理出来。"
+            ),
+            Line(
+                mine: false,
+                text: """
+                这周最要紧的是通知旧家房东、约好搬家公司、申请宽带移机。太仓水、燃气、宽带的具体办法没查到官方页面，清单里写的是一般做法。
+
+                <ultron_doc title="搬家时间清单" kind="checklist">
+                \(v210ChecklistV2Markdown)
+                </ultron_doc>
+                """
+            ),
+            Line(
+                mine: false,
+                text: """
+                要跟房东和两边物业确认的事，还有水电网怎么办，都列好了，现在等你回答三件事：
+
+                1. 哪天搬，上午还是下午（21日是周一）
+                2. 旧家、新家各是租的还是买的
+                3. 两边各在几楼，有没有电梯
+                """
+            ),
+            Line(
+                mine: true,
+                text: "我发现你刚刚浏览器一直调用失败？"
+            ),
+            Line(
+                mine: false,
+                text: """
+                对，刚才浏览器打开 3 个页面全失败了，直接抓取也失败了 4 次。
+
+                所以清单里的水、燃气和二手房水电气过户办法都没核实，只是按一般做法写的。电走“网上国网”和宽带打运营商热线这两条不受影响。
+                """
+            )
+        ]
+    }
+
+    static var sampleV220FollowUpChips: [FollowUpChip] {
+        [
+            FollowUpChip(
+                id: "v220-fu-retry",
+                label: "换个办法再查一次",
+                action: .sendPrompt("换个办法再帮我查一下太仓水、燃气和宽带过户的官方办理方式")
+            ),
+            FollowUpChip(
+                id: "v220-fu-call",
+                label: "我自己打电话问",
+                action: .sendPrompt("我来自己打电话问，帮我把要问水务、燃气和物业的问题列成 3 句简短清单")
+            )
+        ]
+    }
+
+    static var sampleV220Tasks: [UltronTask] {
+        let now = Date()
+        return [
+            UltronTask(
+                id: v220PendingTaskID,
+                title: "定好太仓搬家的日期和预约",
+                note: "哪天搬、上午还是下午，两边房子是租的还是买的",
+                status: .awaitingReview,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                sourceLinePreview: "哪天搬、上午还是下午，两边房子是租的还是买的",
+                dueLabel: nil,
+                createdAt: now.addingTimeInterval(-8 * 60),
+                updatedAt: now.addingTimeInterval(-3 * 60),
+                isStarred: false
+            ),
+            UltronTask(
+                id: v220ResolvedChecklistTaskID,
+                title: "整理搬家时间清单",
+                note: "已按 12 月 21 日搬家排到搬家后一周",
+                status: .resolved,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                createdAt: now.addingTimeInterval(-45 * 60),
+                updatedAt: now.addingTimeInterval(-12 * 60),
+                resolvedAt: now.addingTimeInterval(-12 * 60),
+                isStarred: false
+            ),
+            UltronTask(
+                title: "比对园区到太仓搬家公司报价",
+                note: "蓝犀牛、货拉拉与全包方案已对比完成",
+                status: .resolved,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                createdAt: now.addingTimeInterval(-3 * 3600),
+                updatedAt: now.addingTimeInterval(-40 * 60),
+                resolvedAt: now.addingTimeInterval(-40 * 60),
+                isStarred: false
+            ),
+            UltronTask(
+                title: "确认新居宽带移机办理渠道",
+                note: "确认运营商热线与网上国网办理路径",
+                status: .resolved,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                createdAt: now.addingTimeInterval(-6 * 3600),
+                updatedAt: now.addingTimeInterval(-90 * 60),
+                resolvedAt: now.addingTimeInterval(-90 * 60),
+                isStarred: false
+            )
+        ]
+    }
+
+    static func sampleV220Documents(for chatLines: [Line] = []) -> [UltronDocument] {
+        let now = Date()
+        let sourceLine = chatLines.count > 1 ? chatLines[1] : nil
+        let checklistSourceMessageID = sourceLine.map {
+            UltronMessageMemo.stableMessageID(sessionID: v15MovingChannelSessionID, text: $0.text)
+        }
+        let v1Snapshot = DocumentVersionSnapshot(
+            version: 1,
+            title: "搬家时间清单",
+            content: v210ChecklistV1Markdown,
+            summary: "把周五前的物业搬入登记和保洁预约也补进清单",
+            createdAt: now.addingTimeInterval(-26 * 60)
+        )
+
+        return [
+            UltronDocument(
+                id: v210MovingChecklistDocID,
+                title: "搬家时间清单",
+                kind: .checklist,
+                content: v210ChecklistV2Markdown,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                sourceMessageID: checklistSourceMessageID,
+                linkedTaskID: v220ResolvedChecklistTaskID,
+                version: 2,
+                previousVersions: [v1Snapshot],
+                pinned: true,
+                createdAt: now.addingTimeInterval(-45 * 60),
+                updatedAt: now.addingTimeInterval(-8 * 60)
+            ),
+            UltronDocument(
+                id: v210MovingQuoteDocID,
+                title: "太仓搬家比价摘要",
+                kind: .plan,
+                content: """
+                ## 推荐方案
+                - **首选**：蓝犀牛精致搬家（含 2 名师傅 + 15 个纸箱，预估 ¥1,680）
+                - **备选**：货拉拉中面包 + 自行打包（预估 ¥980，需自备缓冲膜）
+
+                ## 预约前确认项
+                1. 新旧小区货车地下车库限高（2.2m）
+                2. 电梯保护垫是否由物业提供
+                """,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                sourceMessageID: nil,
+                linkedTaskID: nil,
+                version: 1,
+                previousVersions: [],
+                pinned: false,
+                createdAt: now.addingTimeInterval(-3 * 3600),
+                updatedAt: now.addingTimeInterval(-28 * 60)
+            ),
+            UltronDocument(
+                id: v210UtilityHandoverDocID,
+                title: "水电燃气过户备忘",
+                kind: .note,
+                content: """
+                ## 退租与入住核对
+                - 拍摄水表、电表、燃气表当日读数并同步发房东确认
+                - 电费走「网上国网」在线过户，宽带直接联系运营商热线预约移机
+                """,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                sourceMessageID: nil,
+                linkedTaskID: nil,
+                version: 1,
+                previousVersions: [],
+                pinned: false,
+                createdAt: now.addingTimeInterval(-6 * 3600),
+                updatedAt: now.addingTimeInterval(-2 * 3600)
             )
         ]
     }

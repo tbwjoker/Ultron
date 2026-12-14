@@ -34,22 +34,25 @@ extension View {
 // MARK: - Shared Duet Document Styling, Formatters & Section Parse Cache
 
 private enum DuetDocumentStyle {
-    /// Crisp Claude Duet inline link blue tuned for warm paper & dark charcoal.
+    /// Exact Claude Duet inline link blue (09:49 reference).
     static func linkBlue(_ palette: UltronPalette) -> Color {
         palette.isDark
-            ? Color(red: 0.45, green: 0.69, blue: 0.94)
-            : Color(red: 0.16, green: 0.44, blue: 0.72)
+            ? Color(red: 0.47, green: 0.67, blue: 0.95)
+            : Color(red: 0.196, green: 0.408, blue: 0.710)
     }
 
     static func linkBlueWash(_ palette: UltronPalette) -> Color {
         linkBlue(palette).opacity(palette.isDark ? 0.18 : 0.095)
     }
 
-    static func linkBlueBorder(_ palette: UltronPalette) -> Color {
-        linkBlue(palette).opacity(palette.isDark ? 0.30 : 0.20)
+    /// Warm Duet amber-brown for needs-review task rings & subtitles (09:51 reference).
+    static func reviewBrown(_ palette: UltronPalette) -> Color {
+        palette.isDark
+            ? Color(red: 0.85, green: 0.67, blue: 0.38)
+            : Color(red: 0.54, green: 0.39, blue: 0.16)
     }
 
-    /// Warm Duet emerald for checkmarks & completed progress badges.
+    /// Warm Duet emerald for checkmarks & completed confirmations.
     static func emerald(_ palette: UltronPalette) -> Color {
         palette.isDark
             ? Color(red: 0.30, green: 0.74, blue: 0.57)
@@ -124,7 +127,7 @@ private enum DocumentDateFormatters {
             return "刚刚"
         }
         if elapsed >= 60 && elapsed < 3600 {
-            return "\(max(1, Int(elapsed / 60)))分钟前"
+            return "\(max(1, Int(elapsed / 60)))分钟"
         }
         if calendar.isDateInToday(date) {
             return "今天 \(hourMinute.string(from: date))"
@@ -199,7 +202,7 @@ private struct DocumentSheetChromeModifier: ViewModifier {
     }
 }
 
-// MARK: - 1. Inline Document Chip View (Claude Duet Blue Inline Pill)
+// MARK: - 1. Inline Document Chip View (1:1 Claude Duet Inline Underlined Link)
 
 struct InlineDocumentChipView: View {
     let document: UltronDocument
@@ -214,63 +217,27 @@ struct InlineDocumentChipView: View {
 
     var body: some View {
         let blue = DuetDocumentStyle.linkBlue(palette)
-        let emerald = DuetDocumentStyle.emerald(palette)
         let progress = document.checklistProgress
-        let allDone = progress.total > 0 && progress.completed == progress.total
 
         Button {
             Haptics.tap()
             onOpen()
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: document.kind.icon)
-                    .font(.system(size: 11.5, weight: .semibold))
+            HStack(spacing: 4.5) {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(blue)
 
                 Text(verbatim: document.title)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(blue)
+                    .underline(true, color: blue.opacity(0.60))
                     .lineLimit(1)
-
-                if progress.total > 0 {
-                    HStack(spacing: 2.5) {
-                        if allDone {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 9, weight: .bold))
-                        }
-                        Text("\(progress.completed)/\(progress.total)")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                    }
-                    .foregroundStyle(allDone ? emerald : blue.opacity(0.88))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        allDone ? DuetDocumentStyle.emeraldWash(palette) : blue.opacity(palette.isDark ? 0.16 : 0.10),
-                        in: Capsule()
-                    )
-                } else if document.version > 1 {
-                    Text("v\(document.version)")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(blue.opacity(0.82))
-                        .padding(.horizontal, 5.5)
-                        .padding(.vertical, 1.5)
-                        .background(blue.opacity(palette.isDark ? 0.16 : 0.10), in: Capsule())
-                }
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(blue.opacity(0.62))
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6.5)
-            .background(DuetDocumentStyle.linkBlueWash(palette), in: Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(DuetDocumentStyle.linkBlueBorder(palette), lineWidth: 0.7)
-            )
-            .contentShape(Capsule())
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(PressScaleStyle(scale: 0.96))
+        .buttonStyle(PressScaleStyle(scale: 0.97))
         .accessibilityLabel(accessibilitySummary(progress: progress))
     }
 
@@ -282,7 +249,7 @@ struct InlineDocumentChipView: View {
     }
 }
 
-// MARK: - 2. Inline Document Preview Card (Chat Stream & Task Branch Card)
+// MARK: - 2. Inline Document Preview Card (Restrained Task Branch Card)
 
 struct InlineDocumentPreviewCard: View {
     let document: UltronDocument
@@ -304,138 +271,75 @@ struct InlineDocumentPreviewCard: View {
 
     var body: some View {
         if showBranchLine {
-            HStack(alignment: .top, spacing: 6) {
+            HStack(alignment: .top, spacing: 6.5) {
                 DuetBranchConnectorShape()
                     .stroke(
-                        palette.tertiaryInk.opacity(palette.isDark ? 0.42 : 0.34),
-                        style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round)
+                        palette.tertiaryInk.opacity(palette.isDark ? 0.36 : 0.28),
+                        style: StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round)
                     )
-                    .frame(width: 14)
+                    .frame(width: 18)
                     .padding(.top, -4)
                     .accessibilityHidden(true)
 
                 cardButton
             }
-            .padding(.leading, 18)
+            .padding(.leading, 9.5)
         } else {
             cardButton
         }
     }
 
     private var cardButton: some View {
-        let accent = DuetDocumentStyle.kindAccent(document.kind, palette: palette)
-        let emerald = DuetDocumentStyle.emerald(palette)
         let progress = document.checklistProgress
-        let allDone = progress.total > 0 && progress.completed == progress.total
         let snippet = document.previewSnippet
 
         return Button {
             Haptics.tap()
             onOpen()
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center, spacing: 9) {
-                    ZStack {
-                        Circle()
-                            .fill(DuetDocumentStyle.kindWash(document.kind, palette: palette))
-                        Image(systemName: document.kind.icon)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(accent)
-                    }
-                    .frame(width: 28, height: 28)
-                    .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(palette.secondaryInk)
+                        .accessibilityHidden(true)
 
-                    HStack(spacing: 5) {
-                        Text(verbatim: document.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-
-                        if document.pinned {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(Color.vermilion.opacity(0.88))
-                                .rotationEffect(.degrees(35))
-                        }
-
-                        if document.version > 1 {
-                            Text("v\(document.version)")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(palette.secondaryInk)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(palette.surfaceSoft, in: Capsule())
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(verbatim: document.title)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                     if progress.total > 0 {
-                        if allDone {
-                            HStack(spacing: 3) {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                Text("全部完成")
-                                    .font(.caption2.weight(.semibold))
-                            }
-                            .foregroundStyle(emerald)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3.5)
-                            .background(DuetDocumentStyle.emeraldWash(palette), in: Capsule())
-                        } else {
-                            HStack(spacing: 3.5) {
-                                Image(systemName: "checklist")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(emerald.opacity(0.85))
-                                Text("\(progress.completed)/\(progress.total)")
-                                    .font(.caption2.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(palette.secondaryInk)
-                            }
-                            .padding(.horizontal, 7.5)
-                            .padding(.vertical, 3.5)
-                            .background(palette.surfaceSoft, in: Capsule())
-                        }
+                        Text("\(progress.completed)/\(progress.total)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(palette.tertiaryInk)
                     }
 
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(palette.tertiaryInk)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.tertiaryInk.opacity(0.75))
                 }
 
                 if !snippet.isEmpty {
                     Text(verbatim: snippet)
                         .font(.caption)
                         .foregroundStyle(palette.secondaryInk)
-                        .lineSpacing(3)
+                        .lineSpacing(2.5)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-
-                if progress.total > 0 {
-                    GeometryReader { geo in
-                        let fraction = min(1.0, max(0.0, CGFloat(progress.completed) / CGFloat(progress.total)))
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(palette.surfaceSoft)
-                            Capsule()
-                                .fill(emerald.opacity(allDone ? 0.92 : 0.72))
-                                .frame(width: max(progress.completed > 0 ? 6 : 0, geo.size.width * fraction))
-                        }
-                    }
-                    .frame(height: 3)
-                    .padding(.top, 1)
-                }
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 11.5)
+            .padding(.horizontal, 12.5)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .stroke(palette.hairline, lineWidth: 0.7)
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .stroke(palette.hairline, lineWidth: 0.6)
             )
-            .shadow(color: palette.shadow.opacity(0.75), radius: 5, x: 0, y: 2)
-            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
         .buttonStyle(PressScaleStyle(scale: 0.985))
         .accessibilityLabel(cardAccessibilityLabel(progress: progress))
@@ -452,9 +356,6 @@ struct InlineDocumentPreviewCard: View {
             } else {
                 parts.append("已完成 \(progress.completed) 项，共 \(progress.total) 项")
             }
-        }
-        if document.pinned {
-            parts.append("已固定")
         }
         return parts.joined(separator: "，")
     }
@@ -717,15 +618,9 @@ struct DocumentSheetView: View {
         }
 
         return ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 20) {
                 if isRevising {
                     revisingStatusBanner
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                } else if !isEditing,
-                          !doc.previousVersions.isEmpty,
-                          doc.version > 1,
-                          dismissedUndoBannerVersion != doc.version {
-                    versionUndoBanner(doc: doc)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
@@ -737,20 +632,20 @@ struct DocumentSheetView: View {
                 if isEditing {
                     editorContentView
                 } else {
-                    readingHeaderView(doc: doc, linkedTask: linkedTask)
+                    readingHeaderView(doc: doc)
                     readingSectionsView(doc: doc)
                 }
             }
             .frame(maxWidth: 700, alignment: .leading)
-            .padding(.horizontal, 22)
-            .padding(.top, 12)
-            .padding(.bottom, showRevisionBar && !isEditing ? 28 : 52)
+            .padding(.horizontal, 24)
+            .padding(.top, 14)
+            .padding(.bottom, showRevisionBar && !isEditing ? 28 : 56)
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
         .ultronScrollEdgeSoft(.vertical)
         .ultronSafeAreaBar(edge: .top, palette: palette) {
-            topFloatingControlBar(doc: doc)
+            topFloatingControlBar(doc: doc, linkedTask: linkedTask)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if showRevisionBar && !isEditing {
@@ -802,7 +697,7 @@ struct DocumentSheetView: View {
 
     // MARK: - Top Floating Liquid Glass Control Bar (Claude Duet 00-08-18)
 
-    private func topFloatingControlBar(doc: UltronDocument) -> some View {
+    private func topFloatingControlBar(doc: UltronDocument, linkedTask: UltronTask?) -> some View {
         UltronGlassContainer(spacing: 10) {
             HStack(spacing: 10) {
                 if isEditing {
@@ -946,6 +841,15 @@ struct DocumentSheetView: View {
                                 )
                             }
 
+                            if let linkedTask, let onOpenTask {
+                                Button {
+                                    Haptics.tap()
+                                    onOpenTask(linkedTask)
+                                } label: {
+                                    Label("查看关联任务", systemImage: "checklist")
+                                }
+                            }
+
                             Button {
                                 Haptics.success()
                                 MessageBody.copy("# \(doc.title)\n\n\(doc.content)")
@@ -1008,66 +912,6 @@ struct DocumentSheetView: View {
         )
     }
 
-    private func versionUndoBanner(doc: UltronDocument) -> some View {
-        let emerald = DuetDocumentStyle.emerald(palette)
-
-        return HStack(spacing: 8) {
-            Image(systemName: "sparkles")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(emerald)
-
-            Text("已更新至 v\(doc.version)")
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(palette.ink)
-
-            Text("·")
-                .font(.caption)
-                .foregroundStyle(palette.tertiaryInk)
-
-            Button {
-                Haptics.soft()
-                let restored = UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                    documentStore.undoLastVersion(documentID: doc.id)
-                }
-                if let restored {
-                    showFeedback("已撤销至 v\(restored.version)")
-                }
-            } label: {
-                Text("撤销")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.vermilion)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-
-            Spacer(minLength: 4)
-
-            Button {
-                Haptics.soft()
-                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                    dismissedUndoBannerVersion = doc.version
-                }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(palette.tertiaryInk)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("隐藏版本更新提示")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7.5)
-        .background(palette.surface, in: Capsule())
-        .overlay(
-            Capsule()
-                .stroke(palette.hairline, lineWidth: 0.7)
-        )
-    }
-
     private func inlineFeedbackPill(_ text: String) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "checkmark.circle.fill")
@@ -1086,156 +930,94 @@ struct DocumentSheetView: View {
         )
     }
 
-    // MARK: - Reading Title & Metadata Pills
+    // MARK: - Reading Title & Minimalist Single-Line Metadata (1:1 Duet 00-08-18)
 
-    private func readingHeaderView(doc: UltronDocument, linkedTask: UltronTask?) -> some View {
+    private func readingHeaderView(doc: UltronDocument) -> some View {
         let progress = doc.checklistProgress
-        let allDone = progress.total > 0 && progress.completed == progress.total
-        let emerald = DuetDocumentStyle.emerald(palette)
-        let accent = DuetDocumentStyle.kindAccent(doc.kind, palette: palette)
+        let showInlineUndo = !doc.previousVersions.isEmpty
+            && doc.version > 1
+            && dismissedUndoBannerVersion != doc.version
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 7) {
-                HStack(spacing: 4.5) {
-                    Image(systemName: doc.kind.icon)
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text(doc.kind.title)
-                        .font(.caption2.weight(.semibold))
-                }
-                .foregroundStyle(accent)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(DuetDocumentStyle.kindWash(doc.kind, palette: palette), in: Capsule())
-
-                if doc.pinned {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .rotationEffect(.degrees(35))
-                        Text("已固定")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .foregroundStyle(Color.vermilion)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(palette.vermilionWash, in: Capsule())
-                }
-            }
-
+        return VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: doc.title)
-                .font(.title2.weight(.bold))
+                .font(.system(size: 26, weight: .bold))
                 .foregroundStyle(palette.ink)
                 .lineSpacing(3.5)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
-                    metaPill(icon: "calendar", text: DocumentDateFormatters.shortDate(doc.updatedAt))
+            HStack(spacing: 5) {
+                Text(DocumentDateFormatters.shortDate(doc.updatedAt))
+                    .foregroundStyle(palette.tertiaryInk)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
 
-                    if let channelName = doc.channelName, !channelName.isEmpty {
-                        metaPill(icon: "number", text: channelName)
-                    }
+                if let channelName = doc.channelName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !channelName.isEmpty {
+                    Text("·")
+                        .foregroundStyle(palette.tertiaryInk.opacity(0.75))
+                    Text(verbatim: channelName)
+                        .foregroundStyle(palette.tertiaryInk)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
 
+                Text("·")
+                    .foregroundStyle(palette.tertiaryInk.opacity(0.75))
+
+                Button {
+                    Haptics.soft()
+                    showVersionHistory = true
+                } label: {
+                    Text("v\(doc.version)")
+                        .monospacedDigit()
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
+                .accessibilityLabel("查看版本历史，当前第 \(doc.version) 版")
+
+                if progress.total > 0 {
+                    Text("·")
+                        .foregroundStyle(palette.tertiaryInk.opacity(0.75))
+                    Text("已完成 \(progress.completed)/\(progress.total)")
+                        .monospacedDigit()
+                        .foregroundStyle(palette.tertiaryInk)
+                        .contentTransition(.numericText(value: Double(progress.completed)))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
+                }
+
+                if showInlineUndo {
+                    Text("·")
+                        .foregroundStyle(palette.tertiaryInk.opacity(0.75))
                     Button {
                         Haptics.soft()
-                        showVersionHistory = true
+                        let restored = UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            documentStore.undoLastVersion(documentID: doc.id)
+                        }
+                        if let restored {
+                            showFeedback("已撤销至 v\(restored.version)")
+                        }
                     } label: {
-                        HStack(spacing: 3.5) {
-                            Text("v\(doc.version)")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                            if !doc.previousVersions.isEmpty {
-                                Image(systemName: "clock.arrow.circlepath")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                            }
-                        }
-                        .foregroundStyle(palette.secondaryInk)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(palette.surfaceSoft, in: Capsule())
+                        Text("撤销")
+                            .fontWeight(.medium)
+                            .foregroundStyle(DuetDocumentStyle.linkBlue(palette))
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(PressScaleStyle(scale: 0.96))
-                    .accessibilityLabel("查看版本历史，当前第 \(doc.version) 版")
-
-                    if progress.total > 0 {
-                        HStack(spacing: 4.5) {
-                            Image(systemName: allDone ? "checkmark.circle.fill" : "checklist")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(emerald)
-                            Text(allDone ? "已全部完成" : "\(progress.completed)/\(progress.total) 已完成")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(allDone ? emerald : palette.ink.opacity(0.86))
-                                .contentTransition(.numericText(value: Double(progress.completed)))
-                        }
-                        .padding(.horizontal, 9.5)
-                        .padding(.vertical, 5)
-                        .background(
-                            allDone ? DuetDocumentStyle.emeraldWash(palette) : palette.surfaceSoft,
-                            in: Capsule()
-                        )
-                        .overlay(
-                            Capsule()
-                                .stroke(allDone ? DuetDocumentStyle.emeraldBorder(palette) : Color.clear, lineWidth: 0.65)
-                        )
-                    }
-
-                    if let linkedTask {
-                        let isResolved = linkedTask.status == .resolved
-                        Button {
-                            Haptics.tap()
-                            onOpenTask?(linkedTask)
-                        } label: {
-                            HStack(spacing: 4.5) {
-                                Image(systemName: isResolved ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(isResolved ? emerald : DuetDocumentStyle.linkBlue(palette))
-                                Text(verbatim: linkedTask.trimmedTitle)
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(isResolved ? emerald : DuetDocumentStyle.linkBlue(palette))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 9.5)
-                            .padding(.vertical, 5)
-                            .background(
-                                isResolved ? DuetDocumentStyle.emeraldWash(palette) : DuetDocumentStyle.linkBlueWash(palette),
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule()
-                                    .stroke(
-                                        isResolved ? DuetDocumentStyle.emeraldBorder(palette) : DuetDocumentStyle.linkBlueBorder(palette),
-                                        lineWidth: 0.65
-                                    )
-                            )
-                        }
-                        .buttonStyle(PressScaleStyle(scale: 0.96))
-                        .disabled(onOpenTask == nil)
-                        .accessibilityLabel("关联任务：\(linkedTask.trimmedTitle)")
-                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
+                    .accessibilityLabel("撤销最近一次文档修订")
                 }
-                .padding(.vertical, 1)
+
+                Spacer(minLength: 0)
             }
-
-            Rectangle()
-                .fill(palette.hairline)
-                .frame(height: 0.7)
-                .padding(.top, 2)
+            .font(.footnote)
+            .lineLimit(1)
         }
-    }
-
-    private func metaPill(icon: String, text: String) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(palette.tertiaryInk)
-            Text(verbatim: text)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(palette.secondaryInk)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(palette.surfaceSoft, in: Capsule())
+        .padding(.bottom, 4)
     }
 
     // MARK: - Interactive Document Sections
@@ -1326,12 +1108,9 @@ struct DocumentSheetView: View {
                                 .multilineTextAlignment(.leading)
 
                             if isCollapsed {
-                                Text("\(section.blocks.count) 项")
-                                    .font(.caption2.monospacedDigit())
+                                Text("· \(section.blocks.count) 项")
+                                    .font(.caption.monospacedDigit())
                                     .foregroundStyle(palette.tertiaryInk)
-                                    .padding(.horizontal, 6.5)
-                                    .padding(.vertical, 2)
-                                    .background(palette.surfaceSoft, in: Capsule())
                             }
 
                             Spacer(minLength: 0)
@@ -1630,106 +1409,103 @@ struct DocumentSheetView: View {
         }
     }
 
-    // MARK: - Bottom Revision Request Composer (Zero-Freeze Glass)
+    // MARK: - Bottom Revision Request Composer (Pure Duet Capsule, Zero-Freeze Glass)
 
     private func revisionComposerBar(doc: UltronDocument) -> some View {
         let canSend = !trimmedRevisionInstruction.isEmpty && !isRevising
 
-        return VStack(spacing: 8) {
-            if trimmedRevisionInstruction.isEmpty && !isRevising {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 7) {
-                        ForEach(Self.quickRevisionSuggestions(for: doc.kind), id: \.self) { hint in
-                            Button {
-                                Haptics.soft()
-                                revisionInstruction = hint
-                                scheduleRevisionFocus(delayMilliseconds: 20)
-                            } label: {
-                                Text(hint)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(palette.secondaryInk)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 5.5)
-                                    .background(palette.surface, in: Capsule())
-                                    .overlay(
-                                        Capsule()
-                                            .stroke(palette.hairline, lineWidth: 0.65)
-                                    )
-                            }
-                            .buttonStyle(PressScaleStyle(scale: 0.96))
-                        }
+        return HStack(alignment: .bottom, spacing: 6) {
+            Menu {
+                ForEach(Self.quickRevisionSuggestions(for: doc.kind), id: \.self) { hint in
+                    Button {
+                        Haptics.soft()
+                        revisionInstruction = hint
+                        scheduleRevisionFocus(delayMilliseconds: 20)
+                    } label: {
+                        Text(hint)
                     }
-                    .padding(.horizontal, 16)
                 }
-            }
-
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField("向 Ultron 提出修改请求", text: $revisionInstruction, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.body)
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1...4)
-                    .focused($revisionFieldFocused)
-                    .padding(.leading, 14)
-                    .padding(.vertical, 10)
-                    #if os(iOS)
-                    .submitLabel(.send)
-                    #endif
-                    .onSubmit {
-                        submitRevision(doc: doc)
-                    }
-
-                Button {
-                    submitRevision(doc: doc)
-                } label: {
-                    Group {
-                        if isRevising {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(palette.composerActionForeground)
-                        } else {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 14.5, weight: .bold))
-                                .foregroundStyle(
-                                    canSend ? palette.composerActionForeground : palette.tertiaryInk.opacity(0.65)
-                                )
-                        }
-                    }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(palette.secondaryInk)
                     .frame(width: 34, height: 34)
-                    .background(
-                        canSend ? palette.composerActionFill : palette.surfaceSoft,
-                        in: Circle()
-                    )
+                    .contentShape(Circle())
+            }
+            #if os(macOS)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            #endif
+            .padding(.leading, 8)
+            .padding(.bottom, 7)
+            .disabled(isRevising)
+            .accessibilityLabel("插入常用修改请求")
+
+            TextField("向 Ultron 提出修改请求", text: $revisionInstruction, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.body)
+                .foregroundStyle(palette.ink)
+                .lineLimit(1...4)
+                .focused($revisionFieldFocused)
+                .padding(.vertical, 11)
+                #if os(iOS)
+                .submitLabel(.send)
+                #endif
+                .onSubmit {
+                    submitRevision(doc: doc)
                 }
-                .buttonStyle(PressScaleStyle(scale: 0.93))
-                .disabled(!canSend)
-                .padding(.trailing, 7)
-                .padding(.bottom, 7)
-                .accessibilityLabel("发送修改请求")
+
+            Button {
+                submitRevision(doc: doc)
+            } label: {
+                Group {
+                    if isRevising {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(palette.composerActionForeground)
+                    } else {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 14.5, weight: .bold))
+                            .foregroundStyle(
+                                canSend ? palette.composerActionForeground : palette.composerActionForeground.opacity(0.65)
+                            )
+                    }
+                }
+                .frame(width: 36, height: 36)
+                .background(
+                    canSend ? palette.composerActionFill : palette.composerActionFill.opacity(0.32),
+                    in: Circle()
+                )
             }
-            .frame(minHeight: 48)
-            .ultronGlass(
-                .regular,
-                in: RoundedRectangle(cornerRadius: 24, style: .continuous),
-                interactive: false,
-                palette: palette
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(
-                        revisionFieldFocused ? palette.focusBorder : palette.hairline,
-                        lineWidth: revisionFieldFocused ? 1.05 : 0.7
-                    )
-                    .allowsHitTesting(false)
-            }
-            .shadow(
-                color: revisionFieldFocused ? palette.focusGlow : palette.ambientShadow.opacity(0.45),
-                radius: 10,
-                x: 0,
-                y: 3
-            )
-            .padding(.horizontal, 16)
+            .buttonStyle(PressScaleStyle(scale: 0.93))
+            .disabled(!canSend)
+            .padding(.trailing, 7)
+            .padding(.bottom, 6)
+            .accessibilityLabel("发送修改请求")
         }
+        .frame(minHeight: 50)
+        .ultronGlass(
+            .regular,
+            in: RoundedRectangle(cornerRadius: 25, style: .continuous),
+            interactive: false,
+            palette: palette
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 25, style: .continuous)
+                .stroke(
+                    revisionFieldFocused ? palette.focusBorder : palette.hairline,
+                    lineWidth: revisionFieldFocused ? 1.0 : 0.65
+                )
+                .allowsHitTesting(false)
+        }
+        .shadow(
+            color: revisionFieldFocused ? palette.focusGlow : palette.ambientShadow.opacity(0.45),
+            radius: 10,
+            x: 0,
+            y: 3
+        )
+        .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 12)
         .background {
@@ -2451,24 +2227,6 @@ struct ChannelHubSheetView: View {
                 .accessibilityLabel("关闭频道中枢")
 
                 Spacer()
-
-                Button {
-                    Haptics.tap()
-                    onCreateDocument()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 12.5, weight: .bold))
-                        Text("新建文档")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(palette.ink)
-                    .padding(.horizontal, 13)
-                    .frame(height: 38)
-                    .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
-                }
-                .buttonStyle(PressScaleStyle(scale: 0.96))
-                .accessibilityLabel("在此频道新建文档")
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
@@ -2544,58 +2302,35 @@ struct ChannelHubSheetView: View {
         .padding(.top, 2)
     }
 
-    // MARK: - 重要任务 Section
+    // MARK: - 重要任务 Section (1:1 Duet Frameless Flat Rows)
 
     private func importantTasksSection(tasks: [UltronTask]) -> some View {
-        let emerald = DuetDocumentStyle.emerald(palette)
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 5) {
                 Text("重要任务")
-                    .font(.footnote.weight(.semibold))
+                    .font(.subheadline)
                     .foregroundStyle(palette.secondaryInk)
                 if !tasks.isEmpty {
                     Text("· \(tasks.count)")
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(palette.tertiaryInk)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(palette.secondaryInk)
                         .contentTransition(.numericText(value: Double(tasks.count)))
                 }
                 Spacer()
             }
-            .padding(.horizontal, 2)
 
             if tasks.isEmpty {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(emerald)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("一切平静")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(palette.ink.opacity(0.90))
-                        Text("这个频道目前没有待处理的任务")
-                            .font(.caption)
-                            .foregroundStyle(palette.secondaryInk)
-                    }
-
-                    Spacer(minLength: 0)
+                HStack(spacing: 7) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.tertiaryInk)
+                    Text("一切平静")
+                        .font(.subheadline)
+                        .foregroundStyle(palette.secondaryInk)
                 }
-                .padding(.horizontal, 15)
-                .padding(.vertical, 15)
-                .background(
-                    palette.surface.opacity(palette.isDark ? 0.50 : 0.72),
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(
-                            palette.tertiaryInk.opacity(palette.isDark ? 0.26 : 0.22),
-                            style: StrokeStyle(lineWidth: 0.9, dash: [5, 4.5])
-                        )
-                )
+                .padding(.vertical, 8)
             } else {
-                LazyVStack(spacing: 8) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(tasks) { task in
                         channelTaskRow(task)
                     }
@@ -2607,38 +2342,63 @@ struct ChannelHubSheetView: View {
     private func channelTaskRow(_ task: UltronTask) -> some View {
         let isCompleting = completingTaskIDs.contains(task.id)
         let emerald = DuetDocumentStyle.emerald(palette)
+        let reviewBrown = DuetDocumentStyle.reviewBrown(palette)
+        let isReview = task.status == .awaitingReview
+        let reviewPrefix: String = {
+            let joined = [task.title, task.note ?? "", task.sourceLinePreview ?? ""].joined(separator: " ")
+            if joined.contains("输入") || joined.contains("补充") || joined.contains("澄清") || joined.contains("?") || joined.contains("？") {
+                return "需要您输入"
+            }
+            return "待您确认"
+        }()
+        let plainSubtitleParts: [String] = [
+            task.dueLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+            task.trimmedNote ?? task.sourceLinePreview
+        ].compactMap { value in
+            guard let value, !value.isEmpty else { return nil }
+            return value
+        }
 
-        return HStack(alignment: .top, spacing: 11) {
+        return HStack(alignment: .top, spacing: 12) {
             Button {
                 triggerTaskCompletion(task)
             } label: {
                 ZStack {
                     if isCompleting {
                         Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 19.5, weight: .semibold))
+                            .font(.system(size: 22, weight: .semibold))
                             .foregroundStyle(emerald)
                             .transition(.scale(scale: 0.72).combined(with: .opacity))
+                    } else if isReview {
+                        Circle()
+                            .stroke(palette.tertiaryInk.opacity(palette.isDark ? 0.28 : 0.24), lineWidth: 1.8)
+                        Circle()
+                            .trim(from: 0.0, to: 0.64)
+                            .stroke(
+                                AngularGradient(
+                                    gradient: Gradient(stops: [
+                                        .init(color: reviewBrown.opacity(0.18), location: 0.0),
+                                        .init(color: reviewBrown, location: 0.42),
+                                        .init(color: reviewBrown.opacity(0.62), location: 0.64)
+                                    ]),
+                                    center: .center
+                                ),
+                                style: StrokeStyle(lineWidth: 1.85, lineCap: .round)
+                            )
+                            .rotationEffect(.degrees(-82))
                     } else {
                         Circle()
                             .stroke(
-                                task.status == .awaitingReview
-                                    ? Color.amberWarm.opacity(0.75)
-                                    : (task.isStarred ? Color.amberWarm.opacity(0.70) : palette.tertiaryInk.opacity(0.48)),
+                                task.isStarred ? reviewBrown.opacity(0.60) : palette.tertiaryInk.opacity(palette.isDark ? 0.42 : 0.36),
                                 lineWidth: 1.5
                             )
-                            .frame(width: 18.5, height: 18.5)
-                        if task.isStarred && task.status != .awaitingReview {
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 8.5, weight: .semibold))
-                                .foregroundStyle(Color.amberWarm)
-                        }
                     }
                 }
-                .frame(width: 21, height: 21)
+                .frame(width: 22, height: 22)
                 .scaleEffect(isCompleting && !reduceMotion ? 1.12 : 1.0)
                 .animation(UltronMotion.resolve(UltronMotion.pop, reduceMotion: reduceMotion), value: isCompleting)
-                .padding(.top, 1.5)
-                .contentShape(Rectangle().inset(by: -7))
+                .padding(.top, 1)
+                .contentShape(Rectangle().inset(by: -8))
             }
             .buttonStyle(.plain)
             .disabled(isCompleting)
@@ -2649,46 +2409,39 @@ struct ChannelHubSheetView: View {
                 onOpenTask(task)
             } label: {
                 VStack(alignment: .leading, spacing: 3.5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(verbatim: task.trimmedTitle)
-                            .font(.subheadline.weight(.medium))
+                            .font(.system(size: 16, weight: .semibold))
                             .strikethrough(isCompleting, color: palette.tertiaryInk.opacity(0.75))
                             .foregroundStyle(isCompleting ? palette.tertiaryInk : palette.ink)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
 
-                        Spacer(minLength: 4)
+                        Spacer(minLength: 6)
 
                         Text(DocumentDateFormatters.relativeDate(task.updatedAt))
-                            .font(.caption2.monospacedDigit())
+                            .font(.system(size: 13).monospacedDigit())
                             .foregroundStyle(palette.tertiaryInk)
+                            .lineLimit(1)
                     }
 
-                    if task.status == .awaitingReview || task.dueLabel != nil || task.trimmedNote != nil {
-                        HStack(spacing: 6) {
-                            if task.status == .awaitingReview {
-                                Text("待审阅")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(Color.amberWarm)
-                                    .padding(.horizontal, 6.5)
-                                    .padding(.vertical, 2)
-                                    .background(palette.amberWash, in: Capsule())
-                            }
-                            if let due = task.dueLabel, !due.isEmpty {
-                                Text(verbatim: due)
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(Color.vermilion.opacity(0.92))
-                                    .padding(.horizontal, 6.5)
-                                    .padding(.vertical, 2)
-                                    .background(palette.vermilionWash, in: Capsule())
-                            }
-                            if let note = task.trimmedNote {
-                                Text(verbatim: note)
-                                    .font(.caption)
-                                    .foregroundStyle(palette.secondaryInk)
-                                    .lineLimit(1)
-                            }
-                        }
+                    if isReview {
+                        let summary = task.trimmedNote ?? task.sourceLinePreview
+                        Text(Self.reviewSubtitleAttributedString(
+                            prefix: reviewPrefix,
+                            summary: summary,
+                            prefixColor: isCompleting ? emerald : reviewBrown,
+                            summaryColor: palette.tertiaryInk
+                        ))
+                        .font(.system(size: 13.5))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    } else if !plainSubtitleParts.isEmpty {
+                        Text(verbatim: plainSubtitleParts.joined(separator: " · "))
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(palette.tertiaryInk)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2696,14 +2449,27 @@ struct ChannelHubSheetView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 13.5)
-        .padding(.vertical, 11.5)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .stroke(isCompleting ? DuetDocumentStyle.emeraldBorder(palette) : palette.hairline, lineWidth: isCompleting ? 0.9 : 0.65)
-        )
-        .opacity(isCompleting ? 0.78 : 1.0)
+        .opacity(isCompleting ? 0.72 : 1.0)
+    }
+
+    private static func reviewSubtitleAttributedString(
+        prefix: String,
+        summary: String?,
+        prefixColor: Color,
+        summaryColor: Color
+    ) -> AttributedString {
+        var result = AttributedString(prefix)
+        result.foregroundColor = prefixColor
+        if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            var separator = AttributedString(" · ")
+            separator.foregroundColor = prefixColor.opacity(0.75)
+            result.append(separator)
+
+            var body = AttributedString(summary)
+            body.foregroundColor = summaryColor
+            result.append(body)
+        }
+        return result
     }
 
     private func triggerTaskCompletion(_ task: UltronTask) {
@@ -2749,7 +2515,7 @@ struct ChannelHubSheetView: View {
         }
     }
 
-    // MARK: - 在此创建的内容 (2-Up Document Card Wall)
+    // MARK: - 在此创建的内容 (Restrained 2-Up White Paper Cards)
 
     private func createdDocumentsSection(docs: [UltronDocument]) -> some View {
         let columns = [
@@ -2757,15 +2523,15 @@ struct ChannelHubSheetView: View {
             GridItem(.flexible(), spacing: 11)
         ]
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 5) {
                 Text("在此创建的内容")
-                    .font(.footnote.weight(.semibold))
+                    .font(.subheadline)
                     .foregroundStyle(palette.secondaryInk)
                 if !docs.isEmpty {
                     Text("· \(docs.count)")
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(palette.tertiaryInk)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(palette.secondaryInk)
                         .contentTransition(.numericText(value: Double(docs.count)))
                 }
                 Spacer()
@@ -2773,65 +2539,36 @@ struct ChannelHubSheetView: View {
                     Haptics.tap()
                     onCreateDocument()
                 } label: {
-                    HStack(spacing: 3.5) {
+                    HStack(spacing: 3) {
                         Image(systemName: "plus")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("新建文档")
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 11, weight: .medium))
+                        Text("新建")
+                            .font(.footnote.weight(.medium))
                     }
-                    .foregroundStyle(DuetDocumentStyle.linkBlue(palette))
-                    .padding(.horizontal, 9.5)
-                    .padding(.vertical, 4.5)
-                    .background(DuetDocumentStyle.linkBlueWash(palette), in: Capsule())
+                    .foregroundStyle(palette.secondaryInk)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(PressScaleStyle(scale: 0.96))
+                .buttonStyle(.plain)
+                .accessibilityLabel("在此频道新建文档")
             }
-            .padding(.horizontal, 2)
 
             if docs.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "doc.text")
-                        .font(.system(size: 24, weight: .light))
-                        .foregroundStyle(palette.tertiaryInk)
-                    Text("还没有在这里沉淀文档")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(palette.ink.opacity(0.88))
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("还没有沉淀文档")
+                        .font(.subheadline)
+                        .foregroundStyle(palette.secondaryInk)
                     Text("与 Ultron 整理清单、方案或草稿后，会以可勾选卡片自动沉淀在这里。")
                         .font(.caption)
-                        .foregroundStyle(palette.secondaryInk)
-                        .multilineTextAlignment(.center)
+                        .foregroundStyle(palette.tertiaryInk)
                         .lineSpacing(3)
-                    Button {
-                        Haptics.tap()
-                        onCreateDocument()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11.5, weight: .bold))
-                            Text("新建文档")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(palette.composerActionForeground)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(palette.composerActionFill, in: Capsule())
-                    }
-                    .buttonStyle(PressScaleStyle(scale: 0.96))
-                    .padding(.top, 2)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 22)
-                .padding(.vertical, 26)
-                .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(palette.hairline, lineWidth: 0.65)
-                )
+                .padding(.vertical, 10)
             } else {
                 LazyVGrid(columns: columns, spacing: 11) {
                     ForEach(docs) { doc in
                         channelDocumentGridCard(doc)
-                            .ultronZoomSource(id: "hub-\(doc.id.uuidString)", in: zoomNamespace, cornerRadius: 16)
+                            .ultronZoomSource(id: "hub-\(doc.id.uuidString)", in: zoomNamespace, cornerRadius: 14)
                     }
                 }
             }
@@ -2839,58 +2576,14 @@ struct ChannelHubSheetView: View {
     }
 
     private func channelDocumentGridCard(_ doc: UltronDocument) -> some View {
-        let accent = DuetDocumentStyle.kindAccent(doc.kind, palette: palette)
-        let emerald = DuetDocumentStyle.emerald(palette)
         let progress = doc.checklistProgress
-        let allDone = progress.total > 0 && progress.completed == progress.total
         let snippet = doc.previewSnippet
 
         return Button {
             Haptics.tap()
             onOpenDocument(doc)
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    ZStack {
-                        Circle()
-                            .fill(DuetDocumentStyle.kindWash(doc.kind, palette: palette))
-                        Image(systemName: doc.kind.icon)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(accent)
-                    }
-                    .frame(width: 24, height: 24)
-                    .accessibilityHidden(true)
-
-                    if doc.pinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color.vermilion.opacity(0.88))
-                            .rotationEffect(.degrees(35))
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if progress.total > 0 {
-                        HStack(spacing: 2.5) {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 8.5, weight: .bold))
-                            Text("\(progress.completed)/\(progress.total)")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                        }
-                        .foregroundStyle(allDone ? emerald : palette.secondaryInk)
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            allDone ? DuetDocumentStyle.emeraldWash(palette) : palette.surfaceSoft,
-                            in: Capsule()
-                        )
-                    } else if doc.version > 1 {
-                        Text("v\(doc.version)")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(palette.tertiaryInk)
-                    }
-                }
-
+            VStack(alignment: .leading, spacing: 7) {
                 Text(verbatim: doc.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(palette.ink)
@@ -2904,13 +2597,17 @@ struct ChannelHubSheetView: View {
                     .lineLimit(3)
                     .multilineTextAlignment(.leading)
 
-                Spacer(minLength: 2)
+                Spacer(minLength: 4)
 
                 HStack(spacing: 4) {
                     Text(DocumentDateFormatters.shortDate(doc.updatedAt))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(palette.tertiaryInk)
-                    if doc.version > 1 && progress.total > 0 {
+                    if progress.total > 0 {
+                        Text("· \(progress.completed)/\(progress.total)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(palette.tertiaryInk)
+                    } else if doc.version > 1 {
                         Text("· v\(doc.version)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(palette.tertiaryInk)
@@ -2919,14 +2616,13 @@ struct ChannelHubSheetView: View {
                 }
             }
             .padding(13)
-            .frame(maxWidth: .infinity, minHeight: 152, alignment: .topLeading)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .frame(maxWidth: .infinity, minHeight: 136, alignment: .topLeading)
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(palette.hairline, lineWidth: 0.7)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(palette.hairline, lineWidth: 0.6)
             )
-            .shadow(color: palette.shadow.opacity(0.65), radius: 5, x: 0, y: 2)
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(PressScaleStyle(scale: 0.975))
         .accessibilityLabel("打开\(doc.kind.title)：\(doc.title)")

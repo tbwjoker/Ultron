@@ -39,25 +39,25 @@ struct UltronPalette: Equatable, Sendable {
             : Color(red: 0.949, green: 0.943, blue: 0.928)
     }
 
-    /// Warm soft apricot-terracotta bubble for user messages (Claude Duet style)
+    /// Gentle warm blush-apricot bubble for user messages (#F4DCDA light / warm dark rose-brown dark, 1:1 Claude Duet)
     var userBubble: Color {
         isDark
-            ? Color(red: 0.255, green: 0.176, blue: 0.145)
-            : Color(red: 0.945, green: 0.855, blue: 0.808)
+            ? Color(red: 0.275, green: 0.184, blue: 0.180)
+            : Color(red: 0.957, green: 0.863, blue: 0.855)
     }
 
-    /// Soft warm-stone rounded bubble surface for AI replies (#EFECE6 light / #242320 dark)
+    /// Ultra-soft warm-stone rounded bubble surface for AI replies (#F2F1EC light / #242320 dark, 1:1 Claude Duet)
     var aiBubbleSurface: Color {
         isDark
             ? Color(red: 0.141, green: 0.137, blue: 0.125)
-            : Color(red: 0.937, green: 0.925, blue: 0.902)
+            : Color(red: 0.949, green: 0.945, blue: 0.925)
     }
 
-    /// Whisper-light stroke around AI replies (crisp edge in dark mode)
+    /// Nearly invisible stroke around AI replies for Duet's borderless stone air-cushion feel
     var aiBubbleBorder: Color {
         isDark
-            ? Color.white.opacity(0.105)
-            : Color(red: 0.22, green: 0.18, blue: 0.14).opacity(0.065)
+            ? Color.white.opacity(0.095)
+            : Color.black.opacity(0.03)
     }
 
     /// Code block & table surface
@@ -193,17 +193,29 @@ struct UltronPalette: Equatable, Sendable {
         Color.vermilion.opacity(isDark ? 0.15 : 0.10)
     }
 
-    /// Active tab indicator pill inside the floating Liquid Glass Dock (plush frosted inner pill over outer glass)
+    /// Active tab indicator pill inside the floating Liquid Glass Dock (borderless soft oval, 1:1 Claude Duet)
     var dockActivePillFill: Color {
         isDark
-            ? Color.white.opacity(0.165)
-            : Color(red: 0.135, green: 0.128, blue: 0.120).opacity(0.092)
+            ? Color.white.opacity(0.135)
+            : Color.black.opacity(0.068)
     }
 
     var dockActivePillStroke: Color {
+        .clear
+    }
+
+    /// Claude Duet inline underlined link blue (documents & active tasks)
+    var duetLinkBlue: Color {
         isDark
-            ? Color.white.opacity(0.20)
-            : Color.white.opacity(0.84)
+            ? Color(red: 0.47, green: 0.67, blue: 0.95)
+            : Color(red: 0.196, green: 0.408, blue: 0.710)
+    }
+
+    /// Whisper-light warm rose-terracotta tint for the Duet wavy "新回复" divider
+    var duetWaveTint: Color {
+        isDark
+            ? Color(red: 0.84, green: 0.56, blue: 0.48).opacity(0.42)
+            : Color(red: 0.82, green: 0.58, blue: 0.52).opacity(0.46)
     }
 
     /// Claude Duet solid primary action circle fill in floating composers (deep ink in light, warm white in dark)
@@ -226,10 +238,10 @@ struct UltronPalette: Equatable, Sendable {
 enum UltronDockMetrics {
     /// Bottom 3-tab Liquid Glass capsule height (full round pill)
     static let barHeight: CGFloat = 58
-    /// Inner inset around the active pill inside the 58pt dock capsule (yields 48pt active pill)
-    static let barInnerPadding: CGFloat = 5
+    /// Inner inset around the active pill inside the 58pt dock capsule (yields 50pt borderless active pill)
+    static let barInnerPadding: CGFloat = 4
     /// Selected inner pill height (`barHeight - 2 * barInnerPadding`)
-    static let activePillHeight: CGFloat = 48
+    static let activePillHeight: CGFloat = 50
     /// Plush rounded icon point size inside the 3-tab dock
     static let tabIconSize: CGFloat = 21.5
     /// Accessibility-size icon point size when text label is also displayed
