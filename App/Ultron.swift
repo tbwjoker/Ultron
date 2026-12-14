@@ -839,6 +839,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var clarifyDrafts: [String: ClarifyDraftState] = [:]
     @State private var recentlySnoozedClarifyID: String? = nil
     @State private var clarifySnoozeUndoTask: Task<Void, Never>?
+    @State private var pendingArchiveConversation: Conversation?
+    @State private var archivingConversationID: String?
     @State private var activeTurnTask: Task<Void, Never>?
     @State private var activeTurnGeneration = 0
     @State private var activeReplyQuote: ReplyQuoteContext?
@@ -1704,6 +1706,23 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .ignoresSafeArea()
             }
             #endif
+            .alert(
+                "要归档 #\(pendingArchiveConversation.map { channels.displayName(for: $0) } ?? "") 吗？",
+                isPresented: Binding(
+                    get: { pendingArchiveConversation != nil },
+                    set: { if !$0 { pendingArchiveConversation = nil } }
+                ),
+                presenting: pendingArchiveConversation
+            ) { item in
+                Button("取消", role: .cancel) { pendingArchiveConversation = nil }
+                Button("归档", role: .destructive) {
+                    pendingArchiveConversation = nil
+                    performArchiveConversation(item, true)
+                }
+            } message: { item in
+                let count = taskStore.tasks.filter { $0.channelID == item.id && $0.status != .resolved }.count
+                Text("此频道还有 \(count) 个未完成任务。归档后频道将从活跃列表隐藏，可随时在「已归档」中恢复。\n\n归档不等于取消任务，也不会自动暂停定时任务。")
+            }
     }
 
     private var drawerStageContainer: some View {
@@ -1753,7 +1772,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         selectPrimary: selectPrimaryChannelFromDrawer,
                         restoreArchived: { item in archiveConversation(item, false) },
                         syncSummary: cloudSyncDrawerSummary,
-                        hasLoadedTrash: hasLoadedTrash
+                        hasLoadedTrash: hasLoadedTrash,
+                        archivingID: archivingConversationID
                     )
                 }
 
@@ -12798,12 +12818,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     /// Archives first (which closes the live session and is recoverable), then deletes for good.
     private func deleteConversation(_ item: Conversation) {
+        let name = channels.displayName(for: item)
         #if DEBUG
         if isPreviewMode {
             history.removeAll { $0.id == item.id }
             trashHistory.removeAll { $0.id == item.id }
             channels.detachSession(item.id)
-            showToast("已删除", icon: "trash", iconColor: palette.secondaryInk, placement: showHistory ? .bottom : .top)
+            showToast("已删除 #\(name)", icon: "trash", iconColor: palette.secondaryInk, showsDismissButton: true, placement: .bottom)
             return
         }
         #endif
@@ -12842,11 +12863,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 channels.detachSession(item.id)
                 trashHistory.removeAll { $0.id == item.id }
                 showToast(
-                    "已删除",
+                    "已删除 #\(name)",
                     icon: "trash",
                     iconColor: palette.secondaryInk,
                     duration: 2.4,
-                    placement: showHistory ? .bottom : .top
+                    showsDismissButton: true,
+                    placement: .bottom
                 )
             } catch {
                 if archivedOnly && !trashHistory.contains(where: { $0.id == item.id }) {
@@ -12865,6 +12887,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func archiveConversation(_ item: Conversation, _ archived: Bool) {
+        if archived && taskStore.tasks.contains(where: { $0.channelID == item.id && $0.status != .resolved }) {
+            pendingArchiveConversation = item
+            return
+        }
+        performArchiveConversation(item, archived)
+    }
+
+    private func performArchiveConversation(_ item: Conversation, _ archived: Bool) {
         let rawName = channels.displayName(for: item).trimmingCharacters(in: .whitespacesAndNewlines)
         let shortName = rawName.isEmpty
             ? "频道"
@@ -12945,10 +12975,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             return
         }
         let isCurrent = activeSessionID == item.id
+        archivingConversationID = item.id
         if archived { historyLoading = true } else { trashLoading = true }
 
         Task {
             defer {
+                archivingConversationID = nil
                 historyLoading = false
                 trashLoading = false
                 finishSyncAfterRestore()
@@ -13266,9 +13298,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func archiveCurrentChannelFromHome() {
         guard let sid = activeSessionID else { return }
         let conversation = activeConversationSnapshot(for: sid)
-        if isPreviewMode || !gatewayBusy {
-            isShowingChannelHome = false
-        }
         archiveConversation(conversation, true)
     }
 

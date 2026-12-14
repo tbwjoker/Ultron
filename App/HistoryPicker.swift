@@ -39,6 +39,7 @@ struct HistoryPicker: View {
     var syncSummary: String? = nil
     /// Indicates archived items have already been fetched from the server; when `true` and `trashItems` is empty, hides the empty `已归档` section.
     var hasLoadedTrash: Bool = false
+    var archivingID: String? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
@@ -78,7 +79,8 @@ struct HistoryPicker: View {
         selectPrimary: (() -> Void)? = nil,
         restoreArchived: ((Conversation) -> Void)? = nil,
         syncSummary: String? = nil,
-        hasLoadedTrash: Bool = false
+        hasLoadedTrash: Bool = false,
+        archivingID: String? = nil
     ) {
         self.items = items
         self.trashItems = trashItems
@@ -107,6 +109,7 @@ struct HistoryPicker: View {
         self.restoreArchived = restoreArchived
         self.syncSummary = syncSummary
         self.hasLoadedTrash = hasLoadedTrash
+        self.archivingID = archivingID
     }
 
     private var palette: UltronPalette { UltronPalette(scheme: scheme) }
@@ -550,6 +553,7 @@ struct HistoryPicker: View {
                     treeLineColor: treeLineColor,
                     isCurrent: isCurrent,
                     isUnread: isUnread(entry.item),
+                    isArchiving: archivingID == entry.item.id,
                     palette: palette,
                     action: {
                         Haptics.tap()
@@ -974,6 +978,7 @@ private struct ProjectChannelRow: View {
     let treeLineColor: Color
     let isCurrent: Bool
     var isUnread: Bool = false
+    var isArchiving: Bool = false
     let palette: UltronPalette
     let action: () -> Void
 
@@ -1008,6 +1013,11 @@ private struct ProjectChannelRow: View {
                 Spacer(minLength: 8)
 
                 HStack(spacing: 7) {
+                    if isArchiving {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityLabel("正在归档")
+                    }
                     if let time = compactChannelTime(item.date) {
                         Text(time)
                             .font(.caption.monospacedDigit())
