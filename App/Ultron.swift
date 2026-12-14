@@ -2475,27 +2475,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     @ViewBuilder
     private var centerEmblemVisual: some View {
-        HStack(spacing: 8) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                    .fill(palette.vermilionWash)
-                AssistantMark(mode: centerMarkMode)
-                    .frame(width: 17, height: 17)
-            }
-            .frame(width: 24, height: 24)
-            .accessibilityHidden(true)
-
-            Text("Ultron")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(palette.ink)
-                .lineLimit(1)
-        }
-        .padding(.leading, 10)
-        .padding(.trailing, 14)
-        .frame(height: 44)
-        .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
-        .contentShape(Capsule())
-        .frame(maxWidth: 166)
+        AssistantMark(mode: centerMarkMode)
+            .frame(width: 22, height: 22)
+            .frame(width: 44, height: 44)
+            .ultronGlass(.regular, in: Circle(), interactive: true, palette: palette)
+            .contentShape(Circle())
     }
 
     private var rightTopControlCluster: some View {
