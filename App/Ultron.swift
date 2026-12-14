@@ -1200,7 +1200,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         case .serverRunning:
             return .thinking
         default:
-            return .idle
+            // 正在打字时顶部图标跟着“分裂又合上”
+            let composing = typing && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return composing ? .userTyping : .idle
         }
     }
 
