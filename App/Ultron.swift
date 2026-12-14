@@ -7338,26 +7338,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             },
             trailing: {
-                if holdingChatMic {
-                    let micFill: Color = holdToTalkCancelTriggered ? palette.surfaceSoft : Color.vermilion
-                    let micFg: Color = holdToTalkCancelTriggered ? Color.vermilion : Color.white
-
-                    Image(systemName: holdToTalkCancelTriggered ? "mic.slash.fill" : "mic.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(micFg)
-                        .contentTransition(.symbolEffect(.replace.downUp))
-                        .frame(
-                            width: UltronDockMetrics.composerActionSize,
-                            height: UltronDockMetrics.composerActionSize
-                        )
-                        .background(micFill, in: Circle())
-                        .scaleEffect(!reduceMotion ? 1.08 : 1.0)
-                        .contentShape(Circle())
-                        .gesture(holdOrTapVoiceGesture(target: .chat))
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityAddTraits(.isButton)
-                        .accessibilityLabel("端侧语音速记（按住说话）")
-                } else if composerActionState == .voice {
+                if holdingChatMic || composerActionState == .voice {
                     HStack(spacing: 6) {
                         Button {
                             startVoiceCapture(eveningUnload: false, target: .chat)
@@ -7369,22 +7350,32 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(PressScaleStyle(scale: 0.90))
+                        .opacity(holdingChatMic ? 0 : 1)
+                        .allowsHitTesting(!holdingChatMic)
                         .accessibilityLabel("语音听写")
 
-                        Image(systemName: "waveform")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(palette.composerActionForeground)
+                        let micFill: Color = holdingChatMic
+                            ? (holdToTalkCancelTriggered ? palette.surfaceSoft : Color.vermilion)
+                            : palette.composerActionFill
+                        let micForeground: Color = holdingChatMic
+                            ? (holdToTalkCancelTriggered ? Color.vermilion : Color.white)
+                            : palette.composerActionForeground
+                        Image(systemName: holdingChatMic
+                            ? (holdToTalkCancelTriggered ? "mic.slash.fill" : "mic.fill")
+                            : "waveform")
+                            .font(.system(size: holdingChatMic ? 16 : 17, weight: .semibold))
+                            .foregroundStyle(micForeground)
                             .frame(
                                 width: UltronDockMetrics.composerActionSize,
                                 height: UltronDockMetrics.composerActionSize
                             )
-                            .background(palette.composerActionFill, in: Circle())
-                            .scaleEffect(sendPopScale)
+                            .background(micFill, in: Circle())
+                            .scaleEffect(holdingChatMic && !reduceMotion ? 1.08 : sendPopScale)
                             .contentShape(Circle())
                             .gesture(holdOrTapVoiceGesture(target: .chat))
                             .accessibilityElement(children: .ignore)
                             .accessibilityAddTraits(.isButton)
-                            .accessibilityLabel("端侧语音速记（轻点或按住说话）")
+                            .accessibilityLabel(holdingChatMic ? "端侧语音速记（按住说话）" : "端侧语音速记（轻点或按住说话）")
                     }
                 } else {
                     Button(action: handlePrimaryComposerAction) {
