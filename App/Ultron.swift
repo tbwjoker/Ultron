@@ -6683,6 +6683,47 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         lines[replyIndex].steps[idx].state = .done
                     }
                 }
+                if lines.indices.contains(replyIndex) {
+                    let replyLine = lines[replyIndex]
+                    let finalDisplayText = AssistantActions.extract(replyLine.text).display
+                    let finalSplit = DocumentStreamSplitter.split(finalDisplayText, isStreaming: false)
+                    let cleanReplyPreview = finalSplit.prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? (finalSplit.completedDocs.first.map { "📄 \($0.title)" } ?? finalDisplayText)
+                        : finalSplit.prose
+                    ingestCompletedDocuments(
+                        from: replyLine,
+                        sessionID: targetSessionID,
+                        channelName: activeChannelDisplayName
+                    )
+                    let now = Date()
+                    if let idx = history.firstIndex(where: { $0.id == targetSessionID }) {
+                        let old = history[idx]
+                        history[idx] = Conversation(
+                            id: targetSessionID,
+                            title: old.title,
+                            opening: old.opening,
+                            answer: Conversation.clean(cleanReplyPreview) ?? old.answer,
+                            date: now,
+                            count: max(old.count, lines.count)
+                        )
+                    } else {
+                        history.insert(
+                            Conversation(
+                                id: targetSessionID,
+                                title: currentTitle ?? ChannelStore.primaryChannelName,
+                                opening: nil,
+                                answer: Conversation.clean(cleanReplyPreview),
+                                date: now,
+                                count: lines.count
+                            ),
+                            at: 0
+                        )
+                    }
+                    lastSeenSessionUpdatedAt[targetSessionID] = now
+                    lastSeenSessionCount[targetSessionID] = lines.count
+                    currentSessionDate = now
+                    snapshotCache.saveConversations(history)
+                }
                 if gateway.selected == targetSessionID {
                     snapshotCache.saveLines(lines, for: targetSessionID)
                 }
@@ -6690,6 +6731,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 syncState = .idle
                 backfillLineTimestamps()
                 refreshCachedFollowUpSuggestions(allowWhileSending: true)
+                if !queuedPrompts.isEmpty && phase == .active {
+                    queueDrainTask?.cancel()
+                    queueDrainTask = Task {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            drainNextQueuedPromptIfReady()
+                        }
+                    }
+                }
             } catch is CancellationError {
                 return
             } catch GateError.cancelled {
