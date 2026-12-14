@@ -626,6 +626,7 @@ struct TaskThreadSheetView: View {
     @State private var scrollRequestID: Int = 0
     @State private var localNotice: LocalNotice?
     @State private var localNoticeTask: Task<Void, Never>?
+    @State private var completionBurstStart: Date?
 
     // Isolated local on-device voice dictation state (used when `onStartVoiceInput == nil && voiceEngine != nil`)
     @State private var isLocalVoiceActive: Bool = false
@@ -819,6 +820,13 @@ struct TaskThreadSheetView: View {
             }
         }
         .background(palette.paper.ignoresSafeArea())
+        .overlay {
+            if let completionBurstStart, !reduceMotion {
+                TaskCompletionBurst(startDate: completionBurstStart)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         .navigationBarBackButtonHidden(true)
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
@@ -1707,6 +1715,16 @@ struct TaskThreadSheetView: View {
             onToggleComplete(targetTask)
         } else {
             Haptics.success()
+            if !reduceMotion {
+                let startedAt = Date()
+                completionBurstStart = startedAt
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(1_300))
+                    if completionBurstStart == startedAt {
+                        completionBurstStart = nil
+                    }
+                }
+            }
             onToggleComplete(targetTask)
             let title = targetTask.trimmedTitle
             let shortTitle = title.count > 16 ? String(title.prefix(15)) + "…" : title
@@ -1893,6 +1911,38 @@ struct TaskThreadSheetView: View {
         localNoticeTask?.cancel()
         localNoticeTask = nil
         localNotice = nil
+    }
+}
+
+private struct TaskCompletionBurst: View {
+    let startDate: Date
+    @State private var progress: CGFloat = 0
+
+    private let colors: [Color] = [.vermilion, .amberWarm, .jade, .blue, .pink]
+
+    var body: some View {
+        GeometryReader { geometry in
+            Canvas { context, size in
+                guard progress < 1 else { return }
+                let center = CGPoint(x: size.width * 0.5, y: size.height * 0.42)
+                for index in 0..<12 {
+                    let angle = Double(index) * (Double.pi * 2 / 12) - Double.pi / 2
+                    let distance = CGFloat(28 + (index % 3) * 5) + progress * 100
+                    let x = center.x + CGFloat(cos(angle)) * distance
+                    let y = center.y + CGFloat(sin(angle)) * distance + progress * progress * 34
+                    let rect = CGRect(x: x - 3, y: y - 5, width: 6, height: 10)
+                    let shape = Path(roundedRect: rect, cornerRadius: 1.5)
+                    context.fill(shape, with: .color(colors[index % colors.count].opacity(1 - progress)))
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .onAppear {
+                withAnimation(.easeOut(duration: 1.1)) {
+                    progress = 1
+                }
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 

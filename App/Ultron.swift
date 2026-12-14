@@ -4565,13 +4565,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
                 .foregroundStyle(palette.tertiaryInk)
             case .read:
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(palette.tertiaryInk)
-                        .frame(width: 6, height: 6)
-                    Text("已读")
-                }
-                .foregroundStyle(palette.tertiaryInk)
+                Text("已读")
+                    .foregroundStyle(palette.tertiaryInk)
             case .deliveredThinking:
                 HStack(spacing: 4) {
                     PulseDot(color: .vermilion, size: 5, active: true)

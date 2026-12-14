@@ -393,15 +393,8 @@ struct MessageLongPressOverlay<BubbleContent: View>: View {
     private let verticalGap: CGFloat = 10
     private let edgeInset: CGFloat = 16
 
-    private var hasExtraSection: Bool {
-        config.isMine ? (config.rawCopyText != nil && onCopyRaw != nil) : true
-    }
-
     private var estimatedMenuHeight: CGFloat {
-        let baseRows = 4
-        let extraRows = config.isMine ? (hasExtraSection ? 1 : 0) : 4
-        let dividerHeight: CGFloat = hasExtraSection ? 9 : 0
-        return CGFloat(baseRows + extraRows) * 41.5 + dividerHeight + 12
+        CGFloat(3) * 41.5 + 12
     }
 
     private var springAnimation: Animation {
@@ -688,60 +681,61 @@ struct MessageLongPressOverlay<BubbleContent: View>: View {
                 dismissAnimated { onCopy() }
             }
 
-            menuButton(title: "选择文本", systemImage: "selection.pin.in.out") {
-                dismissAnimated { onSelectText() }
-            }
-
-            ShareLink(item: config.shareText) {
-                menuRowLabel(title: "分享", systemImage: "square.and.arrow.up", disabled: false)
-            }
-            .buttonStyle(LongPressMenuRowButtonStyle(palette: palette))
-
-            if hasExtraSection {
-                Rectangle()
-                    .fill(palette.hairline)
-                    .frame(height: 0.7)
-                    .padding(.vertical, 4)
-
+            Menu {
+                Button {
+                    dismissAnimated { onSelectText() }
+                } label: {
+                    Label("选择文本", systemImage: "selection.pin.in.out")
+                }
+                ShareLink(item: config.shareText) {
+                    Label("分享", systemImage: "square.and.arrow.up")
+                }
                 if config.isMine {
                     if let onCopyRaw {
-                        menuButton(title: "复制完整发送原文", systemImage: "doc.plaintext") {
+                        Button {
                             dismissAnimated { onCopyRaw() }
+                        } label: {
+                            Label("复制完整发送原文", systemImage: "doc.plaintext")
                         }
                     }
                 } else {
                     if let onDocumentAction {
-                        menuButton(
-                            title: config.hasExistingDocument ? "打开协作文档" : "收进协作文档",
-                            systemImage: config.hasExistingDocument ? "doc.text" : "doc.badge.plus"
-                        ) {
+                        Button {
                             dismissAnimated { onDocumentAction() }
+                        } label: {
+                            Label(
+                                config.hasExistingDocument ? "打开协作文档" : "收进协作文档",
+                                systemImage: config.hasExistingDocument ? "doc.text" : "doc.badge.plus"
+                            )
                         }
                     }
-
                     if let onCondense {
-                        menuButton(
-                            title: "精简重述",
-                            systemImage: "text.line.first.and.arrowtriangle.forward",
-                            disabled: !config.canCondense
-                        ) {
+                        Button {
                             dismissAnimated { onCondense() }
+                        } label: {
+                            Label("精简重述", systemImage: "text.line.first.and.arrowtriangle.forward")
                         }
+                        .disabled(!config.canCondense)
                     }
-
                     if let onCreateTask {
-                        menuButton(title: "转为任务", systemImage: "checklist") {
+                        Button {
                             dismissAnimated { onCreateTask() }
+                        } label: {
+                            Label("转为任务", systemImage: "checklist")
                         }
                     }
-
                     if let onMarkAwaitingReview {
-                        menuButton(title: "标记待审阅", systemImage: "clock.badge.questionmark") {
+                        Button {
                             dismissAnimated { onMarkAwaitingReview() }
+                        } label: {
+                            Label("标记待审阅", systemImage: "clock.badge.questionmark")
                         }
                     }
                 }
+            } label: {
+                menuRowLabel(title: "更多操作", systemImage: "ellipsis", disabled: false)
             }
+            .buttonStyle(LongPressMenuRowButtonStyle(palette: palette))
         }
         .padding(.vertical, 6)
         .background(
