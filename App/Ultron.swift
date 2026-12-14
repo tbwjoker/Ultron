@@ -6542,6 +6542,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     pendingServerRequests.removeAll { $0.id == approval.id }
                 }
                 showToast("连接已断开，未能发送确认", icon: "wifi.slash", iconColor: .amberWarm, duration: 2.8)
+                if !isSending {
+                    needsSync = activeSessionID != nil
+                    scheduleSync(1)
+                }
             }
         }
     }
