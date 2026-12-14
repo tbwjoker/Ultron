@@ -2055,19 +2055,19 @@ private struct TaskThreadDocumentCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 // Upper miniature first-screen preview
                 ZStack(alignment: .topLeading) {
-                    palette.surface
+                    Color.white
 
                     VStack(alignment: .leading, spacing: 4.5) {
                         Text(verbatim: resolvedTitle)
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(palette.ink.opacity(0.90))
+                            .foregroundStyle(UltronPalette(scheme: .light).ink.opacity(0.90))
                             .lineLimit(1)
                             .truncationMode(.tail)
 
                         if lines.isEmpty {
                             Text("空白\(document.kind.title)")
                                 .font(.system(size: 9.5))
-                                .foregroundStyle(palette.tertiaryInk.opacity(0.80))
+                                .foregroundStyle(UltronPalette(scheme: .light).tertiaryInk.opacity(0.80))
                                 .padding(.top, 4)
                         } else {
                             VStack(alignment: .leading, spacing: 3.5) {
@@ -2087,8 +2087,8 @@ private struct TaskThreadDocumentCard: View {
                 .overlay(alignment: .bottom) {
                     LinearGradient(
                         stops: [
-                            .init(color: palette.surface.opacity(0.0), location: 0.0),
-                            .init(color: palette.surface.opacity(0.94), location: 1.0)
+                            .init(color: Color.white.opacity(0.0), location: 0.0),
+                            .init(color: Color.white.opacity(0.94), location: 1.0)
                         ],
                         startPoint: .top,
                         endPoint: .bottom
@@ -2152,6 +2152,7 @@ private struct TaskThreadDocumentCard: View {
 
     @ViewBuilder
     private func miniatureLineView(_ line: MiniatureLine) -> some View {
+        let palette = UltronPalette(scheme: .light)
         switch line.kind {
         case .heading:
             Text(verbatim: line.text)

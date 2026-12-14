@@ -1193,6 +1193,7 @@ struct ChannelDocumentPaperCard: View {
     }
 
     private func paperPreviewWindow(entries: [MiniatureDocumentLine]) -> some View {
+        let palette = UltronPalette(scheme: .light)
         let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
 
         return ZStack(alignment: .topLeading) {
@@ -1257,6 +1258,7 @@ struct ChannelDocumentPaperCard: View {
 
     @ViewBuilder
     private func miniatureLineView(_ entry: MiniatureDocumentLine) -> some View {
+        let palette = UltronPalette(scheme: .light)
         switch entry.kind {
         case .heading:
             Text(verbatim: entry.text)

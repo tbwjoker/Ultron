@@ -21,14 +21,14 @@ struct UltronPalette: Equatable, Sendable {
     /// Warm paper canvas (light) / warm charcoal ink (dark)
     var paper: Color {
         isDark
-            ? Color(red: 0.094, green: 0.090, blue: 0.086)
+            ? Color(red: 0.039, green: 0.039, blue: 0.039)
             : Color(red: 0.980, green: 0.976, blue: 0.965)
     }
 
     /// The plane behind the conversation card when the channel drawer is open
     var drawerPlane: Color {
         isDark
-            ? Color(red: 0.047, green: 0.045, blue: 0.043)
+            ? Color(red: 0.039, green: 0.039, blue: 0.039)
             : Color(red: 0.894, green: 0.882, blue: 0.871)
     }
 
@@ -60,10 +60,10 @@ struct UltronPalette: Equatable, Sendable {
             : Color(red: 0.957, green: 0.863, blue: 0.855)
     }
 
-    /// Ultra-soft warm-stone rounded bubble surface for AI replies (#F2F1EC light / #242320 dark, 1:1 Claude Duet)
+    /// Ultra-soft warm-stone rounded bubble surface for AI replies (#F2F1EC light / #1E1E1D dark).
     var aiBubbleSurface: Color {
         isDark
-            ? Color(red: 0.141, green: 0.137, blue: 0.125)
+            ? Color(red: 0.118, green: 0.118, blue: 0.114)
             : Color(red: 0.949, green: 0.945, blue: 0.925)
     }
 
