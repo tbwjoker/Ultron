@@ -446,6 +446,7 @@ private struct ClarifyRequestCardContent: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focusedQuestionID: String?
     @State private var pendingFocusQuestionID: String?
+    @State private var questionsHeight: CGFloat = 0
 
     private var isSingleQuestion: Bool {
         request.questions.count == 1
@@ -586,14 +587,18 @@ private struct ClarifyRequestCardContent: View {
         if presentationStyle == .inlineThread {
             questionsList
         } else {
-            ViewThatFits(in: .vertical) {
+            // ScrollView 会吃满上限，按内容实际高度收紧，避免题少时卡片里留大片空白。
+            ScrollView(.vertical, showsIndicators: true) {
                 questionsList
-                ScrollView(.vertical, showsIndicators: true) {
-                    questionsList
-                        .padding(.trailing, 2)
-                }
+                    .padding(.trailing, 2)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { height in
+                        questionsHeight = height
+                    }
             }
-            .frame(maxHeight: ClarifyCardMetrics.dockedQuestionsMaxHeight)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: min(questionsHeight, ClarifyCardMetrics.dockedQuestionsMaxHeight))
         }
     }
 
