@@ -2511,6 +2511,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
     }
 
+    private var nextRoutineDue: Date? {
+        routineStore.jobs.filter { !$0.isPaused }.compactMap(\.nextRunAt).min()
+    }
+
     private var todayPage: some View {
         let showDockClearance = showsExpandedDockClearance(for: .today)
         let showDropletInset = (selectedTab == .today) && showsCollapsedDroplet
@@ -2567,6 +2571,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             onDeleteRoutine: deleteRoutineFromTasks,
             onOpenRoutineInboxItem: openRoutineInboxItemFromTasks
         )
+        .task(id: nextRoutineDue) {
+            // A run finishes a little after it is due; keep checking until the job moves on.
+            guard let due = nextRoutineDue, !isPreviewMode else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(max(due.timeIntervalSinceNow + 45, 30)))
+                guard !Task.isCancelled, live else { return }
+                refreshRoutines()
+            }
+        }
         .overlay(alignment: .bottom) {
             todayBottomOverlay(
                 showDockClearance: showDockClearance,

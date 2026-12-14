@@ -227,6 +227,7 @@ struct RoutineJob: Identifiable, Equatable, Sendable {
             return "已暂停"
         }
         if let nextRunAt {
+            if nextRunAt <= now { return "正在运行" }
             return RoutineDateCodec.formatNextRunSubtitle(nextRunAt, now: now, calendar: calendar)
         }
         let trimmedSchedule = schedule.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -944,7 +945,8 @@ final class RoutineStore: ObservableObject {
     }
 
     private static func sortedJobs(_ items: [RoutineJob]) -> [RoutineJob] {
-        items.sorted { lhs, rhs in
+        // Finished jobs cannot be resumed; their output is in the inbox.
+        items.filter { $0.state?.lowercased() != "completed" }.sorted { lhs, rhs in
             if lhs.isPaused != rhs.isPaused {
                 return !lhs.isPaused
             }
