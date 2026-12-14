@@ -2,6 +2,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 #if os(iOS)
 import UIKit
+#else
+import AppKit
 #endif
 
 // MARK: - Settings Preference Keys
@@ -59,7 +61,7 @@ struct SettingsView: View {
         var searchKeywords: [String] {
             switch self {
             case .accountAndNetwork:
-                return ["账户", "连接", "直连", "https", "HTTPS", "mtls", "mTLS", "证书", "客户端证书", "p12", "pfx", "指纹", "sha256", "authentik", "Authentik", "登录", "端点", "代理", "诊断", "account", "network", "transport", "tls"]
+                return ["账户", "连接", "直连", "https", "HTTPS", "mtls", "mTLS", "证书", "客户端证书", "p12", "pfx", "ultroncert", "base64", "Base64", "指纹", "sha256", "authentik", "Authentik", "登录", "端点", "代理", "诊断", "account", "network", "transport", "tls"]
             case .rules:
                 return ["规则", "rules", "边界", "约束", "示例", "任务", "个人助理"]
             case .communicationTone:
@@ -242,7 +244,7 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.0"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.1"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
         return build.isEmpty ? ver : "\(ver) (\(build))"
     }
@@ -1346,6 +1348,9 @@ private struct AccountAndTransportSettingsView: View {
     private enum MTLSField: Hashable {
         case endpoint
         case serverPin
+        case certPassphrase
+        case base64Text
+        case base64Passphrase
     }
 
     private enum CertExpiryStatus {
@@ -1386,8 +1391,17 @@ private struct AccountAndTransportSettingsView: View {
     @State private var pinSavedFeedback = false
     @State private var showCertImporter = false
     @State private var pendingImport: PendingPKCS12Import?
+    @State private var certPassphrase = ""
+    @State private var importingCert = false
+    @State private var certImportError: String?
+    @State private var showBase64Importer = false
+    @State private var base64Draft = ""
+    @State private var base64Passphrase = ""
+    @State private var importingBase64 = false
+    @State private var base64ImportError: String?
     @State private var confirmRemoveIdentity = false
     @State private var certStatusMessage: String?
+    @State private var certStatusIsSuccess = false
     @State private var probeError: String?
 
     init(
@@ -1435,13 +1449,19 @@ private struct AccountAndTransportSettingsView: View {
         _showServerPinSection = State(initialValue: !mtlsConfig.wrappedValue.serverCertSHA256Pin.isEmpty)
     }
 
-    private static var pkcs12ContentTypes: [UTType] {
-        var types: [UTType] = [.pkcs12]
-        let pfx = UTType(filenameExtension: "pfx") ?? .data
-        if !types.contains(pfx) {
-            types.append(pfx)
-        }
-        return types
+    private static let pkcs12ContentTypes: [UTType] = [.pkcs12, .data, .item]
+    private static let maxCertificateByteCount = 2 * 1024 * 1024
+
+    private var trimmedBase64Draft: String {
+        base64Draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var decodedBase64PreviewData: Data? {
+        Self.decodeBase64PKCS12(from: base64Draft)
+    }
+
+    private var isBusyWithCertificateImport: Bool {
+        importingCert || importingBase64
     }
 
     private static let certDateFormatter: DateFormatter = {
@@ -1676,41 +1696,40 @@ private struct AccountAndTransportSettingsView: View {
         .onDisappear {
             commitEndpoint(showFeedback: false)
             commitPin(showFeedback: false)
+            clearPendingFileImportState()
+            clearBase64ImportState()
         }
+        #if os(iOS)
+        .sheet(isPresented: $showCertImporter, onDismiss: {
+            if pendingImport != nil {
+                Task { @MainActor in
+                    focusedField = .certPassphrase
+                }
+            }
+        }) {
+            PKCS12DocumentPicker(contentTypes: Self.pkcs12ContentTypes) { copiedURL in
+                showCertImporter = false
+                handlePickedPKCS12URL(copiedURL, deleteTemporaryCopy: true)
+            } onCancel: {
+                showCertImporter = false
+            }
+            .ignoresSafeArea()
+        }
+        #else
         .fileImporter(
             isPresented: $showCertImporter,
             allowedContentTypes: Self.pkcs12ContentTypes
         ) { result in
             handlePKCS12FileSelection(result)
         }
-        .sheet(item: $pendingImport, onDismiss: {
-            pendingImport = nil
-        }) { pending in
-            MTLSPassphraseSheet(
-                pending: pending,
-                palette: palette,
-                hapticsEnabled: hapticsEnabled,
-                isPreviewIsolated: isPreviewIsolated
-            ) { importedSummary in
-                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                    mtlsIdentity = importedSummary
-                    lastLatencyMs = nil
-                    probeError = nil
-                    certStatusMessage = nil
-                    pendingImport = nil
-                }
-                onTransportConfigChanged?()
-            } onCancel: {
-                pendingImport = nil
-            }
-        }
+        #endif
         .alert("移除客户端证书？", isPresented: $confirmRemoveIdentity) {
             Button("取消", role: .cancel) {}
             Button("移除证书", role: .destructive) {
                 removeClientIdentity()
             }
         } message: {
-            Text("将从此设备的数据保护钥匙串中删除 mTLS 客户端私钥与证书。移除后可随时重新导入 .p12 文件。")
+            Text("将从此设备的数据保护钥匙串中删除 mTLS 客户端私钥与证书。移除后可随时重新导入 .p12 / .pfx / .ultroncert 或粘贴 Base64。")
         }
     }
 
@@ -1866,7 +1885,7 @@ private struct AccountAndTransportSettingsView: View {
 
                 Group {
                     if mtlsConfig.requireClientCertificate {
-                        Text("像 SSH 密钥一样仅在 Ultron 应用内导入 .p12 客户端证书，\(Text("无需在 iPhone 系统设置里安装描述文件或信任证书").fontWeight(.medium).foregroundStyle(palette.ink))；未导入前严格拒绝发包。")
+                        Text("像 SSH 密钥一样仅在 Ultron 应用内导入 .p12 / .pfx / .ultroncert 客户端证书，\(Text("无需在 iPhone 系统设置里安装描述文件或信任证书").fontWeight(.medium).foregroundStyle(palette.ink))；未导入前严格拒绝发包。")
                     } else {
                         Text("仅通过标准 HTTPS (TLS 1.3) + 系统代理 / 系统 VPN 与 Authentik 身份认证直连；若已导入客户端证书仍会自动提交。")
                     }
@@ -1889,10 +1908,14 @@ private struct AccountAndTransportSettingsView: View {
 
     private var mtlsCertificateSection: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text(mtlsConfig.requireClientCertificate ? "客户端证书 (.p12 / .pfx)" : "客户端证书 (.p12 / .pfx · 可选)")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(palette.secondaryInk)
-                .padding(.horizontal, 6)
+            Text(
+                mtlsConfig.requireClientCertificate
+                    ? "客户端证书 (.p12 / .pfx / .ultroncert)"
+                    : "客户端证书 (.p12 / .pfx / .ultroncert · 可选)"
+            )
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(palette.secondaryInk)
+            .padding(.horizontal, 6)
 
             VStack(spacing: 0) {
                 if let identity = mtlsIdentity {
@@ -1964,7 +1987,9 @@ private struct AccountAndTransportSettingsView: View {
 
                     Button {
                         if hapticsEnabled { Haptics.tap() }
+                        focusedField = nil
                         certStatusMessage = nil
+                        certStatusIsSuccess = false
                         showCertImporter = true
                     } label: {
                         HStack(spacing: 12) {
@@ -1973,7 +1998,7 @@ private struct AccountAndTransportSettingsView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(palette.ink)
                             Spacer()
-                            Text(".p12 / .pfx")
+                            Text(".p12 / .pfx / .ultroncert")
                                 .font(.caption)
                                 .foregroundStyle(palette.tertiaryInk)
                         }
@@ -1982,7 +2007,21 @@ private struct AccountAndTransportSettingsView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(SettingsRowButtonStyle(palette: palette))
-                    .disabled(probingConnection || authBusy)
+                    .disabled(probingConnection || authBusy || isBusyWithCertificateImport)
+
+                    if let pending = pendingImport {
+                        SettingsCardDivider(palette: palette, leadingInset: 16)
+                        inlineFileUnlockPanel(for: pending)
+                    }
+
+                    SettingsCardDivider(palette: palette, leadingInset: 52)
+
+                    base64ImportToggleRow(hasExistingIdentity: true)
+
+                    if showBase64Importer {
+                        SettingsCardDivider(palette: palette, leadingInset: 16)
+                        inlineBase64ImportPanel
+                    }
 
                     SettingsCardDivider(palette: palette, leadingInset: 52)
 
@@ -2006,20 +2045,22 @@ private struct AccountAndTransportSettingsView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(SettingsRowButtonStyle(palette: palette))
-                    .disabled(probingConnection || authBusy)
+                    .disabled(probingConnection || authBusy || isBusyWithCertificateImport)
                 } else {
                     Button {
                         if hapticsEnabled { Haptics.tap() }
+                        focusedField = nil
                         certStatusMessage = nil
+                        certStatusIsSuccess = false
                         showCertImporter = true
                     } label: {
                         HStack(spacing: 12) {
                             SettingsMonoIcon("doc.badge.plus", palette: palette)
                             VStack(alignment: .leading, spacing: 2.5) {
-                                Text("从“文件”导入客户端证书 (.p12 / .pfx)")
+                                Text("从“文件”导入客户端证书")
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(palette.ink)
-                                Text("私钥直接存入设备钥匙串，不留存原始证书文件")
+                                Text("支持 .p12 / .pfx / .ultroncert，私钥直存设备钥匙串")
                                     .font(.caption)
                                     .foregroundStyle(palette.secondaryInk)
                             }
@@ -2041,14 +2082,28 @@ private struct AccountAndTransportSettingsView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(SettingsRowButtonStyle(palette: palette))
-                    .disabled(probingConnection || authBusy)
+                    .disabled(probingConnection || authBusy || isBusyWithCertificateImport)
+
+                    if let pending = pendingImport {
+                        SettingsCardDivider(palette: palette, leadingInset: 16)
+                        inlineFileUnlockPanel(for: pending)
+                    }
+
+                    SettingsCardDivider(palette: palette, leadingInset: 52)
+
+                    base64ImportToggleRow(hasExistingIdentity: false)
+
+                    if showBase64Importer {
+                        SettingsCardDivider(palette: palette, leadingInset: 16)
+                        inlineBase64ImportPanel
+                    }
                 }
 
                 if let certStatusMessage, !certStatusMessage.isEmpty {
                     SettingsCardDivider(palette: palette, leadingInset: 52)
                     Text(certStatusMessage)
                         .font(.caption)
-                        .foregroundStyle(Color.amberWarm)
+                        .foregroundStyle(certStatusIsSuccess ? Color.jade : Color.amberWarm)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10.5)
@@ -2059,7 +2114,354 @@ private struct AccountAndTransportSettingsView: View {
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .stroke(palette.hairline, lineWidth: 0.6)
             )
+            .animation(
+                UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
+                value: pendingImport?.id
+            )
+            .animation(
+                UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
+                value: showBase64Importer
+            )
         }
+    }
+
+    private func base64ImportToggleRow(hasExistingIdentity: Bool) -> some View {
+        Button {
+            if hapticsEnabled { Haptics.soft() }
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                if showBase64Importer {
+                    clearBase64ImportState()
+                    focusedField = nil
+                } else {
+                    clearPendingFileImportState()
+                    certStatusMessage = nil
+                    certStatusIsSuccess = false
+                    base64ImportError = nil
+                    showBase64Importer = true
+                }
+            }
+        } label: {
+            HStack(spacing: 12) {
+                SettingsMonoIcon("doc.on.clipboard", palette: palette)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("粘贴证书文本 (Base64)")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.ink)
+                    if !hasExistingIdentity {
+                        Text("适合 Mac → iPhone 通用剪贴板 3 秒导入")
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryInk)
+                    }
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.tertiaryInk)
+                    .rotationEffect(.degrees(showBase64Importer ? 180 : 0))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13.5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SettingsRowButtonStyle(palette: palette))
+        .disabled(probingConnection || authBusy || isBusyWithCertificateImport)
+    }
+
+    private func inlineFileUnlockPanel(for pending: PendingPKCS12Import) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Image(systemName: "key.horizontal.fill")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.ink.opacity(0.82))
+
+                Text("已选中 \(pending.fileName)")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 6)
+
+                Text(Self.formattedByteCount(pending.data.count))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(palette.tertiaryInk)
+            }
+
+            SecureField("输入导出密码", text: $certPassphrase)
+                .textFieldStyle(.plain)
+                .font(.subheadline)
+                .foregroundStyle(palette.ink)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                #endif
+                .submitLabel(.done)
+                .focused($focusedField, equals: .certPassphrase)
+                .disabled(importingCert)
+                .onChange(of: certPassphrase) { _, _ in
+                    if certImportError != nil {
+                        certImportError = nil
+                    }
+                }
+                .onSubmit {
+                    submitPendingFileImport()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 11)
+                .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(palette.hairline, lineWidth: 0.65)
+                )
+
+            if let certImportError, !certImportError.isEmpty {
+                Text(certImportError)
+                    .font(.caption)
+                    .foregroundStyle(Color.amberWarm)
+                    .lineSpacing(2.5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    submitPendingFileImport()
+                } label: {
+                    HStack(spacing: 6) {
+                        if importingCert {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(palette.isDark ? palette.paper : Color.white)
+                            Text("正在导入…")
+                        } else {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("导入并写入钥匙串")
+                        }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.isDark ? palette.paper : Color.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10.5)
+                    .background(palette.ink, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.97))
+                .disabled(importingCert)
+
+                Button {
+                    if hapticsEnabled { Haptics.soft() }
+                    focusedField = nil
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        clearPendingFileImportState()
+                    }
+                } label: {
+                    Text("取消")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.secondaryInk)
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 10.5)
+                        .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(palette.hairline, lineWidth: 0.65)
+                        )
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.96))
+                .disabled(importingCert)
+            }
+
+            Text("支持 .p12 / .pfx / .ultroncert（无导出密码可直接留空提交）。导入完成后立即清除口令与临时副本，仅将私钥锁入本机钥匙串。")
+                .font(.caption2)
+                .foregroundStyle(palette.tertiaryInk)
+                .lineSpacing(2.5)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+
+    private var inlineBase64ImportPanel: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Text("Base64 证书文本")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.secondaryInk)
+
+                Spacer(minLength: 6)
+
+                if !trimmedBase64Draft.isEmpty {
+                    Button("清空") {
+                        if hapticsEnabled { Haptics.soft() }
+                        base64Draft = ""
+                        base64ImportError = nil
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.secondaryInk)
+                    .buttonStyle(.plain)
+                    .disabled(importingBase64)
+                }
+
+                Button {
+                    pasteBase64FromClipboard()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text("从剪贴板粘贴")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(palette.ink)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(palette.surfaceSoft, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(palette.hairline, lineWidth: 0.65)
+                    )
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.96))
+                .disabled(importingBase64)
+            }
+
+            TextField("粘贴 Base64 编码的 .p12 内容（自动忽略空白与换行）", text: $base64Draft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.caption.monospaced())
+                .foregroundStyle(palette.ink)
+                .lineLimit(3...5)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                #endif
+                .focused($focusedField, equals: .base64Text)
+                .disabled(importingBase64)
+                .onChange(of: base64Draft) { _, _ in
+                    if base64ImportError != nil {
+                        base64ImportError = nil
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(palette.hairline, lineWidth: 0.65)
+                )
+
+            if !trimmedBase64Draft.isEmpty {
+                if let decoded = decodedBase64PreviewData {
+                    if decoded.count <= Self.maxCertificateByteCount {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.jade)
+                            Text("已识别 Base64 证书数据 · \(Self.formattedByteCount(decoded.count))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Color.jade)
+                        }
+                    } else {
+                        Text("证书数据超过 2 MB 上限，请确认仅粘贴了客户端证书内容。")
+                            .font(.caption2)
+                            .foregroundStyle(Color.amberWarm)
+                    }
+                } else {
+                    Text("Base64 格式无效，请确认已完整复制（支持自动忽略空格与换行）。")
+                        .font(.caption2)
+                        .foregroundStyle(Color.amberWarm)
+                }
+            }
+
+            SecureField("输入导出密码（无密码可留空）", text: $base64Passphrase)
+                .textFieldStyle(.plain)
+                .font(.subheadline)
+                .foregroundStyle(palette.ink)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                #endif
+                .submitLabel(.done)
+                .focused($focusedField, equals: .base64Passphrase)
+                .disabled(importingBase64)
+                .onChange(of: base64Passphrase) { _, _ in
+                    if base64ImportError != nil {
+                        base64ImportError = nil
+                    }
+                }
+                .onSubmit {
+                    submitBase64Import()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 11)
+                .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(palette.hairline, lineWidth: 0.65)
+                )
+
+            if let base64ImportError, !base64ImportError.isEmpty {
+                Text(base64ImportError)
+                    .font(.caption)
+                    .foregroundStyle(Color.amberWarm)
+                    .lineSpacing(2.5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    submitBase64Import()
+                } label: {
+                    HStack(spacing: 6) {
+                        if importingBase64 {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(palette.isDark ? palette.paper : Color.white)
+                            Text("正在导入…")
+                        } else {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("导入并写入钥匙串")
+                        }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.isDark ? palette.paper : Color.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10.5)
+                    .background(palette.ink, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.97))
+                .disabled(importingBase64 || trimmedBase64Draft.isEmpty)
+                .opacity((importingBase64 || trimmedBase64Draft.isEmpty) ? 0.5 : 1)
+
+                Button {
+                    if hapticsEnabled { Haptics.soft() }
+                    focusedField = nil
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        clearBase64ImportState()
+                    }
+                } label: {
+                    Text("取消")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.secondaryInk)
+                        .padding(.horizontal, 15)
+                        .padding(.vertical, 10.5)
+                        .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(palette.hairline, lineWidth: 0.65)
+                        )
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.96))
+                .disabled(importingBase64)
+            }
+
+            Text("在 Mac 终端运行 base64 -i client.p12 | pbcopy 即可通过通用剪贴板一键粘贴；导入成功或取消后自动清空。")
+                .font(.caption2)
+                .foregroundStyle(palette.tertiaryInk)
+                .lineSpacing(2.5)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .transition(.opacity.combined(with: .move(edge: .top)))
     }
 
     private var mtlsServerPinSection: some View {
@@ -2491,43 +2893,260 @@ private struct AccountAndTransportSettingsView: View {
         }
     }
 
+    #if !os(iOS)
     private func handlePKCS12FileSelection(_ result: Result<URL, Error>) {
         switch result {
         case .success(let url):
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer {
-                if accessed {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
-            do {
-                if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                   size > 2 * 1024 * 1024 {
-                    certStatusMessage = "所选文件过大，请确认选择的是有效的 .p12 或 .pfx 客户端证书。"
-                    if hapticsEnabled { Haptics.warning() }
-                    return
-                }
-                let data = try Data(contentsOf: url)
-                guard !data.isEmpty, data.count <= 2 * 1024 * 1024 else {
-                    certStatusMessage = "证书文件为空或格式异常，请重新选择有效的 .p12 / .pfx 文件。"
-                    if hapticsEnabled { Haptics.warning() }
-                    return
-                }
-                certStatusMessage = nil
-                let fileName = url.lastPathComponent.isEmpty ? "client.p12" : url.lastPathComponent
-                pendingImport = PendingPKCS12Import(fileName: fileName, data: data)
-            } catch {
-                certStatusMessage = "无法读取所选文件，请确认文件已下载至本机后重试。"
-                if hapticsEnabled { Haptics.warning() }
-            }
-
+            handlePickedPKCS12URL(url, deleteTemporaryCopy: false)
         case .failure(let error):
             let nsError = error as NSError
             if nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError {
                 return
             }
+            certStatusIsSuccess = false
             certStatusMessage = "未完成文件选取，请重试。"
         }
+    }
+    #endif
+
+    private func handlePickedPKCS12URL(_ url: URL, deleteTemporaryCopy: Bool) {
+        defer {
+            if deleteTemporaryCopy {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        do {
+            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               size > Self.maxCertificateByteCount {
+                certStatusIsSuccess = false
+                certStatusMessage = "所选文件过大，请确认选择的是有效的 .p12 / .pfx / .ultroncert 客户端证书。"
+                if hapticsEnabled { Haptics.warning() }
+                return
+            }
+            let data = try Data(contentsOf: url)
+            guard !data.isEmpty, data.count <= Self.maxCertificateByteCount else {
+                certStatusIsSuccess = false
+                certStatusMessage = "证书文件为空或格式异常，请重新选择有效的 .p12 / .pfx / .ultroncert 文件。"
+                if hapticsEnabled { Haptics.warning() }
+                return
+            }
+            let fileName = url.lastPathComponent.isEmpty ? "client.p12" : url.lastPathComponent
+            let picked = PendingPKCS12Import(fileName: fileName, data: data)
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                clearBase64ImportState()
+                certStatusMessage = nil
+                certStatusIsSuccess = false
+                certPassphrase = ""
+                certImportError = nil
+                pendingImport = picked
+            }
+            if hapticsEnabled { Haptics.soft() }
+            #if os(iOS)
+            let pickedID = picked.id
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(280))
+                if !showCertImporter, pendingImport?.id == pickedID, focusedField != .certPassphrase {
+                    focusedField = .certPassphrase
+                }
+            }
+            #else
+            Task { @MainActor in
+                focusedField = .certPassphrase
+            }
+            #endif
+        } catch {
+            certStatusIsSuccess = false
+            certStatusMessage = "无法读取所选文件，请确认文件已下载至本机后重试。"
+            if hapticsEnabled { Haptics.warning() }
+        }
+    }
+
+    private func submitPendingFileImport() {
+        guard !importingCert, let pending = pendingImport else { return }
+        let secret = certPassphrase
+        let payload = pending.data
+        let fileName = pending.fileName
+        certPassphrase = ""
+        certImportError = nil
+        certStatusMessage = nil
+        certStatusIsSuccess = false
+        importingCert = true
+
+        if isPreviewIsolated {
+            importingCert = false
+            let name = fileName
+                .replacingOccurrences(of: ".ultroncert", with: "", options: .caseInsensitive)
+                .replacingOccurrences(of: ".p12", with: "", options: .caseInsensitive)
+                .replacingOccurrences(of: ".pfx", with: "", options: .caseInsensitive)
+            let summary = MTLSIdentitySummary(
+                commonName: name.isEmpty ? "ultron-client" : name,
+                sha256Prefix: "7C9E:4A21:F308:B15D",
+                expiresAt: Calendar.current.date(byAdding: .year, value: 1, to: Date()),
+                installedAt: Date()
+            )
+            completeCertificateImport(summary: summary, statusNotice: "已导入 \(fileName) 并写入钥匙串。")
+            return
+        }
+
+        Task { @MainActor in
+            do {
+                let summary = try await Task.detached(priority: .userInitiated) {
+                    try MTLSIdentityVault.importPKCS12(payload, passphrase: secret)
+                }.value
+                importingCert = false
+                completeCertificateImport(summary: summary, statusNotice: "已导入 \(fileName) 并写入钥匙串。")
+            } catch GateError.invalid {
+                importingCert = false
+                if hapticsEnabled { Haptics.warning() }
+                certImportError = "证书解析失败，请确认导出密码是否正确或文件是否为有效的 .p12 / .pfx / .ultroncert。"
+                focusedField = .certPassphrase
+            } catch GateError.unavailable {
+                importingCert = false
+                if hapticsEnabled { Haptics.warning() }
+                certImportError = "无法写入设备钥匙串，请解锁设备后重试。"
+            } catch {
+                importingCert = false
+                if hapticsEnabled { Haptics.warning() }
+                certImportError = "证书导入失败，请核对文件与导出密码后重试。"
+                focusedField = .certPassphrase
+            }
+        }
+    }
+
+    private func pasteBase64FromClipboard() {
+        let clipboardText: String?
+        #if os(iOS)
+        clipboardText = UIPasteboard.general.string
+        #else
+        clipboardText = NSPasteboard.general.string(forType: .string)
+        #endif
+
+        guard let text = clipboardText,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            base64ImportError = "剪贴板中没有可用的证书文本。"
+            if hapticsEnabled { Haptics.warning() }
+            return
+        }
+
+        base64Draft = text
+        base64ImportError = nil
+        if hapticsEnabled { Haptics.soft() }
+        if Self.decodeBase64PKCS12(from: text) != nil {
+            focusedField = .base64Passphrase
+        }
+    }
+
+    private func submitBase64Import() {
+        guard !importingBase64 else { return }
+        guard let payload = Self.decodeBase64PKCS12(from: base64Draft), !payload.isEmpty else {
+            base64ImportError = "Base64 文本格式无效，请确认已完整复制证书文本（支持自动忽略空格与换行）。"
+            if hapticsEnabled { Haptics.warning() }
+            return
+        }
+        guard payload.count <= Self.maxCertificateByteCount else {
+            base64ImportError = "证书数据超过 2 MB 上限，请确认仅复制了有效的客户端证书 Base64。"
+            if hapticsEnabled { Haptics.warning() }
+            return
+        }
+
+        let secret = base64Passphrase
+        base64Passphrase = ""
+        base64ImportError = nil
+        certStatusMessage = nil
+        certStatusIsSuccess = false
+        importingBase64 = true
+
+        if isPreviewIsolated {
+            importingBase64 = false
+            let summary = MTLSIdentitySummary(
+                commonName: "ultron-clipboard",
+                sha256Prefix: "7C9E:4A21:F308:B15D",
+                expiresAt: Calendar.current.date(byAdding: .year, value: 1, to: Date()),
+                installedAt: Date()
+            )
+            completeCertificateImport(summary: summary, statusNotice: "已从 Base64 文本导入证书并写入钥匙串。")
+            return
+        }
+
+        Task { @MainActor in
+            do {
+                let summary = try await Task.detached(priority: .userInitiated) {
+                    try MTLSIdentityVault.importPKCS12(payload, passphrase: secret)
+                }.value
+                importingBase64 = false
+                completeCertificateImport(summary: summary, statusNotice: "已从 Base64 文本导入证书并写入钥匙串。")
+            } catch GateError.invalid {
+                importingBase64 = false
+                if hapticsEnabled { Haptics.warning() }
+                base64ImportError = "证书解析失败，请确认导出密码是否正确或 Base64 内容是否为有效的 .p12 / .pfx。"
+                focusedField = .base64Passphrase
+            } catch GateError.unavailable {
+                importingBase64 = false
+                if hapticsEnabled { Haptics.warning() }
+                base64ImportError = "无法写入设备钥匙串，请解锁设备后重试。"
+            } catch {
+                importingBase64 = false
+                if hapticsEnabled { Haptics.warning() }
+                base64ImportError = "证书导入失败，请核对 Base64 文本与导出密码后重试。"
+                focusedField = .base64Passphrase
+            }
+        }
+    }
+
+    private func completeCertificateImport(summary: MTLSIdentitySummary, statusNotice: String) {
+        focusedField = nil
+        if hapticsEnabled { Haptics.success() }
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            clearPendingFileImportState()
+            clearBase64ImportState()
+            mtlsIdentity = summary
+            lastLatencyMs = nil
+            probeError = nil
+            certStatusIsSuccess = true
+            certStatusMessage = statusNotice
+        }
+        onTransportConfigChanged?()
+    }
+
+    private func clearPendingFileImportState() {
+        certPassphrase = ""
+        certImportError = nil
+        pendingImport = nil
+    }
+
+    private func clearBase64ImportState() {
+        base64Draft = ""
+        base64Passphrase = ""
+        base64ImportError = nil
+        showBase64Importer = false
+    }
+
+    private static func decodeBase64PKCS12(from text: String) -> Data? {
+        let cleaned = text.filter { !$0.isWhitespace }
+        guard !cleaned.isEmpty else { return nil }
+        let remainder = cleaned.count % 4
+        if remainder == 1 {
+            return nil
+        }
+        let padded: String
+        if remainder == 2 {
+            padded = cleaned + "=="
+        } else if remainder == 3 {
+            padded = cleaned + "="
+        } else {
+            padded = cleaned
+        }
+        return Data(base64Encoded: padded)
+    }
+
+    private static func formattedByteCount(_ count: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(count), countStyle: .file)
     }
 
     private func removeClientIdentity() {
@@ -2536,10 +3155,13 @@ private struct AccountAndTransportSettingsView: View {
         }
         if hapticsEnabled { Haptics.warning() }
         UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            clearPendingFileImportState()
+            clearBase64ImportState()
             mtlsIdentity = nil
             lastLatencyMs = nil
             probeError = nil
             certStatusMessage = nil
+            certStatusIsSuccess = false
         }
         onTransportConfigChanged?()
     }
@@ -2562,7 +3184,7 @@ private struct AccountAndTransportSettingsView: View {
         }
         if mtlsConfig.requireClientCertificate && activeIdentity == nil {
             lastLatencyMs = nil
-            probeError = "配置未完成：已开启强制 mTLS，请先导入 .p12 / .pfx 客户端证书"
+            probeError = "配置未完成：已开启强制 mTLS，请先导入 .p12 / .pfx / .ultroncert 客户端证书"
             if hapticsEnabled { Haptics.warning() }
             return
         }
@@ -2656,187 +3278,60 @@ private struct AccountAndTransportSettingsView: View {
     }
 }
 
-private struct MTLSPassphraseSheet: View {
-    let pending: PendingPKCS12Import
-    let palette: UltronPalette
-    let hapticsEnabled: Bool
-    let isPreviewIsolated: Bool
-    let onImported: (MTLSIdentitySummary) -> Void
+#if os(iOS)
+private struct PKCS12DocumentPicker: UIViewControllerRepresentable {
+    let contentTypes: [UTType]
+    let onSelect: (URL) -> Void
     let onCancel: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var isFocused: Bool
-
-    @State private var passphrase = ""
-    @State private var importing = false
-    @State private var errorMessage: String?
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    // Selected certificate file pill
-                    HStack(spacing: 12) {
-                        SettingsMonoIcon("key.horizontal", palette: palette)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(pending.fileName)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(palette.ink)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Text("PKCS#12 客户端证书")
-                                .font(.caption)
-                                .foregroundStyle(palette.secondaryInk)
-                        }
-                        Spacer()
-                    }
-                    .padding(14)
-                    .background(palette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(palette.hairline, lineWidth: 0.6)
-                    )
-
-                    // Passphrase field
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("证书保护口令")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(palette.secondaryInk)
-
-                        SecureField("输入导出 .p12 时设置的口令（无口令可留空）", text: $passphrase)
-                            .textFieldStyle(.plain)
-                            .font(.subheadline)
-                            .foregroundStyle(palette.ink)
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled(true)
-                            #endif
-                            .submitLabel(.done)
-                            .focused($isFocused)
-                            .disabled(importing)
-                            .onSubmit {
-                                submitImport()
-                            }
-                    }
-                    .padding(16)
-                    .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(palette.hairline, lineWidth: 0.65)
-                    )
-
-                    if let errorMessage, !errorMessage.isEmpty {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(Color.amberWarm)
-                            .lineSpacing(2.5)
-                            .padding(.horizontal, 6)
-                    }
-
-                    Text("私钥与证书链将直接写入设备数据保护钥匙串（仅本机解锁可用），口令与原始 .p12 文件在导入后立即清除，绝不写入磁盘。")
-                        .font(.caption)
-                        .foregroundStyle(palette.tertiaryInk)
-                        .lineSpacing(3)
-                        .padding(.horizontal, 6)
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 16)
-                .padding(.bottom, 28)
-            }
-            .background(palette.paper.ignoresSafeArea())
-            .navigationTitle("导入客户端证书")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
-                        passphrase = ""
-                        onCancel()
-                        dismiss()
-                    }
-                    .foregroundStyle(palette.secondaryInk)
-                    .disabled(importing)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    if importing {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Button("导入") {
-                            submitImport()
-                        }
-                        .fontWeight(.semibold)
-                        .foregroundStyle(palette.ink)
-                    }
-                }
-            }
-            .onAppear {
-                isFocused = true
-            }
-            .onDisappear {
-                passphrase = ""
-            }
-        }
-        .tint(palette.ink)
-        .presentationDetents([.medium])
-        .presentationDragIndicator(.visible)
-        .modifier(SettingsSheetCornerModifier())
-        .interactiveDismissDisabled(importing)
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSelect: onSelect, onCancel: onCancel)
     }
 
-    private func submitImport() {
-        guard !importing else { return }
-        let secret = passphrase
-        let payload = pending.data
-        passphrase = ""
-        errorMessage = nil
-        importing = true
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: contentTypes,
+            asCopy: true
+        )
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        return picker
+    }
 
-        if isPreviewIsolated {
-            importing = false
-            let name = pending.fileName
-                .replacingOccurrences(of: ".p12", with: "", options: .caseInsensitive)
-                .replacingOccurrences(of: ".pfx", with: "", options: .caseInsensitive)
-            let summary = MTLSIdentitySummary(
-                commonName: name.isEmpty ? "ultron-client" : name,
-                sha256Prefix: "7C9E:4A21:F308:B15D",
-                expiresAt: Calendar.current.date(byAdding: .year, value: 1, to: Date()),
-                installedAt: Date()
-            )
-            if hapticsEnabled { Haptics.success() }
-            onImported(summary)
-            dismiss()
-            return
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {
+        context.coordinator.onSelect = onSelect
+        context.coordinator.onCancel = onCancel
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        var onSelect: (URL) -> Void
+        var onCancel: () -> Void
+        private var didFinish = false
+
+        init(onSelect: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+            self.onSelect = onSelect
+            self.onCancel = onCancel
         }
 
-        Task {
-            do {
-                let summary = try await Task.detached(priority: .userInitiated) {
-                    try MTLSIdentityVault.importPKCS12(payload, passphrase: secret)
-                }.value
-                importing = false
-                if hapticsEnabled { Haptics.success() }
-                onImported(summary)
-                dismiss()
-            } catch GateError.invalid {
-                importing = false
-                if hapticsEnabled { Haptics.warning() }
-                errorMessage = "证书解析失败，请确认口令是否正确或文件是否为有效的 .p12 / .pfx。"
-                isFocused = true
-            } catch GateError.unavailable {
-                importing = false
-                if hapticsEnabled { Haptics.warning() }
-                errorMessage = "无法写入设备钥匙串，请解锁设备后重试。"
-            } catch {
-                importing = false
-                if hapticsEnabled { Haptics.warning() }
-                errorMessage = "证书导入失败，请核对文件与口令后重试。"
-                isFocused = true
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard !didFinish else { return }
+            didFinish = true
+            guard let url = urls.first else {
+                onCancel()
+                return
             }
+            onSelect(url)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            guard !didFinish else { return }
+            didFinish = true
+            onCancel()
         }
     }
 }
+#endif
 
 // MARK: - Subpage 2: Rules Settings View (Claude Duet Style)
 
@@ -3935,7 +4430,7 @@ struct NetworkProtectionSettingsView: View {
                         protectionRow(
                             icon: "key.horizontal",
                             title: "硬件数据保护钥匙串 · 零系统描述文件",
-                            detail: "仅在 Ultron 应用内导入 .p12 / .pfx 客户端证书并写入设备硬件数据保护钥匙串（仅本机解锁可用），无需在系统设置里安装描述文件或信任根证书。"
+                            detail: "仅在 Ultron 应用内导入 .p12 / .pfx / .ultroncert 客户端证书（或 Base64 文本）并写入设备硬件数据保护钥匙串（仅本机解锁可用），无需在系统设置里安装描述文件或信任根证书。"
                         )
                         SettingsCardDivider(palette: palette, leadingInset: 52)
                         protectionRow(
