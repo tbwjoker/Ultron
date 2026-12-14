@@ -2760,8 +2760,10 @@ struct TodayHubView: View {
             isHubVisible = true
         }
         .onChange(of: observedChannels.profiles) { _, profiles in
-            if let selected = selectedChannelID, profiles[selected]?.isArchived == true {
+            if let selected = selectedChannelID,
+               profiles[selected] == nil || profiles[selected]?.isArchived == true {
                 selectedChannelID = nil
+                explicitlySelectedAllChannels = true
             }
         }
         .onChange(of: isActiveTab) { wasActive, isNowActive in
@@ -2819,7 +2821,7 @@ struct TodayHubView: View {
         .sheet(item: $selectedReminderForDetail) { reminder in
             AppleReminderDetailSheet(
                 reminder: reminder,
-                referenceDate: bridge.snapshot?.updatedAt ?? Date(),
+                referenceDate: Date(),
                 onDispatchToUltron: onDispatchTaskToUltron,
                 onCompleteReminder: {
                     completeReminder(reminder)
@@ -3109,7 +3111,7 @@ struct TodayHubView: View {
                     }
 
                     if !visibleReminders.isEmpty {
-                        let referenceDate = bridge.snapshot?.updatedAt ?? Date()
+                        let referenceDate = Date()
                         ForEach(visibleReminders) { reminder in
                             appleReminderRow(reminder, referenceDate: referenceDate)
                         }
@@ -4296,10 +4298,11 @@ struct TodayHubView: View {
             let mins = max(1, Int(elapsed / 60))
             return "\(mins)分钟"
         }
-        if calendar.isDateInToday(date) {
+        if calendar.isDate(date, inSameDayAs: now) {
             return "今天 \(formatHourMinute(date))"
         }
-        if calendar.isDateInYesterday(date) {
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
             return "昨天 \(formatHourMinute(date))"
         }
         return taskMonthDayFormatter.string(from: date)
@@ -6085,7 +6088,9 @@ private struct NewRoutineSheet: View {
     }
 
     private var canSubmit: Bool {
-        !trimmedPrompt.isEmpty && !isSubmitting
+        !trimmedPrompt.isEmpty
+            && !isSubmitting
+            && (repeatKind != .once || scheduledDate > Date())
     }
 
     private static func defaultInitialDate() -> Date {
@@ -6257,6 +6262,10 @@ private struct NewRoutineSheet: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(palette.hairline, lineWidth: 0.65)
         )
+        .onChange(of: repeatKind) { _, newValue in
+            guard newValue == .once, scheduledDate <= Date() else { return }
+            scheduledDate = Self.defaultInitialDate()
+        }
     }
 
     private func commit() {
