@@ -1712,7 +1712,7 @@ struct ChannelHomeSearchSheet: View {
                 HStack(spacing: 4) {
                     Image(systemName: isScopeRemoved ? "house" : "number")
                         .font(.system(size: 10, weight: .semibold))
-                    Text(isScopeRemoved ? "所有位置" : "#\(displayChannelName)")
+                    Text(isScopeRemoved ? "所有位置" : displayChannelName)
                         .font(.system(size: 11, weight: .medium))
                         .lineLimit(1)
                     Image(systemName: "xmark")
