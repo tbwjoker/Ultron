@@ -79,12 +79,6 @@ private struct ToastNotice: Identifiable, Equatable {
     }
 }
 
-private struct ReplyQuoteContext: Equatable {
-    let lineID: UUID
-    let senderLabel: String
-    let previewText: String
-}
-
 private struct InAppBrowserItem: Identifiable {
     let id = UUID()
     let url: URL
@@ -1126,8 +1120,18 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         return date.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh_CN")))
     }
 
+    private var isReplyFocusActive: Bool {
+        #if os(iOS)
+        // 有待处理的审批时退回引用条，避免聚焦层盖住审批卡片
+        return selectedTab == .chat && activeReplyQuote != nil
+            && pendingServerRequests.isEmpty && activeApprovalNotice == nil
+        #else
+        return false
+        #endif
+    }
+
     private var composerPlaceholder: String {
-        "消息"
+        isReplyFocusActive ? "回复此消息" : "消息"
     }
 
     private var hasActiveConversation: Bool {
@@ -1285,6 +1289,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     /// Controls ONLY the dock row below the structurally stable composer — never moves the composer's branch.
     private var showsExpandedDockRow: Bool {
+        if isReplyFocusActive { return false }
         if selectedTab == .chat && (typing || isChatVoiceActive) { return false }
         if selectedTab == .today && (typingTask || isTaskVoiceActive) { return false }
         return !dockCollapsedByScroll
@@ -1292,6 +1297,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     /// Controls ONLY the leading scroll-collapsed droplet beside the structurally stable composer.
     private var showsCollapsedDroplet: Bool {
+        if isReplyFocusActive { return false }
         if selectedTab == .chat {
             return dockCollapsedByScroll && !typing && !isChatVoiceActive
         }
@@ -1304,7 +1310,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func showsExpandedDockClearance(for tab: MainTab) -> Bool {
         switch tab {
         case .chat:
-            return !typing && !isChatVoiceActive && !(selectedTab == .chat && dockCollapsedByScroll)
+            return !isReplyFocusActive && !typing && !isChatVoiceActive && !(selectedTab == .chat && dockCollapsedByScroll)
         case .today:
             return !typingTask && !isTaskVoiceActive && !(selectedTab == .today && dockCollapsedByScroll)
         case .memory:
@@ -1545,7 +1551,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
                 // Main Stage (对话 / 任务 / 记忆与规则 + Persistent Liquid Glass Top & Bottom Chrome)
                 ZStack(alignment: .top) {
-                    mainStage(width: geo.size.width)
+                    mainStage(width: geo.size.width, height: geo.size.height)
                         .environment(\.openURL, OpenURLAction { url in
                             handleConversationLink(url)
                         })
@@ -1572,7 +1578,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .zIndex(30)
                 }
                 .modifier(DrawerStagePanModifier(
-                    canOpen: live && !showHistory && !typing && !typingTask && !isVoiceActive,
+                    canOpen: live && !showHistory && !typing && !typingTask && !isVoiceActive && !isReplyFocusActive,
                     isOpen: showHistory,
                     restrictToLeftEdge: shouldRestrictDrawerToLeftEdge,
                     timestampReveal: timestampReveal,
@@ -1846,7 +1852,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func openDrawerGesture(width: CGFloat, height: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .named("ultron-root"))
             .onChanged { value in
-                guard live && !showHistory && !typing && !timestampReveal.isDragging else { return }
+                guard live && !showHistory && !typing && !timestampReveal.isDragging && !isReplyFocusActive else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
                 if !drawerMotion.isDragging {
@@ -2463,10 +2469,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     // MARK: - Main Multi-Tab Stage (Persistent Liquid Glass Top Bar & Scroll-Morphing Dock)
 
-    private func mainStage(width: CGFloat) -> some View {
+    private func mainStage(width: CGFloat, height: CGFloat) -> some View {
         let pageWidth = max(1, width)
         return ZStack {
-            chatPage
+            chatPage(stageHeight: height)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .modifier(TabPagerPageModifier(
                     tabIndex: MainTab.chat.pageIndex,
@@ -2497,8 +2503,33 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 ))
         }
         .ultronSafeAreaBar(edge: .top, spacing: 0, palette: palette) {
-            topBar
-                .frame(maxWidth: 740)
+            ZStack {
+                topBar
+                    .opacity(isReplyFocusActive ? 0 : 1)
+                    .blur(radius: (!reduceMotion && isReplyFocusActive) ? 6 : 0)
+                    .allowsHitTesting(!isReplyFocusActive)
+                    .accessibilityHidden(isReplyFocusActive)
+
+                #if os(iOS)
+                if isReplyFocusActive {
+                    HStack {
+                        Spacer(minLength: 0)
+                        ReplyFocusCloseButton(palette: palette) {
+                            exitReplyFocusMode()
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 8)
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.84).combined(with: .opacity))
+                }
+                #endif
+            }
+            .frame(maxWidth: 740)
+            .animation(
+                UltronMotion.resolve(ChatInteractionMotion.replyFocus, reduceMotion: reduceMotion),
+                value: isReplyFocusActive
+            )
         }
         .overlay(alignment: .bottom) {
             persistentDockOverlay
@@ -2507,14 +2538,23 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
-    private var chatPage: some View {
+    private func chatPage(stageHeight: CGFloat) -> some View {
         let showDockClearance = showsExpandedDockClearance(for: .chat)
         let showDropletInset = (selectedTab == .chat) && showsCollapsedDroplet
         return conversationStage
+            .overlay {
+                #if os(iOS)
+                if isReplyFocusActive {
+                    ReplyFocusBackdropView(palette: palette)
+                        .transition(.opacity)
+                }
+                #endif
+            }
             .overlay(alignment: .bottom) {
                 chatBottomOverlay(
                     showDockClearance: showDockClearance,
-                    showDropletInset: showDropletInset
+                    showDropletInset: showDropletInset,
+                    stageHeight: stageHeight
                 )
                 .frame(maxWidth: 740)
                 .frame(maxWidth: .infinity)
@@ -2525,6 +2565,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         .allowsHitTesting(false)
                 }
             }
+            .animation(
+                UltronMotion.resolve(ChatInteractionMotion.replyFocus, reduceMotion: reduceMotion),
+                value: isReplyFocusActive
+            )
     }
 
     private var nextRoutineDue: Date? {
@@ -2669,6 +2713,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         Haptics.soft()
         if tab != .chat {
             typing = false
+            activeReplyQuote = nil
         }
         if tab != .today {
             typingTask = false
@@ -2813,7 +2858,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .ultronScrollEdgeSoft(.top)
             .modifier(BottomSizeChangeScrollAnchorModifier())
             .modifier(ConversationHorizontalPanModifier(
-                enabled: selectedTab == .chat && !showHistory && !lines.isEmpty,
+                enabled: selectedTab == .chat && !showHistory && !lines.isEmpty && !isReplyFocusActive,
                 reveal: timestampReveal,
                 drawerMotion: drawerMotion,
                 frameRegistry: rowFrameRegistry,
@@ -3766,6 +3811,81 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: showFollowUps)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: heuristicCandidate != nil)
     }
+
+    #if os(iOS)
+    /// Standalone bubble replica used by Reply Focus Mode and the custom Long-Press overlay.
+    @ViewBuilder
+    private func standaloneBubbleView(for line: Line) -> some View {
+        if line.mine {
+            let memo = UltronMessageMemo.userPayload(for: line.text, splitQuote: Self.splitQuotedReply)
+            let bubbleBorder = palette.isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.02)
+            Text(verbatim: memo.displayBody)
+                .font(.body)
+                .lineSpacing(5)
+                .foregroundStyle(palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10.5)
+                .background(
+                    palette.userBubble,
+                    in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(bubbleBorder, lineWidth: 0.6)
+                )
+        } else {
+            let assistantMemo = UltronMessageMemo.assistantPayload(
+                for: line.id,
+                text: line.text,
+                isStreaming: false
+            )
+            let split = assistantMemo.split
+            let cleanProse = split.prose.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ownedDocs = ownedDocumentsForAssistantLine(line, expectedCount: max(1, split.completedDocs.count))
+            VStack(alignment: .leading, spacing: 10) {
+                if !cleanProse.isEmpty {
+                    AssistantBubbleContent(
+                        text: cleanProse,
+                        plain: false,
+                        palette: palette,
+                        showCopyFeedback: { showToast($0) }
+                    )
+                    .equatable()
+                } else if !ownedDocs.isEmpty {
+                    Text("已为你整理为协作文档，轻点下方即可查阅与勾选。")
+                        .font(.subheadline)
+                        .foregroundStyle(palette.secondaryInk)
+                } else {
+                    Text(verbatim: assistantMemo.displayText)
+                        .font(.body)
+                        .lineSpacing(5)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .foregroundStyle(palette.ink)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+            .background(
+                palette.aiBubbleSurface,
+                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(palette.aiBubbleBorder, lineWidth: 0.6)
+            )
+        }
+    }
+
+    private func exitReplyFocusMode() {
+        Haptics.soft()
+        typing = false
+        UltronMotion.perform(ChatInteractionMotion.replyFocus, reduceMotion: reduceMotion) {
+            activeReplyQuote = nil
+        }
+    }
+
+    #endif
 
     private func inlineTaskLinkChip(task: UltronTask) -> some View {
         let isResolved = (task.status == .resolved)
@@ -4817,34 +4937,61 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func chatBottomOverlay(
         showDockClearance: Bool,
-        showDropletInset: Bool
+        showDropletInset: Bool,
+        stageHeight: CGFloat
     ) -> some View {
         VStack(spacing: 8) {
-            if let request = pendingServerRequests.first {
-                serverRequestCard(request)
-                    .id(request.id)
-                    .padding(.horizontal, 16)
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
-                    )
-            } else if let notice = activeApprovalNotice {
-                approvalNoticeCard(notice)
-                    .padding(.horizontal, 16)
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
-                    )
-            } else if !lines.isEmpty, case .failed(let failure) = syncState, failure != .approvalUnsupported {
-                inlineRecoveryBanner(failure)
-                    .padding(.horizontal, 16)
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
-                    )
+            #if os(iOS)
+            if isReplyFocusActive, let quote = activeReplyQuote {
+                let targetLine = lines.first(where: { $0.id == quote.lineID })
+                    ?? Line(mine: quote.isMine, text: quote.fullText)
+                let maxFocusHeight = min(stageHeight * 0.50, max(120, stageHeight - 170))
+                ReplyFocusBubbleContainer(
+                    isMine: targetLine.mine,
+                    maxHeight: maxFocusHeight
+                ) {
+                    standaloneBubbleView(for: targetLine)
+                }
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .opacity.combined(
+                            with: .scale(
+                                scale: 0.96,
+                                anchor: targetLine.mine ? .bottomTrailing : .bottomLeading
+                            )
+                        )
+                )
+            }
+            #endif
+
+            if !isReplyFocusActive {
+                if let request = pendingServerRequests.first {
+                    serverRequestCard(request)
+                        .id(request.id)
+                        .padding(.horizontal, 16)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                        )
+                } else if let notice = activeApprovalNotice {
+                    approvalNoticeCard(notice)
+                        .padding(.horizontal, 16)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                        )
+                } else if !lines.isEmpty, case .failed(let failure) = syncState, failure != .approvalUnsupported {
+                    inlineRecoveryBanner(failure)
+                        .padding(.horizontal, 16)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                        )
+                }
             }
 
             if replySpeaker.isSpeaking {
@@ -4856,7 +5003,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     )
             }
 
-            if let candidate = pendingMemoryCandidate, !isVoiceActive {
+            if let candidate = pendingMemoryCandidate, !isVoiceActive, !isReplyFocusActive {
                 memoryCandidateChip(candidate)
                     .transition(
                         reduceMotion
@@ -4883,7 +5030,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     )
             }
 
-            if let quote = activeReplyQuote, !isVoiceActive {
+            if let quote = activeReplyQuote, !isVoiceActive, !isReplyFocusActive {
                 replyQuoteComposerBar(quote)
                     .transition(
                         reduceMotion
@@ -6544,7 +6691,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 composerQuickMenu
 
                 TextField(
-                    isSending ? "继续输入，将自动排队发送…" : composerPlaceholder,
+                    isReplyFocusActive
+                        ? composerPlaceholder
+                        : (isSending ? "继续输入，将自动排队发送…" : composerPlaceholder),
                     text: $draft,
                     axis: .vertical
                 )
@@ -6929,11 +7078,18 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         guard !collapsed.isEmpty else { return }
         let preview = collapsed.count > 120 ? String(collapsed.prefix(120)) + "…" : collapsed
         Haptics.soft()
-        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+        #if os(iOS)
+        let focusAnim = ChatInteractionMotion.replyFocus
+        #else
+        let focusAnim = UltronMotion.chrome
+        #endif
+        UltronMotion.perform(focusAnim, reduceMotion: reduceMotion) {
             activeReplyQuote = ReplyQuoteContext(
                 lineID: line.id,
                 senderLabel: line.mine ? "我" : "Ultron",
-                previewText: preview
+                previewText: preview,
+                isMine: line.mine,
+                fullText: line.text
             )
         }
         focusChatComposerDeferred()
@@ -7889,6 +8045,41 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 lines = []
                 currentTitle = nil
                 syncState = .idle
+            case .v201ReplyFocus:
+                let chatLines = PreviewScene.sampleV220DuetChatLines
+                selectedTab = .chat
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV220History
+                trashHistory = PreviewScene.sampleTrash
+                channels.seedPreview(PreviewScene.sampleV220Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV220Tasks)
+                documentStore.seedPreviewDocuments(PreviewScene.sampleV220Documents(for: chatLines))
+                cloudSync.seedPreview(status: .synced(Date()), revision: 6)
+                previewSessionID = PreviewScene.v15MovingChannelSessionID
+                lines = chatLines
+                currentTitle = "搬家规划"
+                currentSessionDate = Date()
+                syncState = .idle
+                if let targetAssistant = chatLines.last(where: { !$0.mine }) {
+                    let assistantMemo = UltronMessageMemo.assistantPayload(
+                        for: targetAssistant.id,
+                        text: targetAssistant.text,
+                        isStreaming: false
+                    )
+                    let prose = assistantMemo.split.prose.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let collapsed = (prose.isEmpty ? assistantMemo.displayText : prose)
+                        .split(whereSeparator: { $0.isWhitespace })
+                        .joined(separator: " ")
+                    let preview = collapsed.count > 120 ? String(collapsed.prefix(120)) + "…" : collapsed
+                    activeReplyQuote = ReplyQuoteContext(
+                        lineID: targetAssistant.id,
+                        senderLabel: "Ultron",
+                        previewText: preview,
+                        isMine: false,
+                        fullText: targetAssistant.text
+                    )
+                }
             case .v201Thinking:
                 let firstUser = Line(
                     mine: true,
@@ -8435,6 +8626,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if isPreviewMode {
             let resolvedPreviewID = explicitTargetID ?? previewSessionID ?? PreviewScene.primarySessionID
             if previewSessionID != resolvedPreviewID {
+                activeReplyQuote = nil
                 let previousDraftKey = currentDraftKey
                 saveCurrentDraft(for: previousDraftKey)
                 previewSessionID = resolvedPreviewID
@@ -9747,6 +9939,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func openHistory() {
         Haptics.tap()
         typing = false
+        if isReplyFocusActive {
+            activeReplyQuote = nil
+        }
         clearTabTransitionVisibility()
         if isVoiceActive {
             finishVoiceCapture()
@@ -10140,7 +10335,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             let draftKeyToClear = currentDraftKey
             draft = ""
             draftsBySession.removeValue(forKey: draftKeyToClear)
-            activeReplyQuote = nil
+            if activeReplyQuote != nil {
+                UltronMotion.perform(ChatInteractionMotion.replyFocus, reduceMotion: reduceMotion) {
+                    activeReplyQuote = nil
+                }
+            }
             lastFailedNewChatDraft = nil
         }
         newReplyDividerBeforeLineID = nil

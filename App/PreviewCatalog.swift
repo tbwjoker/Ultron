@@ -41,6 +41,7 @@ enum PreviewScene: String {
     case v200DuetDrawer = "v200-duet-drawer"
     case v200CloudMemory = "v200-cloud-memory"
     case v200DuetTasks = "v200-duet-tasks"
+    case v201ReplyFocus = "v201-reply-focus"
     case v201Thinking = "v201-thinking"
     case v210DocChat = "v210-doc-chat"
     case v210DocSheet = "v210-doc-sheet"

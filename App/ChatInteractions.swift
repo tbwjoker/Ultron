@@ -15,6 +15,108 @@ enum ChatInteractionMotion {
     static let reactionPop = Animation.spring(response: 0.24, dampingFraction: 0.72)
 }
 
+// MARK: - Reply Quote Context
+
+struct ReplyQuoteContext: Equatable {
+    let lineID: UUID
+    let senderLabel: String
+    let previewText: String
+    let isMine: Bool
+    let fullText: String
+}
+
+// MARK: - Reply Focus Mode Views (iOS Claude Duet Focus Reply)
+
+struct ReplyFocusBackdropView: View {
+    let palette: UltronPalette
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        ZStack {
+            if !reduceTransparency {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+            }
+            palette.paper.opacity(reduceTransparency ? 0.98 : 0.90)
+        }
+        .ignoresSafeArea()
+        .contentShape(Rectangle())
+    }
+}
+
+struct ReplyFocusCloseButton: View {
+    let palette: UltronPalette
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .frame(width: 40, height: 40)
+                .background {
+                    if reduceTransparency {
+                        Circle()
+                            .fill(palette.glassSolidFallback)
+                    } else {
+                        ZStack {
+                            Circle().fill(.regularMaterial)
+                            Circle().fill(palette.glassWarmWash.opacity(0.55))
+                        }
+                    }
+                }
+                .overlay {
+                    Circle()
+                        .stroke(
+                            reduceTransparency ? palette.glassSolidBorder : palette.hairline,
+                            lineWidth: reduceTransparency ? 1.0 : 0.7
+                        )
+                }
+                .shadow(color: palette.contactShadow, radius: 3, x: 0, y: 1)
+                .shadow(color: palette.ambientShadow, radius: 10, x: 0, y: 4)
+                .contentShape(Circle())
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.90))
+        .accessibilityLabel("退出回复聚焦模式")
+    }
+}
+
+struct ReplyFocusBubbleContainer<BubbleContent: View>: View {
+    let isMine: Bool
+    let maxHeight: CGFloat
+    @ViewBuilder let bubble: () -> BubbleContent
+
+    var body: some View {
+        let clampedMax = max(100, maxHeight)
+        ViewThatFits(in: .vertical) {
+            alignedBubble
+            ScrollView(.vertical, showsIndicators: true) {
+                alignedBubble
+            }
+            .frame(maxHeight: clampedMax)
+        }
+        .frame(maxWidth: .infinity, maxHeight: clampedMax, alignment: isMine ? .bottomTrailing : .bottomLeading)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 6)
+    }
+
+    private var alignedBubble: some View {
+        HStack(spacing: 0) {
+            if isMine {
+                Spacer(minLength: 48)
+                bubble()
+            } else {
+                bubble()
+                    .padding(.trailing, 12)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+}
+
 // MARK: - Thinking Capsule (Two-Dot Orbital Fusion + Gray Copy)
 
 struct ThinkingCapsuleView: View {
