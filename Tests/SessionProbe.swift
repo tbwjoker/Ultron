@@ -3995,7 +3995,158 @@ final class Fixture {
             )
             precondition(legacyInitMsg.taskTitle == nil)
         }
-        print("PASS TaskStore.updateTask & StructuredUserMessage [任务线程 · ...] folding/parsing")
+
+        // TaskThreadSlicer strict attribution, running/clarify transitions & cross-session isolation
+        do {
+            let taskA = UltronTask(
+                title: "安排周末家庭聚餐",
+                note: "预算 1500 内，避免辛辣",
+                status: .active,
+                channelID: "ch-family",
+                channelName: "家庭事务",
+                dueLabel: "周六 18:00"
+            )
+            let taskB = UltronTask(
+                title: "准备季度复盘",
+                note: "同步关键指标",
+                status: .active,
+                channelID: "ch-work",
+                channelName: "工作"
+            )
+            let resolvedTask = UltronTask(
+                title: "安排周末家庭聚餐",
+                status: .resolved,
+                channelID: "ch-family",
+                channelName: "家庭事务"
+            )
+
+            // composeReplyPrompt with/without metadata & empty guard
+            precondition(TaskThreadSlicer.composeReplyPrompt(for: taskA, replyText: "   \n ", includeTaskMetadata: true).isEmpty)
+            let firstPrompt = TaskThreadSlicer.composeReplyPrompt(for: taskA, replyText: "先筛三家粤菜馆", includeTaskMetadata: true)
+            let parsedFirstPrompt = StructuredUserMessage.parse(firstPrompt)
+            precondition(parsedFirstPrompt.displayText == "先筛三家粤菜馆" && parsedFirstPrompt.taskTitle == "安排周末家庭聚餐")
+            precondition(parsedFirstPrompt.attachments.count == 1 && parsedFirstPrompt.attachments[0].body.contains("周六 18:00"))
+
+            let followPrompt = TaskThreadSlicer.composeReplyPrompt(for: taskA, replyText: "优先靠近地铁站", includeTaskMetadata: false)
+            let parsedFollowPrompt = StructuredUserMessage.parse(followPrompt)
+            precondition(parsedFollowPrompt.displayText == "优先靠近地铁站" && parsedFollowPrompt.taskTitle == "安排周末家庭聚餐")
+            precondition(parsedFollowPrompt.attachments.isEmpty)
+
+            // Channel lines: unrelated chatter, legacy dispatch for taskA, mapped turn for taskB, tagged reply for taskA
+            let chatterUser = Line(mine: true, text: "今天天气怎么样")
+            let chatterReply = Line(mine: false, text: "今天晴转多云。")
+            let legacyUserA = Line(mine: true, text: "帮我一起推进这项任务：「安排周末家庭聚餐」，请给我建议。")
+            let legacyStep = ActivityStep(id: "s1", title: "检索餐厅口碑", state: .done)
+            let legacyReplyA = Line(mine: false, text: "推荐三家适合家庭聚餐的粤菜馆。", steps: [legacyStep])
+            let mappedUserB = Line(mine: true, text: "顺便看一下这份表格")
+            let mappedReplyB = Line(mine: false, text: "已核对季度数据。")
+            let taggedUserA = Line(mine: true, text: followPrompt)
+            let taggedReplyA = Line(mine: false, text: "已按地铁便利度重新排序。")
+
+            let channelLines = [
+                chatterUser,
+                chatterReply,
+                legacyUserA,
+                legacyReplyA,
+                mappedUserB,
+                mappedReplyB,
+                taggedUserA,
+                taggedReplyA
+            ]
+            let explicitMap: [UUID: UUID] = [
+                mappedUserB.id: taskB.id,
+                mappedReplyB.id: taskB.id
+            ]
+
+            // Strict attribution in matching session
+            let matchedSlice = TaskThreadSlicer.slice(
+                for: taskA,
+                from: channelLines,
+                loadedSessionID: "ch-family",
+                expectedSessionID: "ch-family",
+                taskIDByLineID: explicitMap,
+                activeDispatchedTaskID: taskA.id,
+                isSessionGenerating: true,
+                hasPendingClarify: false
+            )
+            precondition(matchedSlice.sessionID == "ch-family")
+            precondition(matchedSlice.entries.map(\.id) == [legacyUserA.id, legacyReplyA.id, taggedUserA.id, taggedReplyA.id])
+            precondition(matchedSlice.entries[2].displayText == "优先靠近地铁站")
+            precondition(matchedSlice.assistantUpdateCount == 2)
+            precondition(matchedSlice.isGeneratingForThisTask)
+            precondition(matchedSlice.latestMatchedSteps == [legacyStep])
+
+            // Explicit mapping to another task must override title match & break turn inheritance
+            let overriddenReply = Line(mine: false, text: "这条实际归属其他任务")
+            let overrideSlice = TaskThreadSlicer.slice(
+                for: taskA,
+                from: [taggedUserA, overriddenReply],
+                loadedSessionID: "ch-family",
+                expectedSessionID: "ch-family",
+                taskIDByLineID: [taggedUserA.id: taskB.id]
+            )
+            precondition(overrideSlice.entries.isEmpty && overrideSlice.assistantUpdateCount == 0)
+
+            // Pending clarify immediately stops generating flag; resolved task never generates
+            let clarifySlice = TaskThreadSlicer.slice(
+                for: taskA,
+                from: channelLines,
+                loadedSessionID: "ch-family",
+                expectedSessionID: "ch-family",
+                taskIDByLineID: explicitMap,
+                activeDispatchedTaskID: taskA.id,
+                isSessionGenerating: true,
+                hasPendingClarify: true
+            )
+            precondition(!clarifySlice.isGeneratingForThisTask)
+            precondition(
+                TaskThreadSubtitleState.resolve(
+                    taskStatus: taskA.status,
+                    isGeneratingForThisTask: clarifySlice.isGeneratingForThisTask,
+                    hasPendingClarify: true,
+                    hasInputCue: false,
+                    assistantUpdateCount: clarifySlice.assistantUpdateCount,
+                    channelName: "家庭事务"
+                ) == .needsInput(updates: 2)
+            )
+
+            let resolvedSlice = TaskThreadSlicer.slice(
+                for: resolvedTask,
+                from: channelLines,
+                loadedSessionID: "ch-family",
+                expectedSessionID: "ch-family",
+                activeDispatchedTaskID: resolvedTask.id,
+                isSessionGenerating: true,
+                hasPendingClarify: false
+            )
+            precondition(!resolvedSlice.isGeneratingForThisTask)
+
+            // Cross-session isolation: loaded session != expected/task channel MUST yield empty slice
+            let crossSessionSlice = TaskThreadSlicer.slice(
+                for: taskA,
+                from: channelLines,
+                loadedSessionID: "ch-work",
+                expectedSessionID: "ch-family",
+                taskIDByLineID: [taggedUserA.id: taskA.id, taggedReplyA.id: taskA.id],
+                activeDispatchedTaskID: taskA.id,
+                isSessionGenerating: true,
+                hasPendingClarify: false,
+                isSyncingSession: true
+            )
+            precondition(crossSessionSlice.sessionID == "ch-family")
+            precondition(crossSessionSlice.entries.isEmpty && crossSessionSlice.assistantUpdateCount == 0)
+            precondition(!crossSessionSlice.isGeneratingForThisTask && crossSessionSlice.isSyncingSession)
+            precondition(crossSessionSlice.latestMatchedSteps.isEmpty && crossSessionSlice.latestActivityAt == nil)
+
+            // Cross-session isolation also triggers when expectedSessionID is omitted and falls back to task.channelID
+            let fallbackChannelMismatch = TaskThreadSlicer.slice(
+                for: taskA,
+                from: channelLines,
+                loadedSessionID: "ch-other"
+            )
+            precondition(fallbackChannelMismatch.entries.isEmpty && !fallbackChannelMismatch.isGeneratingForThisTask)
+        }
+        print("PASS TaskStore.updateTask, StructuredUserMessage & TaskThreadSlicer attribution/cross-session isolation")
     }
 }
 

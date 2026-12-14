@@ -1725,6 +1725,16 @@ struct TaskThreadSheetView: View {
             Haptics.tap()
             hasUnreadBelowBottom = false
             scrollRequestID &+= 1
+        } else {
+            Haptics.warning()
+            let hasDraft = !replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            showLocalNotice(
+                icon: isLiveConnected ? "exclamationmark.circle" : "wifi.slash",
+                iconColor: Color.amberWarm,
+                text: isLiveConnected
+                    ? (hasDraft ? "当前暂无法发送，草稿已保留" : "当前暂无法发送，请稍后再试")
+                    : "请先连接 Hermes 后再发送"
+            )
         }
         return accepted
     }
