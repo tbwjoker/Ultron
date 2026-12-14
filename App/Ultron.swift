@@ -1198,9 +1198,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         #endif
     }
 
+    /// 收起的追问让位给后面的请求，否则审批会被它挡住。
+    private var frontServerRequest: ServerRequest? {
+        pendingServerRequests.first { !snoozedServerRequestIDs.contains($0.id) } ?? pendingServerRequests.first
+    }
+
     private var activeSnoozedClarifyRequest: ClarifyRequest? {
         guard !isReplyFocusActive,
-              let request = pendingServerRequests.first,
+              let request = frontServerRequest,
               case .clarify(let clarify) = request,
               snoozedServerRequestIDs.contains(clarify.id) else {
             return nil
@@ -1213,7 +1218,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var hasVisibleServerRequestCard: Bool {
-        guard !isReplyFocusActive, let request = pendingServerRequests.first else {
+        guard !isReplyFocusActive, let request = frontServerRequest else {
             return false
         }
         if case .clarify(let clarify) = request,
@@ -1350,7 +1355,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var assistantActivityStatus: String? {
-        if let activeRequest = pendingServerRequests.first {
+        if let activeRequest = frontServerRequest {
             switch activeRequest {
             case .approval: return "等待您确认"
             case .clarify: return "等待您补充"
@@ -3189,34 +3194,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 if showScrollToBottom && !lines.isEmpty && !hasVisibleServerRequestCard {
                     HStack {
                         Spacer()
-                        Button {
-                            Haptics.soft()
-                            scrollBox.pinnedToBottom = true
-                            hasUnreadBelowBottom = false
-                            setScrollToBottomVisible(false)
-                            if dockCollapsedByScroll {
-                                setDockCollapsed(false)
-                            }
-                            scrollToBottom(scroll, animated: true)
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(palette.ink)
-                                .floatingCircleSurface(palette, size: 38)
-                                .overlay(alignment: .topTrailing) {
-                                    if hasUnreadBelowBottom {
-                                        Circle()
-                                            .fill(Color.vermilion)
-                                            .frame(width: 7, height: 7)
-                                            .padding(1)
-                                            .background(palette.paper, in: Circle())
-                                            .offset(x: 1, y: -1)
-                                            .transition(.scale.combined(with: .opacity))
-                                    }
-                                }
-                        }
-                        .buttonStyle(PressScaleStyle(scale: 0.90))
-                        .accessibilityLabel(hasUnreadBelowBottom ? "回到底部（有新回复）" : "回到底部")
+                        ClarifyScrollToBottomButton(
+                            hasUnreadBelowBottom: hasUnreadBelowBottom,
+                            palette: palette,
+                            action: scrollToBottomFromOverlay
+                        )
                     }
                     .frame(maxWidth: 740)
                     .padding(.horizontal, 20)
@@ -5460,7 +5442,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             #endif
 
             if !isReplyFocusActive {
-                if let request = pendingServerRequests.first {
+                if let request = frontServerRequest {
                     if case .clarify(let clarify) = request,
                        snoozedServerRequestIDs.contains(clarify.id) {
                         ClarifySnoozedBar(
@@ -5473,7 +5455,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 restoreSnoozedClarifyRequest(clarify)
                             },
                             onSkipToServer: {
-                                handleClarifyCancel(clarify)
+                                handleClarify(clarify, answers: nil)
                             }
                         )
                         .id("snoozed-\(clarify.id)")
@@ -6399,10 +6381,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 isSubmitting: isSubmittingServerRequestID == clarify.id,
                 draft: clarifyDraftBinding(for: clarify.id),
                 onSubmit: { answers in
-                    handleClarifySubmit(clarify, answers: answers)
+                    handleClarify(clarify, answers: answers)
                 },
                 onCancel: {
-                    handleClarifyCancel(clarify)
+                    handleClarify(clarify, answers: nil)
                 },
                 onDismissTemporarily: {
                     snoozeClarifyRequest(clarify)
@@ -6452,15 +6434,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
-    private func pruneClarifyTransientState(keeping validIDs: Set<String>) {
-        snoozedServerRequestIDs.formIntersection(validIDs)
-        clarifyDrafts = clarifyDrafts.filter { validIDs.contains($0.key) }
-        if let recentID = recentlySnoozedClarifyID, !validIDs.contains(recentID) {
-            clearClarifySnoozeUndoTimer()
-            recentlySnoozedClarifyID = nil
-        }
-    }
-
     private func snoozeClarifyRequest(_ clarify: ClarifyRequest) {
         guard isSubmittingServerRequestID != clarify.id else { return }
         clearClarifySnoozeUndoTimer()
@@ -6496,18 +6469,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func clearPendingServerRequests() {
-        // 草稿按请求 ID 保存：回合因断线结束时不清，重新下发同一请求可接着填。
-        let hasClarifyState = !snoozedServerRequestIDs.isEmpty
-            || recentlySnoozedClarifyID != nil
-            || clarifySnoozeUndoTask != nil
-        if !pendingServerRequests.isEmpty || isSubmittingServerRequestID != nil || hasClarifyState {
-            clearClarifySnoozeUndoTimer()
-            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                pendingServerRequests.removeAll()
-                isSubmittingServerRequestID = nil
-                snoozedServerRequestIDs.removeAll()
-                recentlySnoozedClarifyID = nil
-            }
+        // 草稿和收起状态按请求 ID 保存，这里不清：切频道或重连后同一请求可接着填。
+        guard !pendingServerRequests.isEmpty || isSubmittingServerRequestID != nil || recentlySnoozedClarifyID != nil else { return }
+        clearClarifySnoozeUndoTimer()
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            pendingServerRequests.removeAll()
+            isSubmittingServerRequestID = nil
+            recentlySnoozedClarifyID = nil
         }
     }
 
@@ -6557,8 +6525,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func handleIncomingServerRequest(_ req: ServerRequest) {
         let existingIndex = pendingServerRequests.firstIndex(where: { $0.id == req.id })
-        let isSnoozedRedelivery = (existingIndex != nil) && snoozedServerRequestIDs.contains(req.id)
-        if !isSnoozedRedelivery {
+        if !snoozedServerRequestIDs.contains(req.id) {
             typing = false
             Haptics.warning()
         }
@@ -6567,11 +6534,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             if let idx = existingIndex {
                 pendingServerRequests[idx] = req
             } else {
-                snoozedServerRequestIDs.remove(req.id)
-                if recentlySnoozedClarifyID == req.id {
-                    clearClarifySnoozeUndoTimer()
-                    recentlySnoozedClarifyID = nil
-                }
                 pendingServerRequests.append(req)
             }
         }
@@ -6652,15 +6614,19 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
-    private func handleClarifySubmit(_ clarify: ClarifyRequest, answers: [String: String?]) {
+    /// `answers` 为 nil 表示跳过这次追问。
+    private func handleClarify(_ clarify: ClarifyRequest, answers: [String: String?]?) {
         guard isSubmittingServerRequestID == nil else { return }
-        #if DEBUG
-        if isPreviewMode {
+        let finish = {
             UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                 pendingServerRequests.removeAll { $0.id == clarify.id }
                 clearClarifyTransientState(for: clarify.id)
             }
-            showToast("预览模式：已提交补充说明")
+        }
+        #if DEBUG
+        if isPreviewMode {
+            finish()
+            showToast(answers == nil ? "预览模式：已取消补充说明" : "预览模式：已提交补充说明")
             return
         }
         #endif
@@ -6673,10 +6639,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
             do {
                 try await gateway.respondToClarify(clarify, answers: answers)
-                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                    pendingServerRequests.removeAll { $0.id == clarify.id }
-                    clearClarifyTransientState(for: clarify.id)
-                }
+                finish()
                 if !isSending && pendingServerRequests.isEmpty && syncState == .serverRunning {
                     scheduleSync(1)
                 }
@@ -6686,49 +6649,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                     pendingServerRequests.removeAll { $0.id == clarify.id }
                 }
-                showToast("连接已断开，未能提交回答", icon: "wifi.slash", iconColor: .amberWarm, duration: 2.8)
-                if !isSending {
-                    scheduleSync(1)
-                }
-            }
-        }
-    }
-
-    private func handleClarifyCancel(_ clarify: ClarifyRequest) {
-        guard isSubmittingServerRequestID == nil else { return }
-        #if DEBUG
-        if isPreviewMode {
-            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                pendingServerRequests.removeAll { $0.id == clarify.id }
-                clearClarifyTransientState(for: clarify.id)
-            }
-            showToast("预览模式：已取消补充说明")
-            return
-        }
-        #endif
-        isSubmittingServerRequestID = clarify.id
-        Task { @MainActor in
-            defer {
-                if isSubmittingServerRequestID == clarify.id {
-                    isSubmittingServerRequestID = nil
-                }
-            }
-            do {
-                try await gateway.respondToClarify(clarify, answers: nil)
-                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                    pendingServerRequests.removeAll { $0.id == clarify.id }
-                    clearClarifyTransientState(for: clarify.id)
-                }
-                if !isSending && pendingServerRequests.isEmpty && syncState == .serverRunning {
-                    scheduleSync(1)
-                }
-            } catch {
-                // 网关发送失败后会丢弃这条请求并断开连接，留着卡片再点会被当成已提交。
-                // 收起卡片、保留草稿，重连后由服务端重新下发。
-                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                    pendingServerRequests.removeAll { $0.id == clarify.id }
-                }
-                showToast("连接已断开，未能取消追问", icon: "wifi.slash", iconColor: .amberWarm, duration: 2.8)
+                showToast(answers == nil ? "连接已断开，未能取消追问" : "连接已断开，未能提交回答", icon: "wifi.slash", iconColor: .amberWarm, duration: 2.8)
                 if !isSending {
                     scheduleSync(1)
                 }
@@ -6738,7 +6659,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func attachResumedOpenRequestsIfNeeded(snapshot: Transcript) {
         guard !snapshot.openRequests.isEmpty else { return }
-        let openIDs = Set(snapshot.openRequests.map(\.id))
         let firstIsSnoozed: Bool = {
             guard let first = snapshot.openRequests.first,
                   case .clarify(let clarify) = first else {
@@ -6753,7 +6673,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             activeApprovalNotice = nil
             pendingServerRequests = snapshot.openRequests
             isSubmittingServerRequestID = nil
-            pruneClarifyTransientState(keeping: openIDs)
         }
         if snapshot.running {
             startContinuingResumedTurn(sessionID: snapshot.stored)
@@ -9762,7 +9681,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 activeApprovalNotice = nil
                 pendingServerRequests.removeAll()
                 isSubmittingServerRequestID = nil
-                clearAllClarifyTransientState()
                 pendingMemoryCandidate = nil
                 pendingMemoryCandidateSourceSnippet = nil
                 sessionToneOverride = nil
@@ -10936,7 +10854,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 activeApprovalNotice = nil
                 pendingServerRequests.removeAll()
                 isSubmittingServerRequestID = nil
-                clearAllClarifyTransientState()
                 pendingMemoryCandidate = nil
                 isEveningUnloadMode = false
                 expandedLineageLineIDs.removeAll()
@@ -12269,7 +12186,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 activeApprovalNotice = nil
                 pendingServerRequests.removeAll()
                 isSubmittingServerRequestID = nil
-                clearAllClarifyTransientState()
                 pendingMemoryCandidate = nil
                 isEveningUnloadMode = false
                 expandedLineageLineIDs.removeAll()
@@ -12355,7 +12271,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     if snapshot.openRequests.isEmpty {
                         pendingServerRequests.removeAll()
                         isSubmittingServerRequestID = nil
-                        clearAllClarifyTransientState()
                     }
                 }
                 let baseLines = pendingLine == nil ? lines : lines.filter { $0.id != pendingLine?.id }
@@ -12826,7 +12741,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         activeApprovalNotice = nil
         pendingServerRequests.removeAll()
         isSubmittingServerRequestID = nil
-        clearAllClarifyTransientState()
         activeReplyQuote = nil
         longPressTarget = nil
         queuedPrompts.removeAll()
@@ -12934,7 +12848,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     activeApprovalNotice = nil
                     pendingServerRequests.removeAll()
                     isSubmittingServerRequestID = nil
-                    clearAllClarifyTransientState()
                     activeReplyQuote = nil
                     queuedPrompts.removeAll()
                     expandedLineageLineIDs.removeAll()
@@ -13314,7 +13227,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                   sessionMatches,
                   switchingToSessionID == nil,
                   pendingRestoreSessionID == nil,
-                  let head = pendingServerRequests.first,
+                  let head = frontServerRequest,
                   case .clarify(let clarify) = head else {
                 return nil
             }
@@ -13381,7 +13294,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 presentedTaskThread = nil
             },
             onSubmitClarify: { request, answers in
-                handleClarifySubmit(request, answers: answers)
+                handleClarify(request, answers: answers)
             },
             onDismissClarifyTemporarily: { request in
                 snoozeClarifyRequest(request)
@@ -13390,7 +13303,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 restoreSnoozedClarifyRequest(request)
             },
             onCancelClarify: { request in
-                handleClarifyCancel(request)
+                handleClarify(request, answers: nil)
             }
         )
         .sheet(item: $presentedTaskThreadDocument, onDismiss: {
