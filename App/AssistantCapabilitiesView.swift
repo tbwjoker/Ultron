@@ -22,6 +22,10 @@ struct HubScrollMetrics: Equatable, Sendable {
 
 private struct HubScrollTrackerModifier: ViewModifier {
     let onMetricsChange: ((HubScrollMetrics) -> Void)?
+    var onUserDragChange: ((Bool) -> Void)? = nil
+
+    @State private var isUserInteracting = false
+    @State private var isDecelerating = false
 
     private static func bucket(_ value: CGFloat) -> CGFloat {
         guard value.isFinite else { return 0 }
@@ -29,19 +33,50 @@ private struct HubScrollTrackerModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if let onMetricsChange {
+        if onMetricsChange != nil || onUserDragChange != nil {
             if #available(iOS 18.0, macOS 15.0, *) {
-                content.onScrollGeometryChange(for: HubScrollMetrics.self) { geo in
-                    let rawOffset = geo.contentOffset.y + geo.contentInsets.top
-                    return HubScrollMetrics(
-                        offsetY: Self.bucket(rawOffset),
-                        contentHeight: Self.bucket(geo.contentSize.height),
-                        viewportHeight: Self.bucket(geo.containerSize.height)
-                    )
-                } action: { previous, next in
-                    guard previous != next else { return }
-                    onMetricsChange(next)
-                }
+                content
+                    .onScrollGeometryChange(for: HubScrollMetrics.self) { geo in
+                        let rawOffset = geo.contentOffset.y + geo.contentInsets.top
+                        return HubScrollMetrics(
+                            offsetY: Self.bucket(rawOffset),
+                            contentHeight: Self.bucket(geo.contentSize.height),
+                            viewportHeight: Self.bucket(geo.containerSize.height)
+                        )
+                    } action: { previous, next in
+                        guard previous != next, let onMetricsChange else { return }
+                        if isUserInteracting {
+                            onMetricsChange(next)
+                            return
+                        }
+                        if isDecelerating && next.isNearTop {
+                            onMetricsChange(next)
+                            return
+                        }
+                        // Ignore non-user layout shifts so dynamic list updates never falsely collapse the dock;
+                        // only forward safe non-collapsing transitions (becoming unscrollable or resetting to top).
+                        let wasScrollable = max(0, previous.contentHeight - previous.viewportHeight) > 24
+                        let isScrollable = max(0, next.contentHeight - next.viewportHeight) > 24
+                        if (wasScrollable && !isScrollable) || (!previous.isNearTop && next.isNearTop) {
+                            onMetricsChange(next)
+                        }
+                    }
+                    .onScrollPhaseChange { _, newPhase in
+                        let interacting = (newPhase == .interacting)
+                        let decelerating = (newPhase == .decelerating)
+                        if isUserInteracting != interacting {
+                            isUserInteracting = interacting
+                            onUserDragChange?(interacting)
+                        }
+                        isDecelerating = decelerating
+                    }
+                    .onDisappear {
+                        if isUserInteracting {
+                            isUserInteracting = false
+                            onUserDragChange?(false)
+                        }
+                        isDecelerating = false
+                    }
             } else {
                 content
             }
@@ -1420,14 +1455,14 @@ struct LocalDataBridgeView: View {
                         ? (bridge.isRefreshing && bridge.snapshot == nil ? "正在整理未完成的提醒事项…" : "当前没有未完成的提醒事项。")
                         : reminderSummary,
                     isEmpty: reminderSummary.isEmpty,
-                    privacyNote: "仅保留未完成项标题、截止时间与高优先级标记。"
+                    privacyNote: "仅保留未完成项标题、截止时间与高优先级标记；在 Ultron 内打勾完成将直接同步回系统提醒事项。"
                 )
                 .transition(.opacity.combined(with: .move(edge: .top)))
             } else if bridge.remindersAccess == .denied || bridge.remindersAccess == .restricted {
                 Text(
                     bridge.remindersAccess == .restricted
                         ? "当前设备受系统策略限制，无法读取提醒事项。"
-                        : "当前未授予提醒事项只读权限，可在系统设置中随时重新开启。"
+                        : "当前未授予提醒事项访问权限，可在系统设置中随时重新开启。"
                 )
                 .font(.caption)
                 .foregroundStyle(palette.tertiaryInk)
@@ -2101,6 +2136,7 @@ struct TodayHubView: View {
     private let onOpenDocument: ((UltronDocument, String?) -> Void)?
     private let onTaskCompletedToast: ((UltronTask) -> Void)?
     private let zoomNamespace: Namespace.ID?
+    private let onReminderCompletedToast: ((ReminderDigest) -> Void)?
 
     private static let fallbackTaskStore = TaskStore(inMemory: true)
     private static let fallbackChannelStore = ChannelStore(inMemory: true)
@@ -2127,13 +2163,18 @@ struct TodayHubView: View {
     @State private var localToastDismissTask: Task<Void, Never>? = nil
     @State private var completingTaskIDs: Set<UUID> = []
     @State private var completionDelayTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var completingReminderIDs: Set<String> = []
+    @State private var reminderCompletionDelayTasks: [String: Task<Void, Never>] = [:]
+    @State private var pendingRemindersByID: [String: ReminderDigest] = [:]
+    @State private var activeReminderWriteIDs: Set<String> = []
     @State private var pendingDocumentAfterDetailDismiss: UltronDocument? = nil
     @State private var derivedCache = DerivedCache()
 
     private struct LocalUndoToast: Identifiable {
         let id = UUID()
         let message: String
-        let undoAction: () -> Void
+        let isError: Bool
+        let undoAction: (() -> Void)?
     }
 
     private struct ChannelFilterOption: Identifiable, Equatable {
@@ -2309,7 +2350,8 @@ struct TodayHubView: View {
         documentStore: DocumentStore? = nil,
         onOpenDocument: ((UltronDocument, String?) -> Void)? = nil,
         onTaskCompletedToast: ((UltronTask) -> Void)? = nil,
-        zoomNamespace: Namespace.ID? = nil
+        zoomNamespace: Namespace.ID? = nil,
+        onReminderCompletedToast: ((ReminderDigest) -> Void)? = nil
     ) {
         self.bridge = bridge
         self.memory = memory
@@ -2331,6 +2373,7 @@ struct TodayHubView: View {
         self.onOpenDocument = onOpenDocument
         self.onTaskCompletedToast = onTaskCompletedToast
         self.zoomNamespace = zoomNamespace
+        self.onReminderCompletedToast = onReminderCompletedToast
         _ = previewExpandPulseDetail
     }
 
@@ -2528,8 +2571,8 @@ struct TodayHubView: View {
             .frame(maxWidth: 740, alignment: .leading)
             .padding(.horizontal, 20)
             .padding(.top, 12)
-            // Reserve ample bottom breathing room for the floating Duet task-entry bar + 3-tab Liquid Glass dock.
-            .padding(.bottom, 132)
+            // Reserve constant bottom breathing room (>= 156pt) above the independent floating Duet task-entry bar + 3-tab dock overlay.
+            .padding(.bottom, 164)
             .frame(maxWidth: .infinity)
         }
         .scrollDisabled(scrollDisabled)
@@ -2559,6 +2602,7 @@ struct TodayHubView: View {
             localToastDismissTask = nil
             pendingDocumentAfterDetailDismiss = nil
             flushPendingTaskCompletions()
+            flushPendingReminderCompletions()
         }
         .sheet(item: $selectedTaskForDetail, onDismiss: {
             if let pendingDoc = pendingDocumentAfterDetailDismiss {
@@ -2606,7 +2650,10 @@ struct TodayHubView: View {
             AppleReminderDetailSheet(
                 reminder: reminder,
                 referenceDate: bridge.snapshot?.updatedAt ?? Date(),
-                onDispatchToUltron: onDispatchTaskToUltron
+                onDispatchToUltron: onDispatchTaskToUltron,
+                onCompleteReminder: {
+                    completeReminder(reminder)
+                }
             )
         }
     }
@@ -3035,51 +3082,111 @@ struct TodayHubView: View {
     }
 
     private func appleReminderRow(_ item: ReminderDigest, referenceDate: Date) -> some View {
+        DuetSwipeableTaskRow(
+            palette: palette,
+            reduceMotion: reduceMotion,
+            onComplete: { completeReminder(item) },
+            onTap: {
+                guard !completingReminderIDs.contains(item.id),
+                      !activeReminderWriteIDs.contains(item.id) else { return }
+                Haptics.tap()
+                selectedReminderForDetail = item
+            }
+        ) {
+            appleReminderRowContent(item, referenceDate: referenceDate)
+        }
+        .contextMenu {
+            reminderContextMenu(for: item, referenceDate: referenceDate)
+        }
+    }
+
+    private func appleReminderRowContent(_ item: ReminderDigest, referenceDate: Date) -> some View {
         let dueText = item.dueLabel(relativeTo: referenceDate)
         let isOverdue = dueText?.hasPrefix("已过期") == true
+        let isCompleting = completingReminderIDs.contains(item.id)
+        let isWriting = activeReminderWriteIDs.contains(item.id)
 
-        return Button {
-            Haptics.tap()
-            selectedReminderForDetail = item
-        } label: {
-            HStack(alignment: .top, spacing: 12) {
-                Circle()
-                    .stroke(
-                        item.isHighPriority
-                            ? duetReviewBrown.opacity(0.65)
-                            : palette.tertiaryInk.opacity(palette.isDark ? 0.36 : 0.32),
-                        lineWidth: 1.4
-                    )
-                    .frame(width: 22, height: 22)
-                    .padding(.top, 1)
-
-                VStack(alignment: .leading, spacing: 3.5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(verbatim: item.title)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-
-                        Spacer(minLength: 6)
-
-                        Text("提醒")
-                            .font(.system(size: 13))
-                            .foregroundStyle(palette.tertiaryInk)
-                    }
-
-                    if let dueText {
-                        Text(dueText)
-                            .font(.system(size: 13.5).monospacedDigit())
-                            .foregroundStyle(isOverdue ? duetReviewBrown : palette.tertiaryInk)
-                            .lineLimit(1)
+        return HStack(alignment: .top, spacing: 12) {
+            Button {
+                confirmCompleteReminderWithCheckmark(item)
+            } label: {
+                ZStack {
+                    if isCompleting {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(duetEmerald)
+                            .transition(.scale(scale: 0.70).combined(with: .opacity))
+                    } else {
+                        Circle()
+                            .stroke(
+                                item.isHighPriority
+                                    ? duetReviewBrown.opacity(0.65)
+                                    : palette.tertiaryInk.opacity(palette.isDark ? 0.36 : 0.32),
+                                lineWidth: 1.5
+                            )
                     }
                 }
+                .frame(width: 22, height: 22)
+                .scaleEffect(isCompleting && !reduceMotion ? 1.14 : 1.0)
+                .animation(UltronMotion.resolve(UltronMotion.pop, reduceMotion: reduceMotion), value: isCompleting)
+                .padding(.top, 1)
+                .contentShape(Rectangle().inset(by: -8))
             }
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .disabled(isCompleting || isWriting)
+            .accessibilityLabel("标记「\(item.title)」为完成")
+
+            VStack(alignment: .leading, spacing: 3.5) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: item.title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .strikethrough(isCompleting, color: palette.tertiaryInk.opacity(0.75))
+                        .foregroundStyle(isCompleting ? palette.tertiaryInk : palette.ink)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    Spacer(minLength: 6)
+
+                    Text("提醒")
+                        .font(.system(size: 13))
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+
+                if let dueText {
+                    Text(dueText)
+                        .font(.system(size: 13.5).monospacedDigit())
+                        .foregroundStyle(isCompleting ? palette.tertiaryInk : (isOverdue ? duetReviewBrown : palette.tertiaryInk))
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .buttonStyle(.plain)
+        .opacity(isCompleting ? 0.72 : 1.0)
+    }
+
+    @ViewBuilder
+    private func reminderContextMenu(for item: ReminderDigest, referenceDate: Date) -> some View {
+        Button {
+            completeReminder(item)
+        } label: {
+            Label("标记为完成", systemImage: "checkmark.circle")
+        }
+
+        if let onDispatchTaskToUltron {
+            Button {
+                Haptics.tap()
+                let ephemeralTask = UltronTask(
+                    title: item.title,
+                    note: "来自 Apple 提醒事项",
+                    status: .active,
+                    dueLabel: item.dueLabel(relativeTo: referenceDate),
+                    isStarred: item.isHighPriority
+                )
+                onDispatchTaskToUltron(ephemeralTask)
+            } label: {
+                Label("交给 Ultron 协助梳理", systemImage: "sparkles")
+            }
+        }
     }
 
     // MARK: - 3. Calm Frameless Empty State ("✓ 一切平静")
@@ -3409,9 +3516,123 @@ struct TodayHubView: View {
         }
     }
 
-    private func presentLocalUndoToast(message: String, undo: @escaping () -> Void) {
+    private func confirmCompleteReminderWithCheckmark(_ item: ReminderDigest) {
+        guard !completingReminderIDs.contains(item.id),
+              !activeReminderWriteIDs.contains(item.id),
+              bridge.snapshot?.pendingReminders.contains(where: { $0.id == item.id }) == true else {
+            return
+        }
+        let reminderID = item.id
+        Haptics.success()
+        if reduceMotion {
+            Task { @MainActor in
+                await finalizeReminderCompletion(item, hapticAlreadyFired: true)
+            }
+            return
+        }
+        UltronMotion.perform(UltronMotion.pop, reduceMotion: reduceMotion) {
+            completingReminderIDs.insert(reminderID)
+        }
+        pendingRemindersByID[reminderID] = item
+        reminderCompletionDelayTasks[reminderID]?.cancel()
+        reminderCompletionDelayTasks[reminderID] = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(240))
+            guard !Task.isCancelled else { return }
+            reminderCompletionDelayTasks.removeValue(forKey: reminderID)
+            guard completingReminderIDs.remove(reminderID) != nil else { return }
+            let target = pendingRemindersByID.removeValue(forKey: reminderID) ?? item
+            await finalizeReminderCompletion(target, hapticAlreadyFired: true)
+        }
+    }
+
+    private func flushPendingReminderCompletions() {
+        let pendingItems = completingReminderIDs.compactMap { id in
+            pendingRemindersByID[id] ?? bridge.snapshot?.pendingReminders.first(where: { $0.id == id })
+        }
+        for pending in reminderCompletionDelayTasks.values {
+            pending.cancel()
+        }
+        reminderCompletionDelayTasks.removeAll()
+        completingReminderIDs.removeAll()
+        pendingRemindersByID.removeAll()
+        guard !pendingItems.isEmpty else { return }
+
+        let targetBridge = bridge
+        let toastCallback = onReminderCompletedToast
+        Task { @MainActor in
+            for item in pendingItems {
+                let succeeded = await targetBridge.setReminderCompleted(item, completed: true)
+                if succeeded {
+                    toastCallback?(item)
+                }
+            }
+        }
+    }
+
+    private func completeReminder(_ item: ReminderDigest) {
+        guard !activeReminderWriteIDs.contains(item.id) else { return }
+        reminderCompletionDelayTasks.removeValue(forKey: item.id)?.cancel()
+        completingReminderIDs.remove(item.id)
+        pendingRemindersByID.removeValue(forKey: item.id)
+        Task { @MainActor in
+            await finalizeReminderCompletion(item, hapticAlreadyFired: false)
+        }
+    }
+
+    private func finalizeReminderCompletion(_ item: ReminderDigest, hapticAlreadyFired: Bool) async {
+        guard !activeReminderWriteIDs.contains(item.id),
+              bridge.snapshot?.pendingReminders.contains(where: { $0.id == item.id }) == true else {
+            return
+        }
+        activeReminderWriteIDs.insert(item.id)
+        defer { activeReminderWriteIDs.remove(item.id) }
+
+        if !hapticAlreadyFired {
+            Haptics.success()
+        }
+
+        let targetBridge = bridge
+        let succeeded = await targetBridge.setReminderCompleted(item, completed: true)
+        guard succeeded else {
+            Haptics.warning()
+            let failureMessage = "未能同步至 Apple 提醒事项，请稍后重试"
+            if let onShowToast {
+                onShowToast(failureMessage, nil, nil)
+            } else {
+                presentLocalUndoToast(message: failureMessage, isError: true, undo: nil)
+            }
+            return
+        }
+
+        if let onReminderCompletedToast {
+            onReminderCompletedToast(item)
+            return
+        }
+
+        let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortTitle = title.count > 16 ? String(title.prefix(15)) + "…" : title
+        let message = "已完成「\(shortTitle)」"
+        let undo: () -> Void = {
+            Haptics.soft()
+            Task { @MainActor in
+                _ = await targetBridge.setReminderCompleted(item, completed: false)
+            }
+        }
+
+        if let onShowToast {
+            onShowToast(message, "撤销", undo)
+        } else {
+            presentLocalUndoToast(message: message, undo: undo)
+        }
+    }
+
+    private func presentLocalUndoToast(
+        message: String,
+        isError: Bool = false,
+        undo: (() -> Void)?
+    ) {
         localToastDismissTask?.cancel()
-        let toast = LocalUndoToast(message: message, undoAction: undo)
+        let toast = LocalUndoToast(message: message, isError: isError, undoAction: undo)
         UltronMotion.perform(UltronMotion.toast, reduceMotion: reduceMotion) {
             localUndoToast = toast
         }
@@ -3426,24 +3647,26 @@ struct TodayHubView: View {
 
     private func localUndoBanner(_ toast: LocalUndoToast) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "checkmark.circle.fill")
+            Image(systemName: toast.isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Color.jade)
+                .foregroundStyle(toast.isError ? Color.amberWarm : Color.jade)
             Text(toast.message)
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(palette.ink)
                 .lineLimit(1)
             Spacer(minLength: 6)
-            Button("撤销") {
-                localToastDismissTask?.cancel()
-                toast.undoAction()
-                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                    localUndoToast = nil
+            if let undoAction = toast.undoAction {
+                Button("撤销") {
+                    localToastDismissTask?.cancel()
+                    undoAction()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        localUndoToast = nil
+                    }
                 }
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(Color.vermilion)
+                .buttonStyle(.plain)
             }
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(Color.vermilion)
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -4049,98 +4272,134 @@ struct UltronTaskDetailSheet: View {
     }
 }
 
-// MARK: - Read-Only Apple Reminder Detail Sheet
+// MARK: - Apple Reminder Detail Sheet
 
 private struct AppleReminderDetailSheet: View {
     let reminder: ReminderDigest
     let referenceDate: Date
     let onDispatchToUltron: ((UltronTask) -> Void)?
+    var onCompleteReminder: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
 
     private var palette: UltronPalette { UltronPalette(scheme: scheme) }
 
+    private var duetEmerald: Color {
+        palette.isDark
+            ? Color(red: 0.30, green: 0.74, blue: 0.57)
+            : Color(red: 0.19, green: 0.56, blue: 0.42)
+    }
+
     var body: some View {
         let dueText = reminder.dueLabel(relativeTo: referenceDate)
 
         NavigationStack {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Text("Apple 提醒事项")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(palette.secondaryInk)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(palette.surfaceSoft, in: Capsule())
-
-                        if reminder.isHighPriority {
-                            Text("高优先级")
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text("Apple 提醒事项")
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Color.vermilion)
+                                .foregroundStyle(palette.secondaryInk)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(palette.vermilionWash, in: Capsule())
+                                .background(palette.surfaceSoft, in: Capsule())
+
+                            if reminder.isHighPriority {
+                                Text("高优先级")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Color.vermilion)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(palette.vermilionWash, in: Capsule())
+                            }
+                        }
+
+                        Text(verbatim: reminder.title)
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(palette.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if let dueText {
+                            Text("截止：\(dueText)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(dueText.hasPrefix("已过期") ? Color.amberWarm : palette.secondaryInk)
+                        }
+
+                        Text("已连接系统「提醒事项」，在 Ultron 内打勾完成将直接同步回 Apple 提醒事项并支持撤销。")
+                            .font(.caption)
+                            .foregroundStyle(palette.tertiaryInk)
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 2)
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(palette.hairline, lineWidth: 0.65)
+                    )
+
+                    VStack(spacing: 10) {
+                        if let onCompleteReminder {
+                            Button {
+                                dismiss()
+                                onCompleteReminder()
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text("标记为已完成")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                .foregroundStyle(Color.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13.5)
+                                .background(duetEmerald, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                            }
+                            .buttonStyle(PressScaleStyle(scale: 0.98))
+                        }
+
+                        if let onDispatchToUltron {
+                            Button {
+                                Haptics.tap()
+                                let ephemeralTask = UltronTask(
+                                    title: reminder.title,
+                                    note: "来自 Apple 提醒事项",
+                                    status: .active,
+                                    dueLabel: dueText,
+                                    isStarred: reminder.isHighPriority
+                                )
+                                dismiss()
+                                onDispatchToUltron(ephemeralTask)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkles")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text("交给 Ultron 协助梳理")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                .foregroundStyle(Color.vermilion)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12.5)
+                                .background(palette.vermilionWash, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                        .stroke(Color.vermilion.opacity(0.24), lineWidth: 0.65)
+                                )
+                            }
+                            .buttonStyle(PressScaleStyle(scale: 0.98))
                         }
                     }
-
-                    Text(verbatim: reminder.title)
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(palette.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if let dueText {
-                        Text("截止：\(dueText)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(dueText.hasPrefix("已过期") ? Color.amberWarm : palette.secondaryInk)
-                    }
-
-                    Text("Ultron 仅在本机只读同步 Apple 提醒事项，不会改写你的系统提醒库；如需勾选完成请前往「提醒事项」App。")
-                        .font(.caption)
-                        .foregroundStyle(palette.tertiaryInk)
-                        .lineSpacing(3)
-                        .padding(.top, 2)
+                    .padding(.top, 2)
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(palette.hairline, lineWidth: 0.65)
-                )
-
-                if let onDispatchToUltron {
-                    Button {
-                        Haptics.tap()
-                        let ephemeralTask = UltronTask(
-                            title: reminder.title,
-                            note: "来自 Apple 提醒事项（本机只读同步）",
-                            status: .active,
-                            dueLabel: dueText,
-                            isStarred: reminder.isHighPriority
-                        )
-                        dismiss()
-                        onDispatchToUltron(ephemeralTask)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "sparkles")
-                                .font(.subheadline.weight(.semibold))
-                            Text("交给 Ultron 协助梳理")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .foregroundStyle(Color.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
-                        .background(Color.vermilion, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-                    }
-                    .buttonStyle(PressScaleStyle(scale: 0.98))
-                }
-
-                Spacer(minLength: 0)
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 24)
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
+            .ultronScrollEdgeSoft(.vertical)
             .background(palette.paper.ignoresSafeArea())
             .navigationTitle("提醒事项")
             #if os(iOS)
@@ -4157,7 +4416,7 @@ private struct AppleReminderDetailSheet: View {
             }
         }
         #if os(iOS)
-        .presentationDetents([.fraction(0.42), .medium])
+        .presentationDetents([.medium, .large])
         #endif
         .presentationDragIndicator(.visible)
         .modifier(CapabilitiesSheetModifier())
@@ -4363,6 +4622,7 @@ struct MemoryHubView: View {
             .frame(maxWidth: 740, alignment: .leading)
             .padding(.horizontal, 20)
             .padding(.top, 12)
+            // Reserve constant bottom breathing room (>= 96pt) above the independent floating 3-tab dock overlay.
             .padding(.bottom, 116)
             .frame(maxWidth: .infinity)
         }

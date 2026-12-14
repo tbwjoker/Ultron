@@ -204,6 +204,7 @@ private final class ScrollMetricsBox {
     var dockLastOffsetY: CGFloat? = nil
     var dockDeltaAccumulator: CGFloat = 0
     var dockMorphSuppressUntil: Date = .distantPast
+    var dockLastHubUpdateAt: Date = .distantPast
 
     func reset() {
         metrics = ScrollBottomMetrics(
@@ -220,6 +221,7 @@ private final class ScrollMetricsBox {
         programmaticScrollUntil = .distantPast
         dockLastOffsetY = nil
         dockDeltaAccumulator = 0
+        dockLastHubUpdateAt = .distantPast
     }
 }
 
@@ -2400,7 +2402,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     onTaskCompletedToast: { task in
                         handleTaskCompletedWithUndo(task)
                     },
-                    zoomNamespace: documentZoomNS
+                    zoomNamespace: documentZoomNS,
+                    onReminderCompletedToast: { item in
+                        handleReminderCompletedWithUndo(item)
+                    }
                 )
             case .memory:
                 MemoryHubView(
@@ -2427,9 +2432,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             topBar
                 .frame(maxWidth: 740)
         }
-        .ultronSafeAreaBar(edge: .bottom, spacing: 0, palette: palette) {
+        .overlay(alignment: .bottom) {
             bottomStageChrome
                 .frame(maxWidth: 740)
+                .frame(maxWidth: .infinity)
+                .background(alignment: .bottom) {
+                    bottomEdgeFadeBackdrop
+                        .padding(.top, -32)
+                        .ignoresSafeArea(.container, edges: .bottom)
+                        .allowsHitTesting(false)
+                }
         }
     }
 
@@ -2477,6 +2489,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private var conversationStage: some View {
         let lastLineID = lines.last?.id
         let lastUserLineID = lines.last(where: { $0.mine })?.id
+        let previousLineByID: [UUID: Line] = {
+            guard lines.count > 1 else { return [:] }
+            var map: [UUID: Line] = [:]
+            map.reserveCapacity(lines.count / 2 + 1)
+            for idx in 1..<lines.count where !lines[idx].mine && lines[idx - 1].mine {
+                map[lines[idx].id] = lines[idx - 1]
+            }
+            return map
+        }()
 
         return ScrollViewReader { scroll in
             ScrollView {
@@ -2490,8 +2511,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 .transition(.opacity)
                         }
 
-                        ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
-                            let prevLine: Line? = index > 0 ? lines[index - 1] : nil
+                        ForEach(lines) { line in
                             VStack(alignment: .leading, spacing: 14) {
                                 if newReplyDividerBeforeLineID == line.id {
                                     newReplyWavyDivider
@@ -2499,7 +2519,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 }
                                 messageRow(
                                     line,
-                                    previousLine: prevLine,
+                                    previousLine: previousLineByID[line.id],
                                     lastLineID: lastLineID,
                                     lastUserLineID: lastUserLineID
                                 )
@@ -2527,7 +2547,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
 
                     Color.clear
-                        .frame(height: 24)
+                        .frame(height: 12)
                         .id("bottom-anchor")
                         .onAppear { handleLegacyBottomAppear() }
                         .onDisappear { handleLegacyBottomDisappear() }
@@ -2537,7 +2557,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .padding(.top, 12)
                 .frame(maxWidth: .infinity)
             }
-            .ultronScrollEdgeSoft(.vertical)
+            .contentMargins(.bottom, 146, for: .scrollContent)
+            .ultronScrollEdgeSoft(.top)
             .modifier(BottomSizeChangeScrollAnchorModifier())
             .modifier(ConversationHorizontalPanModifier(
                 enabled: !showHistory && !lines.isEmpty,
@@ -2598,13 +2619,18 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
                     .frame(maxWidth: 740)
                     .padding(.horizontal, 20)
-                    .padding(.bottom, 12)
+                    .padding(.bottom, showsExpandedDockRow ? 140 : 74)
                     .transition(scrollButtonTransition)
                 }
             }
             .onAppear {
                 if !lines.isEmpty {
                     DispatchQueue.main.async {
+                        scrollToBottom(scroll, animated: false)
+                    }
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(80))
+                        guard !lines.isEmpty, scrollBox.pinnedToBottom, !scrollBox.userDragging else { return }
                         scrollToBottom(scroll, animated: false)
                     }
                 }
@@ -2677,7 +2703,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             offsetY: CGFloat(metrics.offsetYBucket),
             distanceToBottom: CGFloat(metrics.distanceBucket),
             canScroll: metrics.canScroll,
-            isUserDriven: scrollBox.scrollPhaseActive && Date() >= scrollBox.programmaticScrollUntil,
+            isUserDriven: scrollBox.userDragging && Date() >= scrollBox.programmaticScrollUntil,
             isChatTab: true
         )
 
@@ -2705,6 +2731,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func handleHubScrollMetrics(_ metrics: HubScrollMetrics) {
+        let now = Date()
+        if now.timeIntervalSince(scrollBox.dockLastHubUpdateAt) > 0.22 {
+            scrollBox.dockLastOffsetY = nil
+            scrollBox.dockDeltaAccumulator = 0
+        }
+        scrollBox.dockLastHubUpdateAt = now
+
         let maxOffset = max(0, metrics.contentHeight - metrics.viewportHeight)
         let distanceToBottom = max(0, maxOffset - metrics.offsetY)
         let canScroll = maxOffset > 24
@@ -2747,6 +2780,32 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
 
         let now = Date()
+
+        // Chat tab: if a user-initiated flick settles back at the bottom, expand dock cleanly.
+        if isChatTab
+            && dockCollapsedByScroll
+            && distanceToBottom <= 24
+            && scrollBox.scrollPhaseActive
+            && now >= scrollBox.programmaticScrollUntil
+            && now >= scrollBox.dockMorphSuppressUntil {
+            scrollBox.dockLastOffsetY = offsetY
+            scrollBox.dockDeltaAccumulator = 0
+            setDockCollapsed(false)
+            return
+        }
+
+        // Tasks / Notes tabs: arriving back near top always restores the full dock.
+        if !isChatTab
+            && dockCollapsedByScroll
+            && offsetY <= 14
+            && now >= scrollBox.dockMorphSuppressUntil {
+            scrollBox.dockLastOffsetY = offsetY
+            scrollBox.dockDeltaAccumulator = 0
+            setDockCollapsed(false)
+            return
+        }
+
+        // Strict user-drag guard: never collapse or flip direction on inertia bounce or programmatic scroll.
         if now < scrollBox.dockMorphSuppressUntil || !isUserDriven {
             scrollBox.dockLastOffsetY = offsetY
             scrollBox.dockDeltaAccumulator = 0
@@ -2759,50 +2818,79 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         let delta = offsetY - prevY
         scrollBox.dockLastOffsetY = offsetY
+        guard delta != 0 else { return }
 
-        // Near very top: always expand back smoothly
-        if offsetY <= 14 {
-            scrollBox.dockDeltaAccumulator = 0
-            if dockCollapsedByScroll {
+        if isChatTab {
+            // Back near latest messages -> expand dock
+            if distanceToBottom <= 24 {
+                if dockCollapsedByScroll {
+                    scrollBox.dockDeltaAccumulator = 0
+                    setDockCollapsed(false)
+                    return
+                }
+                // Ignore bottom rubber-band over-scroll while resting at bottom
+                if distanceToBottom <= 6 || delta > 0 {
+                    scrollBox.dockDeltaAccumulator = 0
+                    return
+                }
+            }
+
+            // Ignore top rubber-band over-scroll jitter
+            if offsetY <= 4 && delta < 0 {
+                return
+            }
+
+            if (delta > 0 && scrollBox.dockDeltaAccumulator < 0) || (delta < 0 && scrollBox.dockDeltaAccumulator > 0) {
+                scrollBox.dockDeltaAccumulator = 0
+            }
+            scrollBox.dockDeltaAccumulator += delta
+
+            // Finger drags downward (reading older history: offsetY decreases, delta < 0) -> collapse to single-row droplet + composer
+            if !dockCollapsedByScroll && scrollBox.dockDeltaAccumulator <= -24 && distanceToBottom > 48 {
+                scrollBox.dockDeltaAccumulator = 0
+                setDockCollapsed(true)
+            }
+            // Finger drags upward (returning toward latest messages: offsetY increases, delta > 0) -> expand back to 2-row dock
+            else if dockCollapsedByScroll && scrollBox.dockDeltaAccumulator >= 18 {
+                scrollBox.dockDeltaAccumulator = 0
                 setDockCollapsed(false)
             }
-            return
-        }
+        } else {
+            // Tasks / Notes tabs: top-down list browsing
+            if offsetY <= 14 {
+                scrollBox.dockDeltaAccumulator = 0
+                if dockCollapsedByScroll {
+                    setDockCollapsed(false)
+                }
+                return
+            }
 
-        // Settled near very bottom: expand when pulling back or resting at bottom
-        if distanceToBottom <= 16 && (delta <= 0 || (!scrollBox.userDragging && isChatTab)) {
-            scrollBox.dockDeltaAccumulator = 0
-            if dockCollapsedByScroll {
+            // Ignore bottom rubber-band over-scroll
+            if distanceToBottom <= 6 && delta > 0 {
+                return
+            }
+
+            if (delta > 0 && scrollBox.dockDeltaAccumulator < 0) || (delta < 0 && scrollBox.dockDeltaAccumulator > 0) {
+                scrollBox.dockDeltaAccumulator = 0
+            }
+            scrollBox.dockDeltaAccumulator += delta
+
+            // Browsing down list (offsetY increasing >= 28pt, offsetY > 28pt) -> collapse dock
+            if !dockCollapsedByScroll && scrollBox.dockDeltaAccumulator >= 28 && offsetY > 28 {
+                scrollBox.dockDeltaAccumulator = 0
+                setDockCollapsed(true)
+            }
+            // Pulling back up toward top (offsetY decreasing <= -18pt) -> expand dock
+            else if dockCollapsedByScroll && scrollBox.dockDeltaAccumulator <= -18 {
+                scrollBox.dockDeltaAccumulator = 0
                 setDockCollapsed(false)
             }
-            return
-        }
-
-        // Ignore bottom rubber-band over-scroll
-        if distanceToBottom <= 6 && delta > 0 {
-            return
-        }
-
-        if (delta > 0 && scrollBox.dockDeltaAccumulator < 0) || (delta < 0 && scrollBox.dockDeltaAccumulator > 0) {
-            scrollBox.dockDeltaAccumulator = 0
-        }
-        scrollBox.dockDeltaAccumulator += delta
-
-        // Scrolling down content (offsetY increasing > 28pt) -> liquid-collapse Dock
-        if !dockCollapsedByScroll && scrollBox.dockDeltaAccumulator >= 28 && offsetY > 24 {
-            scrollBox.dockDeltaAccumulator = 0
-            setDockCollapsed(true)
-        }
-        // Pulling back up (offsetY decreasing < -18pt) -> liquid-expand Dock
-        else if dockCollapsedByScroll && scrollBox.dockDeltaAccumulator <= -18 {
-            scrollBox.dockDeltaAccumulator = 0
-            setDockCollapsed(false)
         }
     }
 
     private func setDockCollapsed(_ collapsed: Bool) {
         guard dockCollapsedByScroll != collapsed else { return }
-        scrollBox.dockMorphSuppressUntil = Date().addingTimeInterval(0.32)
+        scrollBox.dockMorphSuppressUntil = Date().addingTimeInterval(0.24)
         UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
             dockCollapsedByScroll = collapsed
         }
@@ -2812,6 +2900,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         scrollBox.userDragging = dragging
         if dragging {
             scrollBox.programmaticScrollUntil = .distantPast
+        } else {
+            scrollBox.dockDeltaAccumulator = 0
         }
         if dragging && !scrollBox.metrics.isNearBottom {
             scrollBox.pinnedToBottom = false
@@ -4432,6 +4522,19 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     // MARK: - Bottom Floating Liquid Glass Composer, Recovery Banner & Scroll-Morphing Dock
+
+    private var bottomEdgeFadeBackdrop: some View {
+        LinearGradient(
+            stops: [
+                .init(color: palette.paper.opacity(0.0), location: 0.0),
+                .init(color: palette.paper.opacity(0.55), location: 0.34),
+                .init(color: palette.paper.opacity(0.92), location: 0.70),
+                .init(color: palette.paper, location: 1.0)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
 
     private var bottomStageChrome: some View {
         VStack(spacing: 8) {
@@ -10751,6 +10854,33 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 taskStore.restoreStatus(task.id, to: restoreStatus)
             }
             showToast("已恢复任务")
+        }
+    }
+
+    private func handleReminderCompletedWithUndo(_ item: ReminderDigest) {
+        let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = title.count > 18 ? String(title.prefix(17)) + "…" : title
+        showToast(
+            "已完成「\(displayTitle)」",
+            icon: "checkmark.circle.fill",
+            iconColor: .jade,
+            duration: 4.2,
+            actionTitle: "撤销"
+        ) {
+            Haptics.soft()
+            Task { @MainActor in
+                let restored = await contextBridge.setReminderCompleted(item, completed: false)
+                if restored {
+                    showToast("已恢复提醒事项")
+                } else {
+                    showToast(
+                        "恢复提醒失败，请稍后重试",
+                        icon: "exclamationmark.circle",
+                        iconColor: .amberWarm,
+                        duration: 2.8
+                    )
+                }
+            }
         }
     }
 

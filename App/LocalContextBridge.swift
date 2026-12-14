@@ -129,11 +129,34 @@ struct ReminderDigest: Identifiable, Equatable, Sendable {
         return String(format: "%02d:%02d", hour, minute)
     }
 
-    private static func formatMonthDay(_ date: Date) -> String {
+    private static let monthDayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_Hans_CN")
         formatter.dateFormat = "M月d日"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private static func formatMonthDay(_ date: Date) -> String {
+        monthDayFormatter.string(from: date)
+    }
+
+    static func sorted(_ items: [ReminderDigest]) -> [ReminderDigest] {
+        items.sorted { lhs, rhs in
+            switch (lhs.dueDate, rhs.dueDate) {
+            case let (l?, r?):
+                if l != r { return l < r }
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                break
+            }
+            if lhs.isHighPriority != rhs.isHighPriority {
+                return lhs.isHighPriority
+            }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        }
     }
 }
 
@@ -1243,7 +1266,7 @@ struct TodayBriefSnapshot: Equatable, Sendable {
     }
 }
 
-// MARK: - Local Context Bridge (Read-Only, Opt-In EventKit + HealthKit + Contacts + Coarse Location + Notifications)
+// MARK: - Local Context Bridge (Opt-In EventKit + HealthKit + Contacts + Coarse Location + Notifications)
 
 @MainActor
 final class LocalContextBridge: ObservableObject {
@@ -1580,6 +1603,95 @@ final class LocalContextBridge: ObservableObject {
         }
     }
 
+    /// Marks an Apple Reminder as completed or incomplete, synchronizing bidirectionally with EventKit
+    /// (or updating the in-memory preview snapshot when `inMemory == true`).
+    @discardableResult
+    func setReminderCompleted(_ item: ReminderDigest, completed: Bool) async -> Bool {
+        if inMemory {
+            applyReminderCompletionLocally(item, completed: completed)
+            return true
+        }
+
+        remindersAccess = Self.authorizationState(for: .reminder)
+        guard remindersAccess == .authorized else {
+            return false
+        }
+
+        let previousSnapshot = snapshot
+        let existedBefore = previousSnapshot?.pendingReminders.contains(where: { $0.id == item.id }) ?? false
+
+        // Optimistically update in-memory snapshot for immediate 0ms UI response.
+        applyReminderCompletionLocally(item, completed: completed)
+        let optimisticSnapshot = snapshot
+
+        let succeeded = await resolveWorker().setReminderCompleted(
+            identifier: item.id,
+            completed: completed
+        )
+
+        if !succeeded {
+            if snapshot == optimisticSnapshot {
+                snapshot = previousSnapshot
+            } else if completed && existedBefore {
+                applyReminderCompletionLocally(item, completed: false)
+            } else if !completed && !existedBefore {
+                applyReminderCompletionLocally(item, completed: true)
+            }
+        }
+        return succeeded
+    }
+
+    private func applyReminderCompletionLocally(_ item: ReminderDigest, completed: Bool) {
+        let now = Date()
+        guard let current = snapshot else {
+            guard !completed else { return }
+            let reminders = [item]
+            let scheduleLoad = TodayBriefSnapshot.computeScheduleLoad(
+                todayEvents: [],
+                pendingReminders: reminders,
+                referenceDate: now
+            )
+            snapshot = TodayBriefSnapshot(
+                pendingReminders: reminders,
+                scheduleLoad: scheduleLoad,
+                updatedAt: now
+            )
+            return
+        }
+
+        var nextReminders = current.pendingReminders
+        if completed {
+            nextReminders.removeAll { $0.id == item.id }
+        } else if !nextReminders.contains(where: { $0.id == item.id }) {
+            nextReminders.append(item)
+            nextReminders = ReminderDigest.sorted(nextReminders)
+        }
+
+        let referenceDate = inMemory ? current.updatedAt : now
+        let shouldComputeLoad = current.scheduleLoad != nil
+            || current.hasCalendarData
+            || !nextReminders.isEmpty
+            || remindersAccess == .authorized
+        let nextScheduleLoad: ScheduleLoadDigest? = shouldComputeLoad
+            ? TodayBriefSnapshot.computeScheduleLoad(
+                todayEvents: current.todayEvents,
+                pendingReminders: nextReminders,
+                referenceDate: referenceDate
+            )
+            : nil
+
+        snapshot = TodayBriefSnapshot(
+            todayEvents: current.todayEvents,
+            tomorrowEvents: current.tomorrowEvents,
+            pendingReminders: nextReminders,
+            health: current.health,
+            scheduleLoad: nextScheduleLoad,
+            upcomingBirthdays: current.upcomingBirthdays,
+            ambient: current.ambient,
+            updatedAt: current.updatedAt
+        )
+    }
+
     /// Populates in-memory preview state only. Never touches EventKit, HealthKit, Contacts, CoreLocation, or Notifications.
     func seedPreview(
         calendar: BridgeAccessState,
@@ -1749,7 +1861,7 @@ final class LocalContextBridge: ObservableObject {
     }
 }
 
-// MARK: - Off-Main EventKit Read-Only Worker
+// MARK: - Off-Main EventKit Worker
 
 private actor EventKitBridgeWorker {
     private let store = EKEventStore()
@@ -1765,6 +1877,20 @@ private actor EventKitBridgeWorker {
     func requestRemindersAccess() async -> Bool {
         do {
             return try await store.requestFullAccessToReminders()
+        } catch {
+            return false
+        }
+    }
+
+    func setReminderCompleted(identifier: String, completed: Bool) -> Bool {
+        guard let reminder = store.calendarItem(withIdentifier: identifier) as? EKReminder else {
+            return false
+        }
+        reminder.isCompleted = completed
+        reminder.completionDate = completed ? Date() : nil
+        do {
+            try store.save(reminder, commit: true)
+            return true
         } catch {
             return false
         }
@@ -1901,22 +2027,7 @@ private actor EventKitBridgeWorker {
             }
         }
 
-        return digests.sorted { lhs, rhs in
-            switch (lhs.dueDate, rhs.dueDate) {
-            case let (l?, r?):
-                if l != r { return l < r }
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            case (nil, nil):
-                break
-            }
-            if lhs.isHighPriority != rhs.isHighPriority {
-                return lhs.isHighPriority
-            }
-            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
-        }
+        return ReminderDigest.sorted(digests)
     }
 
     private static func sanitizeTitle(_ raw: String?, fallback: String) -> String {

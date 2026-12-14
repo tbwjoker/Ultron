@@ -1,6 +1,6 @@
 # Ultron
 
-一个 100% 纯 SwiftUI 编写的个人 AI 私人助理客户端，经由原生 **HTTPS + mTLS** 直连自己托管的 Hermes，并通过私网 VPS 实现跨设备状态与协作文档同步及每日加密备份。支持 iPhone 和 Apple Silicon Mac，以 Claude Duet 1:1 极简温润纸感、原生 Liquid Glass、无框排版与零焦虑伴侣交互为核心。当前版本 **2.2.0 (build 20)**。
+一个 100% 纯 SwiftUI 编写的个人 AI 私人助理客户端，经由原生 **HTTPS + mTLS** 直连自己托管的 Hermes，并通过私网 VPS 实现跨设备状态与协作文档同步及每日加密备份。支持 iPhone 和 Apple Silicon Mac，以 Claude Duet 1:1 极简温润纸感、原生 Liquid Glass、无框排版与零焦虑伴侣交互为核心。当前版本 **2.2.1 (build 21)**。
 
 <img src="Preview.png" width="290" alt="Ultron 对话示例"> <img src="History.png" width="290" alt="最近对话">
 
