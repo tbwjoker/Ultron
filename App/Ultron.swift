@@ -252,27 +252,9 @@ private final class MessageRowFrameRegistry {
         frames.removeAll(keepingCapacity: true)
     }
 
+    /// Only a touch that lands on a bubble counts; blank space beside it does not.
     func hitTestLineID(atGlobalPoint point: CGPoint) -> UUID? {
-        for (id, rect) in frames where rect.contains(point) {
-            return id
-        }
-        var bestID: UUID?
-        var bestDist: CGFloat = 14
-        for (id, rect) in frames {
-            let dy: CGFloat
-            if point.y < rect.minY {
-                dy = rect.minY - point.y
-            } else if point.y > rect.maxY {
-                dy = point.y - rect.maxY
-            } else {
-                dy = 0
-            }
-            if dy < bestDist {
-                bestDist = dy
-                bestID = id
-            }
-        }
-        return bestID
+        frames.first { $0.value.contains(point) }?.key
     }
 }
 
@@ -2788,7 +2770,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 )
                             }
                             .id(line.id)
-                            .background(RowFrameObserver(lineID: line.id, registry: rowFrameRegistry))
                             .transition(messageRowTransition(mine: line.mine))
                         }
 
@@ -3316,6 +3297,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         bubbleFill,
                         in: RoundedRectangle(cornerRadius: 22, style: .continuous)
                     )
+                    .background(RowFrameObserver(lineID: line.id, registry: rowFrameRegistry))
                     .overlay(
                         RoundedRectangle(cornerRadius: 22, style: .continuous)
                             .stroke(bubbleBorder, lineWidth: 0.6)
@@ -3644,6 +3626,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     palette.aiBubbleSurface,
                     in: RoundedRectangle(cornerRadius: 20, style: .continuous)
                 )
+                .background(RowFrameObserver(lineID: line.id, registry: rowFrameRegistry))
                 .overlay(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
                         .stroke(palette.aiBubbleBorder, lineWidth: 0.6)
