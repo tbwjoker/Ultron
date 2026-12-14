@@ -798,6 +798,18 @@ import CryptoKit
         } catch {close();throw error}
     }
 
+    /// Permanent. The server refuses a session that is still live, so archive it first.
+    func deleteSession(_ id:String) async throws {
+        timeout(35)
+        defer {deadline?.cancel()}
+        do {
+            let ws=try await open()
+            let result=try await request(ws,"session.delete",["session_id":id])
+            guard result["deleted"] as? String==id else {throw GateError.invalid}
+            openings[id]=nil
+        } catch {close();throw error}
+    }
+
     // MARK: - Scheduled Routines & Inbox (`cron.manage`, `inbox.list`, `inbox.read`)
 
     private func performRoutineRPC<T>(

@@ -18,6 +18,8 @@ struct HistoryPicker: View {
     var reload: () -> Void
     var loadTrash: () -> Void
     var archive: (Conversation, Bool) -> Void
+    /// Permanent removal from the server; offered only when provided.
+    var delete: ((Conversation) -> Void)? = nil
     var createChannel: () -> Void
     var editChannel: (Conversation) -> Void
     var setPrimary: (Conversation) -> Void
@@ -40,6 +42,7 @@ struct HistoryPicker: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var confirmArchive: Conversation?
+    @State private var confirmDelete: Conversation?
     @State private var showArchived = false
     @State private var showAllLegacy = false
     @State private var rowsRevealed = false
@@ -60,6 +63,7 @@ struct HistoryPicker: View {
         reload: @escaping () -> Void,
         loadTrash: @escaping () -> Void,
         archive: @escaping (Conversation, Bool) -> Void,
+        delete: ((Conversation) -> Void)? = nil,
         createChannel: @escaping () -> Void = {},
         editChannel: @escaping (Conversation) -> Void = { _ in },
         setPrimary: @escaping (Conversation) -> Void = { _ in },
@@ -86,6 +90,7 @@ struct HistoryPicker: View {
         self.reload = reload
         self.loadTrash = loadTrash
         self.archive = archive
+        self.delete = delete
         self.createChannel = createChannel
         self.editChannel = editChannel
         self.setPrimary = setPrimary
@@ -282,6 +287,18 @@ struct HistoryPicker: View {
                 }
             } message: { item in
                 Text("「\(channels.displayName(for: item))」会在 Hermes 服务器上归档，可随时在「已归档」里一键恢复，不会被永久删除。")
+            }
+            .alert(
+                "删除这个频道？",
+                isPresented: Binding(get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } }),
+                presenting: confirmDelete
+            ) { item in
+                Button("取消", role: .cancel) {}
+                Button("删除", role: .destructive) {
+                    delete?(item)
+                }
+            } message: { item in
+                Text("「\(channels.displayName(for: item))」和里面的对话会从 Hermes 服务器删掉，删了就找不回来了。")
             }
         }
         .tint(Color.vermilion)
@@ -555,9 +572,6 @@ struct HistoryPicker: View {
                 )
                 .listRowSeparator(.hidden)
                 .listRowInsets(channelRowInsets)
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    archiveSwipeButton(for: entry.item)
-                }
                 .contextMenu {
                     conversationContextMenu(for: entry.item, profile: entry.profile)
                 }
@@ -689,9 +703,6 @@ struct HistoryPicker: View {
                             ? EdgeInsets(top: 9, leading: 18, bottom: 9, trailing: 18)
                             : EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
                     )
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        archiveSwipeButton(for: entry.item)
-                    }
                     .contextMenu {
                         conversationContextMenu(for: entry.item, profile: entry.profile)
                     }
@@ -789,20 +800,13 @@ struct HistoryPicker: View {
                     .listRowSeparator(.hidden)
                     .listRowInsets(channelRowInsets)
                     .transition(.opacity.combined(with: .move(edge: .top)))
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button {
-                            restore(item)
-                        } label: {
-                            Label("恢复", systemImage: "arrow.uturn.backward")
-                        }
-                        .tint(Color.jade)
-                    }
                     .contextMenu {
                         Button {
                             restore(item)
                         } label: {
                             Label("恢复频道", systemImage: "arrow.uturn.backward")
                         }
+                        deleteMenuButton(for: item)
                     }
                 }
             }
@@ -810,16 +814,6 @@ struct HistoryPicker: View {
     }
 
     // MARK: - Shared Row Actions
-
-    private func archiveSwipeButton(for item: Conversation) -> some View {
-        Button {
-            Haptics.warning()
-            confirmArchive = item
-        } label: {
-            Label("归档", systemImage: "archivebox")
-        }
-        .tint(Color.vermilion)
-    }
 
     @ViewBuilder
     private func primaryContextMenu(for item: Conversation) -> some View {
@@ -866,6 +860,21 @@ struct HistoryPicker: View {
             confirmArchive = item
         } label: {
             Label("归档", systemImage: "archivebox")
+        }
+
+        deleteMenuButton(for: item)
+    }
+
+    @ViewBuilder
+    private func deleteMenuButton(for item: Conversation) -> some View {
+        if delete != nil {
+            Divider()
+            Button(role: .destructive) {
+                Haptics.warning()
+                confirmDelete = item
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
         }
     }
 }

@@ -1522,6 +1522,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         reload: { loadHistory(silent: false) },
                         loadTrash: loadTrash,
                         archive: archiveConversation,
+                        delete: deleteConversation,
                         createChannel: openCreateChannelFromDrawer,
                         editChannel: openEditChannelFromDrawer,
                         setPrimary: setPrimaryFromDrawer,
@@ -11351,6 +11352,91 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
+    private func resetAfterRemovingCurrentConversation() {
+        poll?.cancel()
+        syncTask?.cancel()
+        syncTask = nil
+        syncTaskSessionID = nil
+        syncGeneration += 1
+        queueDrainTask?.cancel()
+        replySpeaker.stop()
+        pendingRestoreSessionID = nil
+        switchingToSessionID = nil
+        if live && gateway.selected != nil {
+            try? gateway.newChat()
+        }
+        pendingChannel = nil
+        isComposingInUnboundPrimaryChannel = (channels.primaryProfile() == nil)
+        pendingSync = false
+        needsSync = false
+        silentRetryPending = false
+        silentRetrySessionID = nil
+        lines = []
+        currentTitle = ChannelStore.primaryChannelName
+        currentSessionDate = nil
+        confirmedEmpty = false
+        syncState = .idle
+        deltas = nil
+        pendingUserLineID = nil
+        acknowledgedUserLineID = nil
+        activeApprovalNotice = nil
+        pendingServerRequests.removeAll()
+        isSubmittingServerRequestID = nil
+        activeReplyQuote = nil
+        queuedPrompts.removeAll()
+        expandedLineageLineIDs.removeAll()
+        expandedContextLineIDs.removeAll()
+        newReplyDividerBeforeLineID = nil
+        cachedFollowUpLineID = nil
+        cachedFollowUpChips = []
+        restoreDraft(for: "home:new")
+        resetScrollIndicators()
+    }
+
+    /// Archives first (which closes the live session and is recoverable), then deletes for good.
+    private func deleteConversation(_ item: Conversation) {
+        #if DEBUG
+        if isPreviewMode {
+            history.removeAll { $0.id == item.id }
+            trashHistory.removeAll { $0.id == item.id }
+            channels.detachSession(item.id)
+            showToast("已删除")
+            return
+        }
+        #endif
+
+        guard !gatewayBusy else { return }
+        let isCurrent = activeSessionID == item.id
+        historyLoading = true
+
+        Task {
+            defer { historyLoading = false }
+            var archivedOnly = false
+            do {
+                try await gateway.setArchived(item.id, true)
+                archivedOnly = true
+                draftsBySession.removeValue(forKey: "session:\(item.id)")
+                channels.clearUnread(item.id)
+                channels.detachSession(item.id)
+                if isCurrent { resetAfterRemovingCurrentConversation() }
+                snapshotCache.removeLines(for: item.id)
+                history.removeAll { $0.id == item.id }
+                snapshotCache.saveConversations(history)
+                try await gateway.deleteSession(item.id)
+                trashHistory.removeAll { $0.id == item.id }
+                showToast("已删除", icon: "trash", iconColor: .jade)
+            } catch {
+                if archivedOnly && !trashHistory.contains(where: { $0.id == item.id }) {
+                    trashHistory.insert(item, at: 0)
+                }
+                showToast(
+                    archivedOnly ? "没删掉，已放进「已归档」" : "删除失败，请稍后再试",
+                    icon: "exclamationmark.triangle", iconColor: .amberWarm, duration: 4.0
+                )
+            }
+        }
+    }
+
     private func archiveConversation(_ item: Conversation, _ archived: Bool) {
         #if DEBUG
         if isPreviewMode {
@@ -11412,44 +11498,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     channels.detachSession(item.id)
                 }
                 if isCurrent && archived {
-                    poll?.cancel()
-                    syncTask?.cancel()
-                    syncTask = nil
-                    syncTaskSessionID = nil
-                    syncGeneration += 1
-                    queueDrainTask?.cancel()
-                    replySpeaker.stop()
-                    pendingRestoreSessionID = nil
-                    switchingToSessionID = nil
-                    if live && gateway.selected != nil {
-                        try? gateway.newChat()
-                    }
-                    pendingChannel = nil
-                    isComposingInUnboundPrimaryChannel = (channels.primaryProfile() == nil)
-                    pendingSync = false
-                    needsSync = false
-                    silentRetryPending = false
-                    silentRetrySessionID = nil
-                    lines = []
-                    currentTitle = ChannelStore.primaryChannelName
-                    currentSessionDate = nil
-                    confirmedEmpty = false
-                    syncState = .idle
-                    deltas = nil
-                    pendingUserLineID = nil
-                    acknowledgedUserLineID = nil
-                    activeApprovalNotice = nil
-                    pendingServerRequests.removeAll()
-                    isSubmittingServerRequestID = nil
-                    activeReplyQuote = nil
-                    queuedPrompts.removeAll()
-                    expandedLineageLineIDs.removeAll()
-                    expandedContextLineIDs.removeAll()
-                    newReplyDividerBeforeLineID = nil
-                    cachedFollowUpLineID = nil
-                    cachedFollowUpChips = []
-                    restoreDraft(for: "home:new")
-                    resetScrollIndicators()
+                    resetAfterRemovingCurrentConversation()
                 }
                 if archived {
                     snapshotCache.removeLines(for: item.id)
