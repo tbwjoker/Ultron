@@ -868,6 +868,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     @FocusState private var typing: Bool
     @FocusState private var typingTask: Bool
+    @State private var dockTop: CGFloat?
 
     private var voiceEngine: VoiceCaptureEngine { voiceEngineBox.engine }
 
@@ -4886,6 +4887,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .frame(maxWidth: .infinity)
                 .padding(.leading, showDropletInset ? (UltronDockMetrics.dropletSize + 10) : 0)
                 .padding(.horizontal, 16)
+                .modifier(KeepAboveDock(dockTop: showsExpandedDockRow && selectedTab == .chat ? dockTop : nil))
         }
         .padding(.top, 6)
         .padding(.bottom, showDockClearance ? (8 + UltronDockMetrics.barHeight + 8) : 8)
@@ -4910,6 +4912,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .frame(maxWidth: .infinity)
                 .padding(.leading, showDropletInset ? (UltronDockMetrics.dropletSize + 10) : 0)
                 .padding(.horizontal, 16)
+                .modifier(KeepAboveDock(dockTop: showsExpandedDockRow && selectedTab == .today ? dockTop : nil))
         }
         .padding(.top, 6)
         .padding(.bottom, showDockClearance ? (8 + UltronDockMetrics.barHeight + 8) : 8)
@@ -4920,6 +4923,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         UltronGlassContainer(spacing: 10) {
             if showsExpandedDockRow {
                 expandedDockRow
+                    .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }) { dockTop = $0 }
                     .transition(dockRowTransition)
             } else if showsCollapsedDroplet || (selectedTab == .memory && dockCollapsedByScroll) {
                 HStack {
@@ -14045,6 +14049,23 @@ private struct TabPagerPageModifier: ViewModifier {
                 view.opacity(reduceMotion ? (isSelected ? 1 : 0) : 1)
             }
             .offset(x: reduceMotion ? 0 : CGFloat(tabIndex - selectedIndex) * pageWidth)
+    }
+}
+
+// MARK: - Composer / Dock Guard
+
+/// The composer and the dock are separate overlays. Whatever moves the composer's page, never let
+/// the composer sit behind the dock.
+private struct KeepAboveDock: ViewModifier {
+    let dockTop: CGFloat?
+    @State private var bottom: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        let lift = dockTop.map { max(0, bottom - $0 + 8) } ?? 0
+        content
+            .offset(y: -lift)
+            // Outside the offset, so this reads the layout position and cannot feed back into itself.
+            .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).maxY }) { bottom = $0 }
     }
 }
 
