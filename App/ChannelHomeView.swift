@@ -1138,12 +1138,9 @@ struct ChannelHomeView: View {
             contentVerticalPadding: 7,
             appliesGlassShell: true,
             leading: {
-                Image("Ultron")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 24, height: 24)
-                    .clipShape(Circle())
-                    .accessibilityLabel("Ultron")
+                AssistantMark(mode: .idle)
+                    .frame(width: 24, height: UltronDockMetrics.composerActionSize)
+                    .accessibilityHidden(true)
             },
             field: {
                 TextField(
