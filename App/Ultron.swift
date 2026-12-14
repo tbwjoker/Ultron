@@ -97,6 +97,16 @@ private struct PresentedDocumentItem: Identifiable, Equatable {
     var zoomSourceID: String? = nil
 }
 
+private struct PresentedChannelHubItem: Identifiable, Equatable {
+    let id = UUID()
+    var zoomSourceID: String? = nil
+}
+
+private struct PresentedWorkspaceItem: Identifiable, Equatable {
+    let id = UUID()
+    var zoomSourceID: String? = nil
+}
+
 private struct DocumentRevisionContext: Equatable {
     let token: UUID
     let documentID: UUID
@@ -687,6 +697,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @Namespace private var dockSegmentNS
     @Namespace private var documentZoomNS
     @Namespace private var hubDocumentZoomNS
+    @Namespace private var chromeZoomNS
 
     // Primary tab & scroll-morphing bottom Liquid Glass Dock state
     @State private var selectedTab: MainTab
@@ -817,8 +828,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var revisingStatusText: String?
     @State private var activeRevisionToken: UUID?
     @State private var rejectedRevision: RejectedRevisionPayload?
-    @State private var showChannelHub = false
-    @State private var showWorkspaceSheet = false
+    @State private var presentedChannelHub: PresentedChannelHubItem? = nil
+    @State private var presentedWorkspace: PresentedWorkspaceItem? = nil
     @State private var presentedLinkedTask: PresentedLinkedTaskItem?
     @State private var pendingSheetHandoff: PendingSheetHandoff?
     @State private var revisionDocIDByLineID: [UUID: UUID] = [:]
@@ -1413,16 +1424,18 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }) { item in
                 documentSheetContent(for: item)
             }
-            .sheet(isPresented: $showChannelHub, onDismiss: {
+            .sheet(item: $presentedChannelHub, onDismiss: {
                 presentedHubDocument = nil
                 flushPendingSheetHandoff()
-            }) {
+            }) { item in
                 channelHubSheetContent
+                    .ultronZoomDestination(id: item.zoomSourceID, in: chromeZoomNS)
             }
-            .sheet(isPresented: $showWorkspaceSheet, onDismiss: {
+            .sheet(item: $presentedWorkspace, onDismiss: {
                 flushPendingSheetHandoff()
-            }) {
+            }) { item in
                 workspaceSheetContent
+                    .ultronZoomDestination(id: item.zoomSourceID, in: chromeZoomNS)
             }
             .sheet(item: $presentedLinkedTask, onDismiss: {
                 flushPendingSheetHandoff()
@@ -2297,7 +2310,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             Menu {
                 Section {
                     Button {
-                        openChannelHub()
+                        openChannelHub(zoomSourceID: "top-channel-hub", fromMenu: true)
                     } label: {
                         Label(
                             docCount > 0 ? "频道中枢与文档（\(docCount)）" : "频道中枢与文档",
@@ -2333,7 +2346,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
 
                     Button {
-                        openWorkspaceSheet()
+                        openWorkspaceSheet(zoomSourceID: "top-channel-hub", fromMenu: true)
                     } label: {
                         Label("VPS 工作台与同步", systemImage: "laptopcomputer")
                     }
@@ -2349,6 +2362,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .menuStyle(.button)
             .buttonStyle(.plain)
             #endif
+            .ultronZoomSource(id: "top-channel-hub", in: chromeZoomNS, cornerRadius: 20)
             .accessibilityLabel("频道中枢与端侧能力")
 
             Button {
@@ -4884,6 +4898,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     height: UltronDockMetrics.trailingButtonSize
                 )
                 .ultronGlass(.regular, in: Circle(), interactive: true, palette: palette)
+                .ultronZoomSource(
+                    id: "dock-workspace",
+                    in: chromeZoomNS,
+                    cornerRadius: UltronDockMetrics.trailingButtonSize / 2
+                )
                 .ultronGlassID("ultron-dock-action", in: dockGlassNS)
                 .ultronGlassTransition(.matchedGeometry)
                 .transition(
@@ -5246,7 +5265,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var dockTrailingActionButton: some View {
-        Button(action: openWorkspaceSheet) {
+        Button {
+            openWorkspaceSheet(zoomSourceID: "dock-workspace")
+        } label: {
             Image(systemName: "laptopcomputer")
                 .font(.system(size: UltronDockMetrics.trailingIconSize, weight: .regular))
                 .foregroundStyle(palette.ink)
@@ -6394,8 +6415,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                   !settings,
                   channelEditorTarget == nil,
                   presentedDocument == nil,
-                  !showChannelHub,
-                  !showWorkspaceSheet,
+                  presentedChannelHub == nil,
+                  presentedWorkspace == nil,
                   presentedLinkedTask == nil else { return }
             typing = true
         }
@@ -6895,8 +6916,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             presentedHubDocument = nil
             clearActiveRevision()
             rejectedRevision = nil
-            showChannelHub = false
-            showWorkspaceSheet = false
+            presentedChannelHub = nil
+            presentedWorkspace = nil
             presentedLinkedTask = nil
             pendingSheetHandoff = nil
             revisionDocIDByLineID = [:]
@@ -7476,7 +7497,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 currentTitle = "搬家规划"
                 currentSessionDate = Date()
                 syncState = .idle
-                showChannelHub = true
+                presentedChannelHub = PresentedChannelHubItem()
             case .v210TasksBranchDoc:
                 let chatLines = PreviewScene.sampleV210DocChatLines
                 selectedTab = .today
@@ -7598,7 +7619,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 currentTitle = "搬家规划"
                 currentSessionDate = Date()
                 syncState = .idle
-                showWorkspaceSheet = true
+                presentedWorkspace = PresentedWorkspaceItem()
             }
             backfillLineTimestamps()
             if cachedFollowUpChips.isEmpty {
@@ -8592,7 +8613,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         closeDrawer()
         settings = false
         capabilitiesSheet = nil
-        showWorkspaceSheet = false
+        presentedWorkspace = nil
 
         switch action {
         case .quickAsk(let text, let sendImmediately):
@@ -10793,7 +10814,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             zoomNamespace: hubDocumentZoomNS,
             onEditChannel: canEditChannel ? {
                 pendingSheetHandoff = .editActiveChannel
-                showChannelHub = false
+                presentedChannelHub = nil
             } : nil,
             onOpenDocument: { doc in
                 openDocumentSheet(doc, fromHub: true, zoomSourceID: "hub-\(doc.id.uuidString)")
@@ -10854,8 +10875,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func flushPendingSheetHandoff() {
         guard presentedDocument == nil,
               presentedHubDocument == nil,
-              !showChannelHub,
-              !showWorkspaceSheet,
+              presentedChannelHub == nil,
+              presentedWorkspace == nil,
               presentedLinkedTask == nil,
               let handoff = pendingSheetHandoff else { return }
         pendingSheetHandoff = nil
@@ -10888,11 +10909,18 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
-    private func openWorkspaceSheet() {
+    private func openWorkspaceSheet(zoomSourceID: String? = nil, fromMenu: Bool = false) {
         Haptics.tap()
         typing = false
         typingTask = false
-        showWorkspaceSheet = true
+        let item = PresentedWorkspaceItem(zoomSourceID: zoomSourceID)
+        if fromMenu {
+            DispatchQueue.main.async {
+                presentedWorkspace = item
+            }
+        } else {
+            presentedWorkspace = item
+        }
     }
 
     private var workspaceEndpointHost: String {
@@ -10939,27 +10967,27 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             onSyncNow: syncCloudNow,
             onOpenSettings: {
                 pendingSheetHandoff = .openSettingsAccountAndNetwork
-                showWorkspaceSheet = false
+                presentedWorkspace = nil
             },
             onCreateChannel: {
                 pendingSheetHandoff = .createChannel
-                showWorkspaceSheet = false
+                presentedWorkspace = nil
             },
             onCreateDocument: {
                 pendingSheetHandoff = .createAndOpenDocument
-                showWorkspaceSheet = false
+                presentedWorkspace = nil
             },
             onStartMorningBrief: {
-                showWorkspaceSheet = false
+                presentedWorkspace = nil
                 triggerMorningBriefFromHub()
             },
             onOpenChannelHub: {
                 pendingSheetHandoff = .openChannelHub
-                showWorkspaceSheet = false
+                presentedWorkspace = nil
             },
             onOpenCapabilities: {
                 pendingSheetHandoff = .openCapabilitiesBridge
-                showWorkspaceSheet = false
+                presentedWorkspace = nil
             }
         )
     }
@@ -10979,18 +11007,25 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             sourceMessageID: doc.sourceMessageID,
             zoomSourceID: zoomSourceID
         )
-        if fromHub || showChannelHub {
+        if fromHub || presentedChannelHub != nil {
             presentedHubDocument = item
         } else {
             presentedDocument = item
         }
     }
 
-    private func openChannelHub() {
+    private func openChannelHub(zoomSourceID: String? = nil, fromMenu: Bool = false) {
         Haptics.tap()
         typing = false
         typingTask = false
-        showChannelHub = true
+        let item = PresentedChannelHubItem(zoomSourceID: zoomSourceID)
+        if fromMenu {
+            DispatchQueue.main.async {
+                presentedChannelHub = item
+            }
+        } else {
+            presentedChannelHub = item
+        }
     }
 
     private func createDocumentFromChannelHub() {
@@ -11015,9 +11050,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         Haptics.soft()
         typing = false
         typingTask = false
-        if showChannelHub {
+        if presentedChannelHub != nil {
             pendingSheetHandoff = .openLinkedTask(task.id)
-            showChannelHub = false
+            presentedChannelHub = nil
         } else if presentedDocument != nil {
             pendingSheetHandoff = .openLinkedTask(task.id)
             presentedDocument = nil
@@ -11641,8 +11676,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 presentedHubDocument = nil
                 clearActiveRevision()
                 rejectedRevision = nil
-                showChannelHub = false
-                showWorkspaceSheet = false
+                presentedChannelHub = nil
+                presentedWorkspace = nil
                 presentedLinkedTask = nil
                 pendingSheetHandoff = nil
                 revisionDocIDByLineID.removeAll()
@@ -11786,8 +11821,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             presentedHubDocument = nil
             clearActiveRevision()
             rejectedRevision = nil
-            showChannelHub = false
-            showWorkspaceSheet = false
+            presentedChannelHub = nil
+            presentedWorkspace = nil
             presentedLinkedTask = nil
             pendingSheetHandoff = nil
             revisionDocIDByLineID.removeAll()
