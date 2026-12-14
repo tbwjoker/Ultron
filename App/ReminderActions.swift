@@ -207,6 +207,19 @@ enum AssistantActions {
             return nil
         }
 
+        // The prompt clips long titles with an ellipsis. Resolve that clipped
+        // form only when it identifies a single reminder by prefix.
+        if normalizedQuery.hasSuffix("…") {
+            let prefix = String(normalizedQuery.dropLast())
+            guard !prefix.isEmpty else { return nil }
+            let prefixMatches = reminders.filter {
+                normalizeForMatch($0.title).hasPrefix(prefix)
+            }
+            if prefixMatches.count == 1 {
+                return prefixMatches[0]
+            }
+        }
+
         return nil
     }
 
@@ -289,10 +302,11 @@ enum AssistantActions {
     ) -> String {
         let timePart: String? = hasTime ? formatLocalDate(date, format: "HH:mm", timeZone: calendar.timeZone) : nil
 
-        if calendar.isDateInToday(date) {
+        if calendar.isDate(date, inSameDayAs: now) {
             return timePart.map { "今天 \($0)" } ?? "今天"
         }
-        if calendar.isDateInTomorrow(date) {
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
+           calendar.isDate(date, inSameDayAs: tomorrow) {
             return timePart.map { "明天 \($0)" } ?? "明天"
         }
         if calendar.isDate(date, equalTo: now, toGranularity: .year) {
@@ -641,9 +655,12 @@ struct ReminderActionCardView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            if let status {
+            if let status, status.shouldPersist {
                 statusRow(status)
             } else {
+                if let status {
+                    statusRow(status)
+                }
                 actionButtonsRow
             }
         }

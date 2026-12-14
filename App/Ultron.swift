@@ -14566,7 +14566,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func executeReminderAction(_ action: AssistantAction, stateKey: String) {
         guard executingReminderActionKey == nil else { return }
-        guard reminderActionStates.status(forKey: stateKey) == nil else { return }
+        // 失败状态不持久化，允许重试。
+        guard reminderActionStates.status(forKey: stateKey)?.shouldPersist != true else { return }
         Haptics.tap()
         executingReminderActionKey = stateKey
         Task { @MainActor in
