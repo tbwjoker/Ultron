@@ -4171,6 +4171,42 @@ final class Fixture {
             precondition(fallbackChannelMismatch.entries.isEmpty && !fallbackChannelMismatch.isGeneratingForThisTask)
         }
         print("PASS TaskStore.updateTask, StructuredUserMessage & TaskThreadSlicer attribution/cross-session isolation")
+
+        // 11f. Regression probes for reminder long-title matching, relative dates,
+        // and task-thread attribution that survives a title rename.
+        do {
+            let longTitle = String(repeating: "长标题", count: 30)
+            let clipped = String(longTitle.prefix(79)) + "…"
+            let matched = AssistantActions.matchReminder(
+                title: clipped,
+                in: [ReminderActionItem(id: "r1", title: longTitle)]
+            )
+            precondition(matched?.id == "r1")
+
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: now)!
+            precondition(AssistantActions.formatDueLabel(tomorrow, hasTime: false, relativeTo: now, calendar: calendar) == "明天")
+
+            let taskID = UUID()
+            let original = UltronTask(id: taskID, title: "原任务", channelID: "session")
+            let renamed = UltronTask(id: taskID, title: "改名后的任务", channelID: "session")
+            let prompt = TaskThreadSlicer.composeReplyPrompt(
+                for: original,
+                replyText: "继续推进",
+                includeTaskMetadata: true
+            )
+            precondition(TaskThreadSlicer.parseTaskAttributionID(from: prompt) == taskID)
+            let renamedSlice = TaskThreadSlicer.slice(
+                for: renamed,
+                from: [Line(mine: true, text: prompt)],
+                loadedSessionID: "session",
+                expectedSessionID: "session"
+            )
+            precondition(renamedSlice.entries.count == 1)
+        }
+        print("PASS reminder long-title/date and renamed task-thread attribution")
     }
 }
 
