@@ -279,8 +279,8 @@ enum UltronMotion {
     /// Top bar Liquid Glass morph & control cluster transitions
     static let morph = Animation.spring(response: 0.36, dampingFraction: 0.82)
 
-    /// Liquid Glass Dock active tab indicator slide (lightly underdamped lens spring)
-    static let dockTab = Animation.spring(response: 0.34, dampingFraction: 0.78)
+    /// Liquid Glass Dock active tab indicator & horizontal tab pager slide (critically damped, Claude Duet timing)
+    static let dockTab = Animation.spring(response: 0.28, dampingFraction: 1.0)
 
     /// Message row float-in spring
     static let messageIn = Animation.spring(response: 0.38, dampingFraction: 0.82)

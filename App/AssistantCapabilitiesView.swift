@@ -2125,6 +2125,7 @@ struct TodayHubView: View {
     var scrollDisabled: Bool = false
     var onScrollMetricsChange: ((HubScrollMetrics) -> Void)? = nil
     var isBusy: Bool = false
+    var isActiveTab: Bool = true
 
     @ObservedObject private var observedTasks: TaskStore
     @ObservedObject private var observedChannels: ChannelStore
@@ -2340,6 +2341,7 @@ struct TodayHubView: View {
         scrollDisabled: Bool = false,
         onScrollMetricsChange: ((HubScrollMetrics) -> Void)? = nil,
         isBusy: Bool = false,
+        isActiveTab: Bool = true,
         taskStore: TaskStore? = nil,
         channels: ChannelStore? = nil,
         history: [Conversation] = [],
@@ -2363,6 +2365,7 @@ struct TodayHubView: View {
         self.scrollDisabled = scrollDisabled
         self.onScrollMetricsChange = onScrollMetricsChange
         self.isBusy = isBusy
+        self.isActiveTab = isActiveTab
         self._observedTasks = ObservedObject(wrappedValue: taskStore ?? Self.fallbackTaskStore)
         self._observedChannels = ObservedObject(wrappedValue: channels ?? Self.fallbackChannelStore)
         self._observedDocuments = ObservedObject(wrappedValue: documentStore ?? Self.fallbackDocumentStore)
@@ -2589,20 +2592,22 @@ struct TodayHubView: View {
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: observedDocuments.documents)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: bridge.snapshot)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: localUndoToast?.id)
-        .task {
-            guard !bridge.inMemory else { return }
+        .task(id: isActiveTab) {
+            guard isActiveTab, !bridge.inMemory else { return }
             rhythm.reloadFromStorage()
             await bridge.refreshAllStatuses()
             if bridge.hasAnyAuthorization && bridge.snapshot == nil {
                 await bridge.refreshSnapshot()
             }
         }
+        .onChange(of: isActiveTab) { wasActive, isNowActive in
+            if wasActive && !isNowActive {
+                searchFieldFocused = false
+                cleanupOnLeaveOrDisappear()
+            }
+        }
         .onDisappear {
-            localToastDismissTask?.cancel()
-            localToastDismissTask = nil
-            pendingDocumentAfterDetailDismiss = nil
-            flushPendingTaskCompletions()
-            flushPendingReminderCompletions()
+            cleanupOnLeaveOrDisappear()
         }
         .sheet(item: $selectedTaskForDetail, onDismiss: {
             if let pendingDoc = pendingDocumentAfterDetailDismiss {
@@ -3459,6 +3464,15 @@ struct TodayHubView: View {
             guard completingTaskIDs.remove(taskID) != nil else { return }
             finalizeTaskCompletion(taskID: taskID, hapticAlreadyFired: true)
         }
+    }
+
+    private func cleanupOnLeaveOrDisappear() {
+        localToastDismissTask?.cancel()
+        localToastDismissTask = nil
+        localUndoToast = nil
+        pendingDocumentAfterDetailDismiss = nil
+        flushPendingTaskCompletions()
+        flushPendingReminderCompletions()
     }
 
     private func flushPendingTaskCompletions() {

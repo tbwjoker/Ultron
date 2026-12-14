@@ -557,6 +557,14 @@ private enum MainTab: String, CaseIterable, Identifiable, Hashable {
 
     var id: String { rawValue }
 
+    var pageIndex: Int {
+        switch self {
+        case .chat: return 0
+        case .today: return 1
+        case .memory: return 2
+        }
+    }
+
     var title: String {
         switch self {
         case .chat: return "对话"
@@ -682,6 +690,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     // Primary tab & scroll-morphing bottom Liquid Glass Dock state
     @State private var selectedTab: MainTab
+    @State private var activeTabTransitionPages: Set<MainTab> = []
+    @State private var tabTransitionCleanupTask: Task<Void, Never>?
     @State private var dockCollapsedByScroll: Bool
     @State private var memoryAddTrigger = 0
 
@@ -1248,6 +1258,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         return false
     }
 
+    private func showsExpandedDockClearance(for tab: MainTab) -> Bool {
+        switch tab {
+        case .chat:
+            return !typing && !isChatVoiceActive && !(selectedTab == .chat && dockCollapsedByScroll)
+        case .today:
+            return !typingTask && !isTaskVoiceActive && !(selectedTab == .today && dockCollapsedByScroll)
+        case .memory:
+            return showsExpandedDockRow
+        }
+    }
+
     // MARK: - Transitions
 
     private var dockRowTransition: AnyTransition {
@@ -1346,6 +1367,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .onChange(of: memoryStore.enabledEntries.count) { _, count in
                 if count == 0 {
                     attachPersonalMemory = false
+                }
+            }
+            .onChange(of: typing) { _, focused in
+                if focused && selectedTab != .chat {
+                    typing = false
+                }
+            }
+            .onChange(of: typingTask) { _, focused in
+                if focused && selectedTab != .today {
+                    typingTask = false
                 }
             }
             .sheet(isPresented: $settings, onDismiss: {
@@ -1458,7 +1489,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
                 // Main Stage (对话 / 任务 / 记忆与规则 + Persistent Liquid Glass Top & Bottom Chrome)
                 ZStack(alignment: .top) {
-                    mainStage
+                    mainStage(width: geo.size.width)
                         .environment(\.openURL, OpenURLAction { url in
                             handleConversationLink(url)
                         })
@@ -1578,6 +1609,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             replySpeaker.stop()
             drawerMotion.reset()
             timestampReveal.reset()
+            clearTabTransitionVisibility()
             cancelPendingHoldToTalk()
             if isVoiceActive {
                 finishVoiceCapture()
@@ -1676,6 +1708,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func handleNativeDrawerPanBegan() {
         if !showHistory {
             typing = false
+            clearTabTransitionVisibility()
             if history.isEmpty && !isPreviewMode {
                 let cached = snapshotCache.loadConversations()
                 if !cached.isEmpty {
@@ -1764,6 +1797,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
                     guard dx > 12 && abs(dx) > abs(dy) * 1.35 else { return }
                     typing = false
+                    clearTabTransitionVisibility()
                     if history.isEmpty && !isPreviewMode {
                         let cached = snapshotCache.loadConversations()
                         if !cached.isEmpty {
@@ -1909,15 +1943,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
                 if selectedTab == .chat {
                     centerBrandEmblem
+                        .transition(.opacity)
                 } else {
                     hubTopTitlePlain
+                        .transition(.opacity)
                 }
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 6)
         .padding(.bottom, 8)
-        .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: selectedTab)
+        .animation(UltronMotion.resolve(UltronMotion.dockTab, reduceMotion: reduceMotion), value: selectedTab)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: centerCapsuleSubtitle?.text)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: hasOtherUnreadChannels)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: activeCustomChannelAppearance?.icon)
@@ -2357,83 +2393,59 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     // MARK: - Main Multi-Tab Stage (Persistent Liquid Glass Top Bar & Scroll-Morphing Dock)
 
-    private var mainStage: some View {
-        Group {
-            switch selectedTab {
-            case .chat:
-                conversationStage
-            case .today:
-                TodayHubView(
-                    bridge: contextBridge,
-                    memory: memoryStore,
-                    rhythm: lifeRhythm,
-                    onStartMorningBrief: triggerMorningBriefFromHub,
-                    onStartEveningUnload: startEveningUnloadFromHub,
-                    onDraftBirthdayWish: draftBirthdayWishFromHub,
-                    onOpenCapabilities: {
-                        typing = false
-                        typingTask = false
-                        capabilitiesShortcutsInitialExpanded = false
-                        capabilitiesSheet = .bridge
-                    },
-                    scrollDisabled: false,
-                    onScrollMetricsChange: handleHubScrollMetrics,
-                    isBusy: isSending || syncState.isSyncing || (historyLoading && !historyIsSilent),
-                    taskStore: taskStore,
-                    channels: channels,
-                    history: history,
-                    onDispatchTaskToUltron: dispatchTaskToUltron,
-                    onJumpToSession: jumpToSessionFromTasks,
-                    onShowToast: { message, actionTitle, onAction in
-                        showToast(
-                            message,
-                            icon: "checkmark.circle.fill",
-                            iconColor: .jade,
-                            duration: actionTitle != nil ? 4.2 : 2.0,
-                            actionTitle: actionTitle,
-                            action: onAction
-                        )
-                    },
-                    previewExpandPulseDetail: resolvedPreviewExpandPulseDetail,
-                    documentStore: documentStore,
-                    onOpenDocument: { doc, zoomSourceID in
-                        openDocumentSheet(doc, zoomSourceID: zoomSourceID)
-                    },
-                    onTaskCompletedToast: { task in
-                        handleTaskCompletedWithUndo(task)
-                    },
-                    zoomNamespace: documentZoomNS,
-                    onReminderCompletedToast: { item in
-                        handleReminderCompletedWithUndo(item)
-                    }
-                )
-            case .memory:
-                MemoryHubView(
-                    memory: memoryStore,
-                    addRequestTrigger: memoryAddTrigger,
-                    scrollDisabled: false,
-                    onScrollMetricsChange: handleHubScrollMetrics,
-                    lifeRhythm: lifeRhythm,
-                    onAskAboutMemory: askAboutMemoryFromHub,
-                    initialDisplayMode: resolvedMemoryDisplayMode,
-                    cloudSync: cloudSync,
-                    onSyncNow: syncCloudNow,
-                    documentStore: documentStore,
-                    onOpenDocument: { doc in
-                        openDocumentSheet(doc, zoomSourceID: nil)
-                    },
-                    onCreateDocument: {
-                        createNewDocumentAndOpen(fromHub: false)
-                    }
-                )
-            }
+    private func mainStage(width: CGFloat) -> some View {
+        let pageWidth = max(1, width)
+        return ZStack {
+            chatPage
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .modifier(TabPagerPageModifier(
+                    tabIndex: MainTab.chat.pageIndex,
+                    selectedIndex: selectedTab.pageIndex,
+                    pageWidth: pageWidth,
+                    isVisibleInPager: selectedTab == .chat || activeTabTransitionPages.contains(.chat),
+                    reduceMotion: reduceMotion
+                ))
+
+            todayPage
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .modifier(TabPagerPageModifier(
+                    tabIndex: MainTab.today.pageIndex,
+                    selectedIndex: selectedTab.pageIndex,
+                    pageWidth: pageWidth,
+                    isVisibleInPager: selectedTab == .today || activeTabTransitionPages.contains(.today),
+                    reduceMotion: reduceMotion
+                ))
+
+            memoryPage
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .modifier(TabPagerPageModifier(
+                    tabIndex: MainTab.memory.pageIndex,
+                    selectedIndex: selectedTab.pageIndex,
+                    pageWidth: pageWidth,
+                    isVisibleInPager: selectedTab == .memory || activeTabTransitionPages.contains(.memory),
+                    reduceMotion: reduceMotion
+                ))
         }
         .ultronSafeAreaBar(edge: .top, spacing: 0, palette: palette) {
             topBar
                 .frame(maxWidth: 740)
         }
         .overlay(alignment: .bottom) {
-            bottomStageChrome
+            persistentDockOverlay
+                .frame(maxWidth: 740)
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var chatPage: some View {
+        let showDockClearance = showsExpandedDockClearance(for: .chat)
+        let showDropletInset = (selectedTab == .chat) && showsCollapsedDroplet
+        return conversationStage
+            .overlay(alignment: .bottom) {
+                chatBottomOverlay(
+                    showDockClearance: showDockClearance,
+                    showDropletInset: showDropletInset
+                )
                 .frame(maxWidth: 740)
                 .frame(maxWidth: .infinity)
                 .background(alignment: .bottom) {
@@ -2442,16 +2454,130 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         .ignoresSafeArea(.container, edges: .bottom)
                         .allowsHitTesting(false)
                 }
+            }
+    }
+
+    private var todayPage: some View {
+        let showDockClearance = showsExpandedDockClearance(for: .today)
+        let showDropletInset = (selectedTab == .today) && showsCollapsedDroplet
+        return TodayHubView(
+            bridge: contextBridge,
+            memory: memoryStore,
+            rhythm: lifeRhythm,
+            onStartMorningBrief: triggerMorningBriefFromHub,
+            onStartEveningUnload: startEveningUnloadFromHub,
+            onDraftBirthdayWish: draftBirthdayWishFromHub,
+            onOpenCapabilities: {
+                typing = false
+                typingTask = false
+                capabilitiesShortcutsInitialExpanded = false
+                capabilitiesSheet = .bridge
+            },
+            scrollDisabled: false,
+            onScrollMetricsChange: { metrics in
+                guard selectedTab == .today else { return }
+                handleHubScrollMetrics(metrics)
+            },
+            isBusy: isSending || syncState.isSyncing || (historyLoading && !historyIsSilent),
+            isActiveTab: selectedTab == .today,
+            taskStore: taskStore,
+            channels: channels,
+            history: history,
+            onDispatchTaskToUltron: dispatchTaskToUltron,
+            onJumpToSession: jumpToSessionFromTasks,
+            onShowToast: { message, actionTitle, onAction in
+                showToast(
+                    message,
+                    icon: "checkmark.circle.fill",
+                    iconColor: .jade,
+                    duration: actionTitle != nil ? 4.2 : 2.0,
+                    actionTitle: actionTitle,
+                    action: onAction
+                )
+            },
+            previewExpandPulseDetail: resolvedPreviewExpandPulseDetail,
+            documentStore: documentStore,
+            onOpenDocument: { doc, zoomSourceID in
+                openDocumentSheet(doc, zoomSourceID: zoomSourceID)
+            },
+            onTaskCompletedToast: { task in
+                handleTaskCompletedWithUndo(task)
+            },
+            zoomNamespace: documentZoomNS,
+            onReminderCompletedToast: { item in
+                handleReminderCompletedWithUndo(item)
+            }
+        )
+        .overlay(alignment: .bottom) {
+            todayBottomOverlay(
+                showDockClearance: showDockClearance,
+                showDropletInset: showDropletInset
+            )
+            .frame(maxWidth: 740)
+            .frame(maxWidth: .infinity)
+            .background(alignment: .bottom) {
+                bottomEdgeFadeBackdrop
+                    .padding(.top, -32)
+                    .ignoresSafeArea(.container, edges: .bottom)
+                    .allowsHitTesting(false)
+            }
         }
     }
 
-    private func selectTab(_ tab: MainTab) {
+    private var memoryPage: some View {
+        MemoryHubView(
+            memory: memoryStore,
+            addRequestTrigger: memoryAddTrigger,
+            scrollDisabled: false,
+            onScrollMetricsChange: { metrics in
+                guard selectedTab == .memory else { return }
+                handleHubScrollMetrics(metrics)
+            },
+            lifeRhythm: lifeRhythm,
+            onAskAboutMemory: askAboutMemoryFromHub,
+            initialDisplayMode: resolvedMemoryDisplayMode,
+            cloudSync: cloudSync,
+            onSyncNow: syncCloudNow,
+            documentStore: documentStore,
+            onOpenDocument: { doc in
+                openDocumentSheet(doc, zoomSourceID: nil)
+            },
+            onCreateDocument: {
+                createNewDocumentAndOpen(fromHub: false)
+            }
+        )
+        .overlay(alignment: .bottom) {
+            Color.clear
+                .frame(height: (showsExpandedDockRow ? UltronDockMetrics.barHeight : UltronDockMetrics.dropletSize) + 12)
+                .frame(maxWidth: .infinity)
+                .background(alignment: .bottom) {
+                    bottomEdgeFadeBackdrop
+                        .padding(.top, -32)
+                        .ignoresSafeArea(.container, edges: .bottom)
+                }
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func clearTabTransitionVisibility() {
+        tabTransitionCleanupTask?.cancel()
+        tabTransitionCleanupTask = nil
+        guard !activeTabTransitionPages.isEmpty else { return }
+        var tx = Transaction(animation: nil)
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            activeTabTransitionPages = []
+        }
+    }
+
+    private func selectTab(_ tab: MainTab, animated: Bool = true) {
         guard selectedTab != tab else {
             if dockCollapsedByScroll {
                 setDockCollapsed(false)
             }
             return
         }
+        let previousTab = selectedTab
         Haptics.soft()
         if tab != .chat {
             typing = false
@@ -2466,9 +2592,45 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         scrollBox.dockLastOffsetY = nil
         scrollBox.dockDeltaAccumulator = 0
         scrollBox.dockMorphSuppressUntil = Date().addingTimeInterval(0.32)
-        UltronMotion.perform(UltronMotion.dockTab, reduceMotion: reduceMotion) {
-            selectedTab = tab
-            dockCollapsedByScroll = false
+
+        tabTransitionCleanupTask?.cancel()
+        tabTransitionCleanupTask = nil
+
+        if !animated {
+            var tx = Transaction(animation: nil)
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                activeTabTransitionPages = []
+                selectedTab = tab
+                dockCollapsedByScroll = false
+            }
+        } else {
+            if reduceMotion {
+                activeTabTransitionPages = []
+            } else {
+                let lower = min(previousTab.pageIndex, tab.pageIndex)
+                let upper = max(previousTab.pageIndex, tab.pageIndex)
+                let rangeTabs = MainTab.allCases.filter { $0.pageIndex >= lower && $0.pageIndex <= upper }
+                activeTabTransitionPages.formUnion(rangeTabs)
+            }
+
+            UltronMotion.perform(UltronMotion.dockTab, reduceMotion: reduceMotion) {
+                selectedTab = tab
+                dockCollapsedByScroll = false
+            }
+
+            if !reduceMotion {
+                tabTransitionCleanupTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(480))
+                    guard !Task.isCancelled else { return }
+                    var tx = Transaction(animation: nil)
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        activeTabTransitionPages = []
+                    }
+                    tabTransitionCleanupTask = nil
+                }
+            }
         }
         if tab == .today && !isPreviewMode {
             lifeRhythm.reloadFromStorage()
@@ -2561,7 +2723,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .ultronScrollEdgeSoft(.top)
             .modifier(BottomSizeChangeScrollAnchorModifier())
             .modifier(ConversationHorizontalPanModifier(
-                enabled: !showHistory && !lines.isEmpty,
+                enabled: selectedTab == .chat && !showHistory && !lines.isEmpty,
                 reveal: timestampReveal,
                 drawerMotion: drawerMotion,
                 frameRegistry: rowFrameRegistry,
@@ -2575,8 +2737,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .modifier(ScrollBottomTracker(
                 hasLines: !lines.isEmpty,
                 onUpdate: handleModernScrollGeometry,
-                onUserDragChange: handleUserScrollDrag,
+                onUserDragChange: { dragging in
+                    guard selectedTab == .chat else { return }
+                    handleUserScrollDrag(dragging)
+                },
                 onScrollPhaseActiveChange: { active in
+                    guard selectedTab == .chat else { return }
                     scrollBox.scrollPhaseActive = active
                 }
             ))
@@ -2699,13 +2865,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             hasUnreadBelowBottom = false
         }
 
-        updateDockForScroll(
-            offsetY: CGFloat(metrics.offsetYBucket),
-            distanceToBottom: CGFloat(metrics.distanceBucket),
-            canScroll: metrics.canScroll,
-            isUserDriven: scrollBox.userDragging && Date() >= scrollBox.programmaticScrollUntil,
-            isChatTab: true
-        )
+        if selectedTab == .chat {
+            updateDockForScroll(
+                offsetY: CGFloat(metrics.offsetYBucket),
+                distanceToBottom: CGFloat(metrics.distanceBucket),
+                canScroll: metrics.canScroll,
+                isUserDriven: scrollBox.userDragging && Date() >= scrollBox.programmaticScrollUntil,
+                isChatTab: true
+            )
+        }
 
         if !metrics.canScroll || metrics.distanceBucket <= 48 {
             scrollDebounceTask?.cancel()
@@ -4536,147 +4704,152 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         )
     }
 
-    private var bottomStageChrome: some View {
+    private func chatBottomOverlay(
+        showDockClearance: Bool,
+        showDropletInset: Bool
+    ) -> some View {
         VStack(spacing: 8) {
-            if selectedTab == .chat {
-                if let notice = activeApprovalNotice {
-                    approvalNoticeCard(notice)
-                        .padding(.horizontal, 16)
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
-                        )
-                } else if !lines.isEmpty, case .failed(let failure) = syncState, failure != .approvalUnsupported {
-                    inlineRecoveryBanner(failure)
-                        .padding(.horizontal, 16)
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
-                        )
-                }
-
-                if replySpeaker.isSpeaking {
-                    speakingReplyCapsule
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
-                        )
-                }
-
-                if let candidate = pendingMemoryCandidate, !isVoiceActive {
-                    memoryCandidateChip(candidate)
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
-                        )
-                }
-
-                if isEveningUnloadMode && !isVoiceActive {
-                    eveningUnloadModeChip
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
-                        )
-                }
-
-                if hasActiveContextChips && !isVoiceActive {
-                    composerContextChipsBar
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
-                        )
-                }
-
-                if let quote = activeReplyQuote, !isVoiceActive {
-                    replyQuoteComposerBar(quote)
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
-                        )
-                }
-
-                if !queuedPrompts.isEmpty && !isVoiceActive {
-                    queuedPromptsBar
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
-                        )
-                }
-
-                if isHoldToTalkActive && voiceCaptureTarget == .chat {
-                    holdToTalkHintPill
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
-                        )
-                } else if let tone = displayedToneOverride, !isChatVoiceActive {
-                    sessionToneOverridePill(tone)
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
-                        )
-                }
-            } else if selectedTab == .today {
-                if isHoldToTalkActive && voiceCaptureTarget == .task {
-                    holdToTalkHintPill
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
-                        )
-                }
+            if let notice = activeApprovalNotice {
+                approvalNoticeCard(notice)
+                    .padding(.horizontal, 16)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                    )
+            } else if !lines.isEmpty, case .failed(let failure) = syncState, failure != .approvalUnsupported {
+                inlineRecoveryBanner(failure)
+                    .padding(.horizontal, 16)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                    )
             }
 
-            // Structurally stable bottom stage:
-            // `composer` (.chat) and `taskQuickComposer` (.today) NEVER change branch on focus or dock collapse.
-            // Liquid Glass matchedGeometry morphing is strictly restricted to non-editable navigation controls.
-            UltronGlassContainer(spacing: 10) {
-                VStack(spacing: 8) {
-                    if selectedTab == .chat || selectedTab == .today {
-                        HStack(alignment: .bottom, spacing: 10) {
-                            if showsCollapsedDroplet {
-                                collapsedDockDropletButton
-                                    .transition(
-                                        reduceMotion
-                                            ? .opacity
-                                            : .scale(scale: 0.78).combined(with: .opacity)
-                                    )
-                            }
-                            if selectedTab == .chat {
-                                composer
-                                    .frame(maxWidth: .infinity)
-                            } else if selectedTab == .today {
-                                taskQuickComposer
-                                    .frame(maxWidth: .infinity)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    }
+            if replySpeaker.isSpeaking {
+                speakingReplyCapsule
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                    )
+            }
 
-                    if showsExpandedDockRow {
-                        expandedDockRow
-                            .transition(dockRowTransition)
-                    } else if selectedTab == .memory {
-                        HStack {
-                            collapsedDockDropletButton
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 16)
-                    }
+            if let candidate = pendingMemoryCandidate, !isVoiceActive {
+                memoryCandidateChip(candidate)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                    )
+            }
+
+            if isEveningUnloadMode && !isVoiceActive {
+                eveningUnloadModeChip
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                    )
+            }
+
+            if hasActiveContextChips && !isVoiceActive {
+                composerContextChipsBar
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                    )
+            }
+
+            if let quote = activeReplyQuote, !isVoiceActive {
+                replyQuoteComposerBar(quote)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                    )
+            }
+
+            if !queuedPrompts.isEmpty && !isVoiceActive {
+                queuedPromptsBar
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                    )
+            }
+
+            if isHoldToTalkActive && voiceCaptureTarget == .chat {
+                holdToTalkHintPill
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                    )
+            } else if let tone = displayedToneOverride, !isChatVoiceActive {
+                sessionToneOverridePill(tone)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                    )
+            }
+
+            // Structurally stable chat composer: NEVER changes branch on focus, tab switch, or dock collapse.
+            composer
+                .frame(maxWidth: .infinity)
+                .padding(.leading, showDropletInset ? (UltronDockMetrics.dropletSize + 10) : 0)
+                .padding(.horizontal, 16)
+        }
+        .padding(.top, 6)
+        .padding(.bottom, showDockClearance ? (8 + UltronDockMetrics.barHeight + 8) : 8)
+    }
+
+    private func todayBottomOverlay(
+        showDockClearance: Bool,
+        showDropletInset: Bool
+    ) -> some View {
+        VStack(spacing: 8) {
+            if isHoldToTalkActive && voiceCaptureTarget == .task {
+                holdToTalkHintPill
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                    )
+            }
+
+            // Structurally stable task composer: NEVER changes branch on focus, tab switch, or dock collapse.
+            taskQuickComposer
+                .frame(maxWidth: .infinity)
+                .padding(.leading, showDropletInset ? (UltronDockMetrics.dropletSize + 10) : 0)
+                .padding(.horizontal, 16)
+        }
+        .padding(.top, 6)
+        .padding(.bottom, showDockClearance ? (8 + UltronDockMetrics.barHeight + 8) : 8)
+    }
+
+    private var persistentDockOverlay: some View {
+        // Liquid Glass matchedGeometry morphing stays strictly on non-editable navigation controls.
+        UltronGlassContainer(spacing: 10) {
+            if showsExpandedDockRow {
+                expandedDockRow
+                    .transition(dockRowTransition)
+            } else if showsCollapsedDroplet || (selectedTab == .memory && dockCollapsedByScroll) {
+                HStack {
+                    collapsedDockDropletButton
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .scale(scale: 0.78).combined(with: .opacity)
+                        )
+                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 16)
             }
         }
-        .padding(.top, (selectedTab == .chat || selectedTab == .today) ? 6 : 4)
         .padding(.bottom, 8)
     }
 
@@ -6679,6 +6852,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             voiceEngine.seedPreview(listening: false, transcript: "", audioLevel: 0, elapsedSeconds: 0)
             voiceCaptureState = .idle
             cloudSync.seedPreview(status: .synced(Date()), revision: 4)
+            tabTransitionCleanupTask?.cancel()
+            tabTransitionCleanupTask = nil
+            activeTabTransitionPages = []
             selectedTab = .chat
             dockCollapsedByScroll = false
             scrollBox.reset()
@@ -8823,9 +8999,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func selectConversation(_ item: Conversation) {
+        let wasDrawerOpen = showHistory
         closeDrawer()
         if selectedTab != .chat {
-            selectTab(.chat)
+            selectTab(.chat, animated: !wasDrawerOpen)
         }
         guard item.id != activeSessionID else { return }
 
@@ -8890,9 +9067,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func selectPrimaryChannelFromDrawer() {
+        let wasDrawerOpen = showHistory
         closeDrawer()
         if selectedTab != .chat {
-            selectTab(.chat)
+            selectTab(.chat, animated: !wasDrawerOpen)
         }
         let archivedIDs = Set(trashHistory.map(\.id))
         if let primary = channels.primaryProfile(),
@@ -9007,6 +9185,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func openHistory() {
         Haptics.tap()
         typing = false
+        clearTabTransitionVisibility()
         if isVoiceActive {
             finishVoiceCapture()
         }
@@ -11589,6 +11768,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             draftUsedVoiceCapture = false
             cancelPendingHoldToTalk()
             if isVoiceActive { voiceEngine.cancel() }
+            clearTabTransitionVisibility()
             selectedTab = .chat
             dockCollapsedByScroll = false
             showHistory = false
@@ -13092,6 +13272,32 @@ private struct InAppSafariView: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
 }
 #endif
+
+// MARK: - Horizontal Tab Pager Page Modifier
+
+private struct TabPagerPageModifier: ViewModifier {
+    let tabIndex: Int
+    let selectedIndex: Int
+    let pageWidth: CGFloat
+    let isVisibleInPager: Bool
+    let reduceMotion: Bool
+
+    private var isSelected: Bool { tabIndex == selectedIndex }
+
+    func body(content: Content) -> some View {
+        content
+            .allowsHitTesting(isSelected)
+            .accessibilityHidden(!isSelected)
+            .zIndex(isSelected ? 1 : 0)
+            .animation(nil) { view in
+                view.opacity(reduceMotion || isVisibleInPager ? 1 : 0)
+            }
+            .animation(reduceMotion ? UltronMotion.reduced : nil) { view in
+                view.opacity(reduceMotion ? (isSelected ? 1 : 0) : 1)
+            }
+            .offset(x: reduceMotion ? 0 : CGFloat(tabIndex - selectedIndex) * pageWidth)
+    }
+}
 
 // MARK: - Home Greeting Stagger Modifier
 
