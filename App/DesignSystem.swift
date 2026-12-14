@@ -382,6 +382,7 @@ private struct UltronGlassModifier<S: Shape>: ViewModifier {
     let style: UltronGlassStyle
     let shape: S
     let interactive: Bool
+    let native: Bool
     let palette: UltronPalette
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -389,9 +390,13 @@ private struct UltronGlassModifier<S: Shape>: ViewModifier {
     func body(content: Content) -> some View {
         if reduceTransparency {
             reducedTransparencyBody(content)
-        } else if #available(iOS 26.0, macOS 26.0, *) {
+        } else if native, #available(iOS 26.0, macOS 26.0, *) {
             content
                 .glassEffect(nativeGlass, in: shape)
+        } else if !native {
+            // Plain material has no rim of its own on a light background.
+            fallbackGlassBody(content)
+                .overlay { shape.stroke(palette.hairline, lineWidth: 0.6).allowsHitTesting(false) }
         } else {
             fallbackGlassBody(content)
         }
@@ -509,9 +514,10 @@ extension View {
         _ style: UltronGlassStyle = .regular,
         in shape: some Shape = Capsule(),
         interactive: Bool = false,
+        native: Bool = true,
         palette: UltronPalette
     ) -> some View {
-        modifier(UltronGlassModifier(style: style, shape: shape, interactive: interactive, palette: palette))
+        modifier(UltronGlassModifier(style: style, shape: shape, interactive: interactive, native: native, palette: palette))
     }
 
     @ViewBuilder
