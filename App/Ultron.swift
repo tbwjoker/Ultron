@@ -9459,8 +9459,21 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         sendInPrimaryOrActiveChannel(prompt: prompt, titleHint: "今日晨报")
     }
 
-    private func sendInPrimaryOrActiveChannel(prompt: String, titleHint: String, fromVoice: Bool = false) {
-        sendInChannel(targetID: activeSessionID ?? channels.primaryProfile()?.id, prompt: prompt, titleHint: titleHint, fromVoice: fromVoice)
+    private func sendInPrimaryOrActiveChannel(
+        prompt: String,
+        titleHint: String,
+        fromVoice: Bool = false,
+        draftToClearOnSuccess: String? = nil,
+        draftKeyToClearOnSuccess: String? = nil
+    ) -> Bool {
+        sendInChannel(
+            targetID: activeSessionID ?? channels.primaryProfile()?.id,
+            prompt: prompt,
+            titleHint: titleHint,
+            fromVoice: fromVoice,
+            draftToClearOnSuccess: draftToClearOnSuccess,
+            draftKeyToClearOnSuccess: draftKeyToClearOnSuccess
+        )
     }
 
     @discardableResult
@@ -9474,7 +9487,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         revisionContext: DocumentRevisionContext? = nil,
         dispatchedTaskID: UUID? = nil,
         allowFallbackToPrimary: Bool = true,
-        restoreDraftOnFailure: Bool = false
+        restoreDraftOnFailure: Bool = false,
+        draftToClearOnSuccess: String? = nil,
+        draftKeyToClearOnSuccess: String? = nil
     ) -> Bool {
         if historyLoading && historyIsSilent {
             cancelSilentHistoryPrewarm()
@@ -9514,7 +9529,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     titleHint: titleHint,
                     fromVoice: fromVoice,
                     revisionContext: revisionContext,
-                    dispatchedTaskID: dispatchedTaskID
+                    dispatchedTaskID: dispatchedTaskID,
+                    draftToClearOnSuccess: draftToClearOnSuccess,
+                    draftKeyToClearOnSuccess: draftKeyToClearOnSuccess
                 )
             }
             let resolvedPreviewID = explicitTargetID ?? previewSessionID ?? PreviewScene.primarySessionID
@@ -9557,7 +9574,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 titleHint: titleHint,
                 fromVoice: fromVoice,
                 revisionContext: revisionContext,
-                dispatchedTaskID: dispatchedTaskID
+                dispatchedTaskID: dispatchedTaskID,
+                draftToClearOnSuccess: draftToClearOnSuccess,
+                draftKeyToClearOnSuccess: draftKeyToClearOnSuccess
             )
         }
         #endif
@@ -9575,7 +9594,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 titleHint: titleHint,
                 fromVoice: fromVoice,
                 revisionContext: revisionContext,
-                dispatchedTaskID: dispatchedTaskID
+                dispatchedTaskID: dispatchedTaskID,
+                draftToClearOnSuccess: draftToClearOnSuccess,
+                draftKeyToClearOnSuccess: draftKeyToClearOnSuccess
             )
         }
 
@@ -9606,7 +9627,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 titleHint: titleHint,
                 fromVoice: fromVoice,
                 revisionContext: revisionContext,
-                dispatchedTaskID: dispatchedTaskID
+                dispatchedTaskID: dispatchedTaskID,
+                draftToClearOnSuccess: draftToClearOnSuccess,
+                draftKeyToClearOnSuccess: draftKeyToClearOnSuccess
             )
         }
 
@@ -9618,7 +9641,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 titleHint: nil,
                 fromVoice: fromVoice,
                 revisionContext: revisionContext,
-                dispatchedTaskID: dispatchedTaskID
+                dispatchedTaskID: dispatchedTaskID,
+                draftToClearOnSuccess: draftToClearOnSuccess,
+                draftKeyToClearOnSuccess: draftKeyToClearOnSuccess
             )
         }
 
@@ -9809,7 +9834,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         titleHint: nil,
                         fromVoice: fromVoice,
                         revisionContext: revisionContext,
-                        dispatchedTaskID: dispatchedTaskID
+                        dispatchedTaskID: dispatchedTaskID,
+                        draftToClearOnSuccess: draftToClearOnSuccess,
+                        draftKeyToClearOnSuccess: draftKeyToClearOnSuccess
                     )
                     if accepted {
                         handedOffRevisionToSend = true
@@ -10784,7 +10811,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         guard !note.isEmpty else { return }
         let lead = trimmed.isEmpty ? "开始在「\(pending.name)」频道交流" : trimmed
         let body = "\(lead)\n\n【频道背景 · \(pending.name)】\n\(note)"
-        send(overrideText: body)
+        let draftSnapshot = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        send(
+            overrideText: body,
+            draftToClearOnSuccess: draftSnapshot.isEmpty ? nil : draftSnapshot,
+            draftKeyToClearOnSuccess: currentDraftKey
+        )
     }
 
     private func bindPendingChannelIfNeeded(
@@ -11239,7 +11271,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let nextPrompt = UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
             queuedPrompts.removeFirst()
         }
-        send(overrideText: nextPrompt, attachContextChips: false)
+        if !send(overrideText: nextPrompt, attachContextChips: false) {
+            queuedPrompts.insert(nextPrompt, at: 0)
+        }
     }
 
     private func restoreFailedNewChatDraft() {
@@ -11286,9 +11320,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         titleHint: String? = nil,
         fromVoice: Bool = false,
         revisionContext: DocumentRevisionContext? = nil,
-        dispatchedTaskID: UUID? = nil
+        dispatchedTaskID: UUID? = nil,
+        draftToClearOnSuccess: String? = nil,
+        draftKeyToClearOnSuccess: String? = nil
     ) -> Bool {
-        let preservesDraft = (revisionContext != nil) || (dispatchedTaskID != nil)
+        let preservesDraft = overrideText != nil
+        let draftClearSnapshot = draftToClearOnSuccess?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draftClearKey = draftKeyToClearOnSuccess ?? currentDraftKey
+        // 失败时把没发出去的文字放回输入框；晚间卸载的原话还在框里，不回填展开后的提示词。
+        let restoresOnFailure = revisionContext == nil && dispatchedTaskID == nil && draftClearSnapshot == nil
         let raw = (overrideText ?? trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty && !isSending && pendingServerRequests.isEmpty && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading && !routineStore.isPending else {
             if let revisionContext {
@@ -11308,21 +11348,20 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if overrideText == nil && isEveningUnloadMode {
             let unloadTranscript = raw
             let wasVoiceUnload = draftUsedVoiceCapture
-            let draftKeyToClear = currentDraftKey
-            draft = ""
-            draftsBySession.removeValue(forKey: draftKeyToClear)
-            draftUsedVoiceCapture = false
-            UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
-                isEveningUnloadMode = false
-            }
+            let draftKey = currentDraftKey
             let snapshot = contextBridge.snapshot ?? TodayBriefSnapshot()
             let unloadPrompt = snapshot.eveningUnloadPrompt(
                 transcript: unloadTranscript,
                 preferencesSnippet: memoryStore.activeContextSnippet(),
                 rhythm: lifeRhythm
             )
-            sendInPrimaryOrActiveChannel(prompt: unloadPrompt, titleHint: "晚间卸载", fromVoice: wasVoiceUnload)
-            return true
+            return sendInPrimaryOrActiveChannel(
+                prompt: unloadPrompt,
+                titleHint: "晚间卸载",
+                fromVoice: wasVoiceUnload,
+                draftToClearOnSuccess: unloadTranscript,
+                draftKeyToClearOnSuccess: draftKey
+            )
         }
 
         let shouldSpeakReply = speakReplies && !isPreviewMode && (fromVoice || (overrideText == nil && draftUsedVoiceCapture))
@@ -11649,6 +11688,27 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             var didBindPendingChannel = (stagedChannel == nil)
             var didBindUnboundPrimary = !shouldBindUnboundPrimary
 
+            @MainActor func clearAcceptedDraft() {
+            if let draftClearSnapshot {
+                let isCurrentDraft = currentDraftKey == draftClearKey
+                let canClearCurrentDraft = isCurrentDraft
+                    && draft.trimmingCharacters(in: .whitespacesAndNewlines) == draftClearSnapshot
+                if canClearCurrentDraft {
+                    draft = ""
+                    draftsBySession.removeValue(forKey: draftClearKey)
+                    activeReplyQuote = nil
+                } else if !isCurrentDraft {
+                    draftsBySession.removeValue(forKey: draftClearKey)
+                }
+                if canClearCurrentDraft || !isCurrentDraft {
+                    draftUsedVoiceCapture = false
+                    if isEveningUnloadMode {
+                        isEveningUnloadMode = false
+                    }
+                }
+            }
+            }
+
             @MainActor func rollbackUnsentUserLine() {
                 lines.removeAll { $0.id == userLine.id }
                 lineTimestamps.removeValue(forKey: userLine.id)
@@ -11656,8 +11716,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 clearActiveDispatchedTask(matchingGeneration: turnGen)
                 pendingUserLineID = nil
                 acknowledgedUserLineID = nil
-                if !preservesDraft && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    draft = raw
+                if restoresOnFailure && draft != raw {
+                    draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? raw : "\(draft)\n\(raw)"
                 }
             }
 
@@ -11717,6 +11777,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
                         acknowledgedUserLineID = userLine.id
                         pendingUserLineID = nil
+                        clearAcceptedDraft()
                         lines.append(replyLine)
                     }
                     updateRevisionStreamStatusIfNeeded(forLineID: replyLine.id, text: text)
@@ -11740,6 +11801,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         }
                         acknowledgedUserLineID = userLine.id
                         pendingUserLineID = nil
+                        clearAcceptedDraft()
                         lines.append(replyLine)
                         updateRevisionStreamStatusIfNeeded(forLineID: replyLine.id, text: pending)
                     } else if lines.indices.contains(replyIndex) {
@@ -11842,8 +11904,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             clearActiveDispatchedTask(matchingGeneration: turnGen)
                             pendingUserLineID = nil
                             acknowledgedUserLineID = nil
-                            if !preservesDraft && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                draft = raw
+                            if restoresOnFailure && draft != raw {
+                                draft = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? raw : "\(draft)\n\(raw)"
                             }
                             needsSync = true
                             syncState = resumed.running ? .serverRunning : .idle
@@ -11917,6 +11979,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
                                 acknowledgedUserLineID = userLine.id
                                 pendingUserLineID = nil
+                                clearAcceptedDraft()
                                 lines.append(replyLine)
                             }
                         } else if lines.indices.contains(replyIndex) {
@@ -11960,6 +12023,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 guard turnGen == activeTurnGeneration else { return }
                 // 回合成功才算送达；中途失败时回应留待下次发送
                 reactionStore.markSent(keys: pendingReactionKeys, composedAt: sendNow)
+                clearAcceptedDraft()
                 flushPendingStreamText()
                 if lines.indices.contains(replyIndex), !lines[replyIndex].steps.isEmpty {
                     for idx in lines[replyIndex].steps.indices where lines[replyIndex].steps[idx].state == .running {
@@ -12065,7 +12129,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } else {
                     bindSessionIdentityOnceIfNeeded()
                     pendingUserLineID = nil
-                    if !preservesDraft && gateway.selected == nil { lastFailedNewChatDraft = raw }
+                    if restoresOnFailure && gateway.selected == nil { lastFailedNewChatDraft = raw }
                 }
                 syncState = .failed(.authExpired)
                 if let rev = revisionContext {
@@ -12079,7 +12143,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } else {
                     bindSessionIdentityOnceIfNeeded()
                     pendingUserLineID = nil
-                    if !preservesDraft && gateway.selected == nil { lastFailedNewChatDraft = raw }
+                    if restoresOnFailure && gateway.selected == nil { lastFailedNewChatDraft = raw }
                 }
                 syncState = .failed(.mtlsNotConfigured)
                 if let rev = revisionContext {
@@ -12095,7 +12159,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     bindSessionIdentityOnceIfNeeded()
                     pendingUserLineID = nil
                     needsSync = gateway.selected != nil
-                    if !preservesDraft && gateway.selected == nil { lastFailedNewChatDraft = raw }
+                    if restoresOnFailure && gateway.selected == nil { lastFailedNewChatDraft = raw }
                 }
                 syncState = .failed(.invalidResponse)
                 if let rev = revisionContext {
@@ -12134,7 +12198,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     bindSessionIdentityOnceIfNeeded()
                     pendingUserLineID = nil
                     needsSync = gateway.selected != nil
-                    if !preservesDraft && gateway.selected == nil {
+                    if restoresOnFailure && gateway.selected == nil {
                         lastFailedNewChatDraft = raw
                     }
                     syncState = .failed(.network("请求中断"))
