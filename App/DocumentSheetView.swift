@@ -533,6 +533,10 @@ struct DocumentSheetView: View {
     @State private var inlineFeedback: String? = nil
     @State private var feedbackDismissTask: Task<Void, Never>?
 
+    @StateObject private var annotationStore: DocumentAnnotationStore
+    @State private var activeAnnotationComposer: DocumentAnnotationComposerRequest? = nil
+    @State private var activeAnnotationsList: DocumentAnnotationsListMode? = nil
+
     init(
         documentID: UUID,
         documentStore: DocumentStore,
@@ -564,6 +568,12 @@ struct DocumentSheetView: View {
         self.onOpenTask = onOpenTask
         self.onDelete = onDelete
         self._showRevisionBar = State(initialValue: initialShowRevisionBar)
+        self._annotationStore = StateObject(
+            wrappedValue: DocumentAnnotationStore(
+                documentID: documentID,
+                inMemory: documentStore.inMemory
+            )
+        )
     }
 
     private var liveDocument: UltronDocument? {
@@ -599,6 +609,11 @@ struct DocumentSheetView: View {
                 scheduleRevisionFocus(delayMilliseconds: 90)
             }
         }
+        .onChange(of: documentID) { _, newID in
+            activeAnnotationComposer = nil
+            activeAnnotationsList = nil
+            annotationStore.switchDocument(newID)
+        }
         .onChange(of: restoredRevisionToken) { _, _ in
             applyRestoredRevisionInstructionIfNeeded()
         }
@@ -616,6 +631,18 @@ struct DocumentSheetView: View {
         let linkedTask = doc.linkedTaskID.flatMap { taskID in
             taskStore.tasks.first(where: { $0.id == taskID })
         }
+        let sections = DocumentSectionCache.sections(for: doc.content)
+        let annotatableBlocks = Self.collectAnnotatableBlocks(from: sections)
+        let matchResult = DocumentAnnotationStore.match(
+            annotations: annotationStore.annotations,
+            against: annotatableBlocks
+        )
+        let childAnnotationCounts = Self.childAnnotationCountsBySection(
+            sections: sections,
+            matchResult: matchResult
+        )
+        let hasPendingAnnotations = !annotationStore.annotations.isEmpty
+        let showsBottomBar = !isEditing && (showRevisionBar || hasPendingAnnotations)
 
         return ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 20) {
@@ -633,13 +660,18 @@ struct DocumentSheetView: View {
                     editorContentView
                 } else {
                     readingHeaderView(doc: doc)
-                    readingSectionsView(doc: doc)
+                    readingSectionsView(
+                        doc: doc,
+                        sections: sections,
+                        matchResult: matchResult,
+                        childAnnotationCounts: childAnnotationCounts
+                    )
                 }
             }
             .frame(maxWidth: 700, alignment: .leading)
             .padding(.horizontal, 24)
             .padding(.top, 14)
-            .padding(.bottom, showRevisionBar && !isEditing ? 28 : 56)
+            .padding(.bottom, showsBottomBar ? 28 : 56)
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
@@ -648,13 +680,41 @@ struct DocumentSheetView: View {
             topFloatingControlBar(doc: doc, linkedTask: linkedTask)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if showRevisionBar && !isEditing {
-                revisionComposerBar(doc: doc)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            if showsBottomBar {
+                VStack(spacing: 8) {
+                    if hasPendingAnnotations {
+                        pendingAnnotationsBar(
+                            doc: doc,
+                            unmatchedCount: matchResult.unmatchedCount
+                        )
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    if showRevisionBar {
+                        revisionComposerBar(doc: doc)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
+                .background {
+                    LinearGradient(
+                        stops: [
+                            .init(color: documentCanvas.opacity(0.0), location: 0.0),
+                            .init(color: documentCanvas.opacity(0.92), location: 0.35),
+                            .init(color: documentCanvas, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea(.container, edges: .bottom)
+                    .allowsHitTesting(false)
+                }
             }
         }
         .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: isEditing)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: showRevisionBar)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: annotationStore.annotations)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isRevising)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: doc.version)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: collapsedSectionIDs)
@@ -672,6 +732,39 @@ struct DocumentSheetView: View {
                 showFeedback("已恢复至 v\(snapshot.version)")
             }
         }
+        .sheet(item: $activeAnnotationComposer) { request in
+            DocumentAnnotationComposerSheet(
+                request: request,
+                currentCount: annotationStore.annotations.count,
+                palette: palette,
+                disableAutoFocus: annotationStore.inMemory,
+                onAdd: { excerpt, occurrenceIndex, comment in
+                    handleAddAnnotation(excerpt: excerpt, occurrenceIndex: occurrenceIndex, comment: comment)
+                },
+                onUpdate: { annotationID, comment in
+                    handleUpdateAnnotation(id: annotationID, comment: comment)
+                },
+                onDelete: { annotationID in
+                    handleDeleteAnnotation(id: annotationID)
+                }
+            )
+        }
+        .sheet(item: $activeAnnotationsList) { listMode in
+            DocumentAnnotationsListSheet(
+                annotationStore: annotationStore,
+                mode: listMode,
+                annotatableBlocks: annotatableBlocks,
+                palette: palette,
+                isRevising: isRevising,
+                disableAutoFocus: annotationStore.inMemory,
+                onRequestRevisionFromAnnotations: {
+                    submitAnnotatedRevision(doc: doc)
+                },
+                onShowFeedback: { message in
+                    showFeedback(message)
+                }
+            )
+        }
         .confirmationDialog(
             "删除这篇文档？",
             isPresented: $showDeleteConfirmation,
@@ -680,6 +773,7 @@ struct DocumentSheetView: View {
             Button("删除文档", role: .destructive) {
                 Haptics.warning()
                 let idToDelete = doc.id
+                annotationStore.clearAll()
                 documentStore.delete(id: idToDelete)
                 onDelete?(idToDelete)
                 dismiss()
@@ -1023,9 +1117,12 @@ struct DocumentSheetView: View {
     // MARK: - Interactive Document Sections
 
     @ViewBuilder
-    private func readingSectionsView(doc: UltronDocument) -> some View {
-        let sections = DocumentSectionCache.sections(for: doc.content)
-
+    private func readingSectionsView(
+        doc: UltronDocument,
+        sections: [DocumentBlockParser.DocumentSection],
+        matchResult: DocumentAnnotationMatchResult,
+        childAnnotationCounts: [String: Int]
+    ) -> some View {
         if sections.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 Text("这份文档还没有正文内容。")
@@ -1069,7 +1166,12 @@ struct DocumentSheetView: View {
         } else {
             LazyVStack(alignment: .leading, spacing: 18) {
                 ForEach(sections) { section in
-                    documentSectionView(section: section, doc: doc)
+                    documentSectionView(
+                        section: section,
+                        doc: doc,
+                        matchResult: matchResult,
+                        childAnnotationCount: childAnnotationCounts[section.id] ?? 0
+                    )
                 }
             }
         }
@@ -1077,62 +1179,127 @@ struct DocumentSheetView: View {
 
     private func documentSectionView(
         section: DocumentBlockParser.DocumentSection,
-        doc: UltronDocument
+        doc: UltronDocument,
+        matchResult: DocumentAnnotationMatchResult,
+        childAnnotationCount: Int
     ) -> some View {
         let isCollapsible = section.heading != nil && section.headingLevel >= 2 && !section.blocks.isEmpty
         let isCollapsed = isCollapsible && collapsedSectionIDs.contains(section.id)
 
         return VStack(alignment: .leading, spacing: 10) {
             if let heading = section.heading {
+                let headingKey = Self.headingBlockKey(sectionID: section.id)
+                let headingAnnotations = matchResult.annotations(forBlockKey: headingKey)
+                let headingOccurrence = matchResult.occurrenceIndex(forBlockKey: headingKey)
+                let canAnnotateHeading = !DocumentAnnotationStore.normalizeExcerpt(heading).isEmpty
+
                 if isCollapsible {
-                    Button {
-                        Haptics.soft()
-                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                            if collapsedSectionIDs.contains(section.id) {
-                                collapsedSectionIDs.remove(section.id)
-                            } else {
-                                collapsedSectionIDs.insert(section.id)
+                    annotatedBlockContainer(
+                        blockKey: headingKey,
+                        annotations: headingAnnotations,
+                        excerpt: heading,
+                        occurrenceIndex: headingOccurrence
+                    ) {
+                        Button {
+                            Haptics.soft()
+                            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                if collapsedSectionIDs.contains(section.id) {
+                                    collapsedSectionIDs.remove(section.id)
+                                } else {
+                                    collapsedSectionIDs.insert(section.id)
+                                }
                             }
-                        }
-                    } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(palette.tertiaryInk)
-                                .rotationEffect(.degrees(isCollapsed ? -90 : 0))
-                                .frame(width: 14)
-
-                            MarkdownRenderCache.inlineText(heading)
-                                .font(section.headingLevel == 2 ? .headline.weight(.semibold) : .subheadline.weight(.semibold))
-                                .foregroundStyle(palette.ink)
-                                .multilineTextAlignment(.leading)
-
-                            if isCollapsed {
-                                Text("· \(section.blocks.count) 项")
-                                    .font(.caption.monospacedDigit())
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(palette.tertiaryInk)
-                            }
+                                    .rotationEffect(.degrees(isCollapsed ? -90 : 0))
+                                    .frame(width: 14)
 
-                            Spacer(minLength: 0)
+                                MarkdownRenderCache.inlineText(heading)
+                                    .font(section.headingLevel == 2 ? .headline.weight(.semibold) : .subheadline.weight(.semibold))
+                                    .foregroundStyle(palette.ink)
+                                    .multilineTextAlignment(.leading)
+
+                                if isCollapsed {
+                                    Text("· \(section.blocks.count) 项")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(palette.tertiaryInk)
+
+                                    if childAnnotationCount > 0 {
+                                        Text("· \(childAnnotationCount) 条意见")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(DuetDocumentStyle.reviewBrown(palette))
+                                    }
+                                }
+
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.top, 4)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.top, 4)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            if canAnnotateHeading {
+                                Button {
+                                    requestAddAnnotation(excerpt: heading, occurrenceIndex: headingOccurrence)
+                                } label: {
+                                    Label("对这段提意见", systemImage: "text.bubble")
+                                }
+                            }
+                            Button {
+                                Haptics.soft()
+                                MessageBody.copy(heading)
+                                showFeedback("已复制标题")
+                            } label: {
+                                Label("复制标题", systemImage: "doc.on.doc")
+                            }
+                        }
+                        .accessibilityLabel("\(heading)，\(isCollapsed ? "已折叠" : "已展开")")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(heading)，\(isCollapsed ? "已折叠" : "已展开")")
                 } else {
-                    MarkdownRenderCache.inlineText(heading)
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(palette.ink)
-                        .padding(.top, 4)
-                        .textSelection(.enabled)
+                    annotatedBlockContainer(
+                        blockKey: headingKey,
+                        annotations: headingAnnotations,
+                        excerpt: heading,
+                        occurrenceIndex: headingOccurrence
+                    ) {
+                        MarkdownRenderCache.inlineText(heading)
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(palette.ink)
+                            .padding(.top, 4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                            .contentShape(Rectangle())
+                            .contextMenu {
+                                if canAnnotateHeading {
+                                    Button {
+                                        requestAddAnnotation(excerpt: heading, occurrenceIndex: headingOccurrence)
+                                    } label: {
+                                        Label("对这段提意见", systemImage: "text.bubble")
+                                    }
+                                }
+                                Button {
+                                    Haptics.soft()
+                                    MessageBody.copy(heading)
+                                    showFeedback("已复制标题")
+                                } label: {
+                                    Label("复制标题", systemImage: "doc.on.doc")
+                                }
+                            }
+                    }
                 }
             }
 
             if !isCollapsed {
                 VStack(alignment: .leading, spacing: 9.5) {
                     ForEach(section.blocks) { block in
-                        documentBlockView(block: block, doc: doc)
+                        documentBlockView(
+                            block: block,
+                            doc: doc,
+                            matchResult: matchResult
+                        )
                     }
                 }
                 .transition(.opacity.combined(with: .move(edge: .top)))
@@ -1143,115 +1310,249 @@ struct DocumentSheetView: View {
     @ViewBuilder
     private func documentBlockView(
         block: DocumentBlockParser.DocumentBlock,
-        doc: UltronDocument
+        doc: UltronDocument,
+        matchResult: DocumentAnnotationMatchResult
     ) -> some View {
+        let blockAnnotations = matchResult.annotations(forBlockKey: block.id)
+        let occurrenceIndex = matchResult.occurrenceIndex(forBlockKey: block.id)
+
         switch block {
         case .checklist(_, let lineIndex, let checked, let text):
-            DocumentChecklistRow(
-                text: text,
-                checked: checked,
-                palette: palette,
-                canCreateTask: !checked && onCreateTaskFromLine != nil,
-                onToggle: {
-                    if !checked {
-                        Haptics.success()
-                    } else {
+            let canAnnotate = !DocumentAnnotationStore.normalizeExcerpt(text).isEmpty
+            annotatedBlockContainer(
+                blockKey: block.id,
+                annotations: blockAnnotations,
+                excerpt: text,
+                occurrenceIndex: occurrenceIndex
+            ) {
+                DocumentChecklistRow(
+                    text: text,
+                    checked: checked,
+                    palette: palette,
+                    canCreateTask: !checked && onCreateTaskFromLine != nil,
+                    onToggle: {
+                        if !checked {
+                            Haptics.success()
+                        } else {
+                            Haptics.soft()
+                        }
+                        UltronMotion.perform(UltronMotion.pop, reduceMotion: reduceMotion) {
+                            _ = documentStore.toggleCheckbox(documentID: doc.id, lineIndex: lineIndex)
+                        }
+                    },
+                    onCreateTask: {
+                        Haptics.tap()
+                        onCreateTaskFromLine?(text, doc)
+                        showFeedback("已转为一条任务")
+                    },
+                    onAddAnnotation: canAnnotate ? {
+                        requestAddAnnotation(excerpt: text, occurrenceIndex: occurrenceIndex)
+                    } : nil,
+                    onCopyText: {
                         Haptics.soft()
+                        MessageBody.copy(text)
+                        showFeedback("已复制条目")
                     }
-                    UltronMotion.perform(UltronMotion.pop, reduceMotion: reduceMotion) {
-                        _ = documentStore.toggleCheckbox(documentID: doc.id, lineIndex: lineIndex)
-                    }
-                },
-                onCreateTask: {
-                    Haptics.tap()
-                    onCreateTaskFromLine?(text, doc)
-                    showFeedback("已转为一条任务")
-                },
-                onCopyText: {
-                    Haptics.soft()
-                    MessageBody.copy(text)
-                    showFeedback("已复制条目")
-                }
-            )
+                )
+            }
 
         case .bullet(_, _, let text):
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Circle()
-                    .fill(palette.secondaryInk.opacity(0.65))
-                    .frame(width: 5, height: 5)
-                    .offset(y: -2)
-                MarkdownRenderCache.inlineText(text)
-                    .font(.body)
-                    .foregroundStyle(palette.ink.opacity(0.92))
-                    .lineSpacing(5.5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            }
-            .padding(.leading, 4)
-            .contextMenu {
-                if let onCreateTaskFromLine {
-                    Button {
-                        Haptics.tap()
-                        onCreateTaskFromLine(text, doc)
-                        showFeedback("已转为一条任务")
-                    } label: {
-                        Label("转为一条任务", systemImage: "checklist.checked")
-                    }
+            let canAnnotate = !DocumentAnnotationStore.normalizeExcerpt(text).isEmpty
+            annotatedBlockContainer(
+                blockKey: block.id,
+                annotations: blockAnnotations,
+                excerpt: text,
+                occurrenceIndex: occurrenceIndex
+            ) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Circle()
+                        .fill(palette.secondaryInk.opacity(0.65))
+                        .frame(width: 5, height: 5)
+                        .offset(y: -2)
+                    MarkdownRenderCache.inlineText(text)
+                        .font(.body)
+                        .foregroundStyle(palette.ink.opacity(0.92))
+                        .lineSpacing(5.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
-                Button {
-                    Haptics.soft()
-                    MessageBody.copy(text)
-                    showFeedback("已复制条目")
-                } label: {
-                    Label("复制", systemImage: "doc.on.doc")
+                .padding(.leading, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .contextMenu {
+                    if let onCreateTaskFromLine {
+                        Button {
+                            Haptics.tap()
+                            onCreateTaskFromLine(text, doc)
+                            showFeedback("已转为一条任务")
+                        } label: {
+                            Label("转为一条任务", systemImage: "checklist.checked")
+                        }
+                    }
+                    if canAnnotate {
+                        Button {
+                            requestAddAnnotation(excerpt: text, occurrenceIndex: occurrenceIndex)
+                        } label: {
+                            Label("对这段提意见", systemImage: "text.bubble")
+                        }
+                    }
+                    Button {
+                        Haptics.soft()
+                        MessageBody.copy(text)
+                        showFeedback("已复制条目")
+                    } label: {
+                        Label("复制", systemImage: "doc.on.doc")
+                    }
                 }
             }
 
         case .numbered(_, _, let number, let text):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(verbatim: number)
-                    .font(.subheadline.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(palette.secondaryInk)
-                    .frame(minWidth: 22, alignment: .trailing)
-                MarkdownRenderCache.inlineText(text)
-                    .font(.body)
-                    .foregroundStyle(palette.ink.opacity(0.92))
-                    .lineSpacing(5.5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+            let canAnnotate = !DocumentAnnotationStore.normalizeExcerpt(text).isEmpty
+            annotatedBlockContainer(
+                blockKey: block.id,
+                annotations: blockAnnotations,
+                excerpt: text,
+                occurrenceIndex: occurrenceIndex
+            ) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: number)
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(palette.secondaryInk)
+                        .frame(minWidth: 22, alignment: .trailing)
+                    MarkdownRenderCache.inlineText(text)
+                        .font(.body)
+                        .foregroundStyle(palette.ink.opacity(0.92))
+                        .lineSpacing(5.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .contextMenu {
+                    if canAnnotate {
+                        Button {
+                            requestAddAnnotation(excerpt: text, occurrenceIndex: occurrenceIndex)
+                        } label: {
+                            Label("对这段提意见", systemImage: "text.bubble")
+                        }
+                    }
+                    Button {
+                        Haptics.soft()
+                        MessageBody.copy(text)
+                        showFeedback("已复制条目")
+                    } label: {
+                        Label("复制", systemImage: "doc.on.doc")
+                    }
+                }
             }
 
         case .paragraph(_, let text):
-            MarkdownRenderCache.inlineText(text)
-                .font(.body)
-                .foregroundStyle(palette.ink.opacity(0.92))
-                .lineSpacing(6)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-
-        case .quote(_, let text):
-            HStack(alignment: .top, spacing: 11) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.vermilion.opacity(0.50))
-                    .frame(width: 2.5)
+            let canAnnotate = !DocumentAnnotationStore.normalizeExcerpt(text).isEmpty
+            annotatedBlockContainer(
+                blockKey: block.id,
+                annotations: blockAnnotations,
+                excerpt: text,
+                occurrenceIndex: occurrenceIndex
+            ) {
                 MarkdownRenderCache.inlineText(text)
                     .font(.body)
-                    .foregroundStyle(palette.secondaryInk)
-                    .lineSpacing(5.5)
+                    .foregroundStyle(palette.ink.opacity(0.92))
+                    .lineSpacing(6)
                     .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        if canAnnotate {
+                            Button {
+                                requestAddAnnotation(excerpt: text, occurrenceIndex: occurrenceIndex)
+                            } label: {
+                                Label("对这段提意见", systemImage: "text.bubble")
+                            }
+                        }
+                        Button {
+                            Haptics.soft()
+                            MessageBody.copy(text)
+                            showFeedback("已复制段落")
+                        } label: {
+                            Label("复制", systemImage: "doc.on.doc")
+                        }
+                    }
             }
-            .padding(.vertical, 3)
+
+        case .quote(_, let text):
+            let canAnnotate = !DocumentAnnotationStore.normalizeExcerpt(text).isEmpty
+            annotatedBlockContainer(
+                blockKey: block.id,
+                annotations: blockAnnotations,
+                excerpt: text,
+                occurrenceIndex: occurrenceIndex
+            ) {
+                HStack(alignment: .top, spacing: 11) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Color.vermilion.opacity(0.50))
+                        .frame(width: 2.5)
+                    MarkdownRenderCache.inlineText(text)
+                        .font(.body)
+                        .foregroundStyle(palette.secondaryInk)
+                        .lineSpacing(5.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                .padding(.vertical, 3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .contextMenu {
+                    if canAnnotate {
+                        Button {
+                            requestAddAnnotation(excerpt: text, occurrenceIndex: occurrenceIndex)
+                        } label: {
+                            Label("对这段提意见", systemImage: "text.bubble")
+                        }
+                    }
+                    Button {
+                        Haptics.soft()
+                        MessageBody.copy(text)
+                        showFeedback("已复制引用")
+                    } label: {
+                        Label("复制", systemImage: "doc.on.doc")
+                    }
+                }
+            }
 
         case .code(_, let language, let code):
-            DocumentCodeBlockCard(
-                language: language,
-                code: code,
-                palette: palette
+            let canAnnotate = !DocumentAnnotationStore.normalizeExcerpt(code).isEmpty
+            annotatedBlockContainer(
+                blockKey: block.id,
+                annotations: blockAnnotations,
+                excerpt: code,
+                occurrenceIndex: occurrenceIndex
             ) {
-                MessageBody.copy(code)
-                Haptics.success()
-                showFeedback("代码已复制")
+                DocumentCodeBlockCard(
+                    language: language,
+                    code: code,
+                    palette: palette
+                ) {
+                    MessageBody.copy(code)
+                    Haptics.success()
+                    showFeedback("代码已复制")
+                }
+                .contextMenu {
+                    if canAnnotate {
+                        Button {
+                            requestAddAnnotation(excerpt: code, occurrenceIndex: occurrenceIndex)
+                        } label: {
+                            Label("对这段提意见", systemImage: "text.bubble")
+                        }
+                    }
+                    Button {
+                        MessageBody.copy(code)
+                        Haptics.success()
+                        showFeedback("代码已复制")
+                    } label: {
+                        Label("复制代码", systemImage: "doc.on.doc")
+                    }
+                }
             }
 
         case .divider:
@@ -1260,6 +1561,87 @@ struct DocumentSheetView: View {
                 .frame(height: 0.75)
                 .padding(.vertical, 6)
         }
+    }
+
+    private func annotatedBlockContainer<Content: View>(
+        blockKey: String,
+        annotations: [DocumentParagraphAnnotation],
+        excerpt: String,
+        occurrenceIndex: Int,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let hasAnnotations = !annotations.isEmpty
+
+        return HStack(alignment: .top, spacing: hasAnnotations ? 8 : 0) {
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if hasAnnotations {
+                annotationMarkerButton(
+                    blockKey: blockKey,
+                    annotations: annotations,
+                    excerpt: excerpt,
+                    occurrenceIndex: occurrenceIndex
+                )
+                .padding(.top, 1)
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
+        }
+        .padding(.horizontal, hasAnnotations ? 10 : 0)
+        .padding(.vertical, hasAnnotations ? 7 : 0)
+        .background(
+            hasAnnotations ? palette.amberWash.opacity(palette.isDark ? 0.45 : 0.42) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(
+                    hasAnnotations ? Color.amberWarm.opacity(palette.isDark ? 0.24 : 0.18) : Color.clear,
+                    lineWidth: 0.7
+                )
+                .allowsHitTesting(false)
+        )
+        .padding(.horizontal, hasAnnotations ? -10 : 0)
+    }
+
+    private func annotationMarkerButton(
+        blockKey: String,
+        annotations: [DocumentParagraphAnnotation],
+        excerpt: String,
+        occurrenceIndex: Int
+    ) -> some View {
+        let brown = DuetDocumentStyle.reviewBrown(palette)
+        let count = annotations.count
+
+        return Button {
+            Haptics.tap()
+            openAnnotationInspector(
+                blockKey: blockKey,
+                annotations: annotations,
+                excerpt: excerpt,
+                occurrenceIndex: occurrenceIndex
+            )
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "text.bubble.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                if count > 1 {
+                    Text("\(count)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                }
+            }
+            .foregroundStyle(brown)
+            .padding(.horizontal, count > 1 ? 7 : 6.5)
+            .padding(.vertical, 4.5)
+            .background(palette.amberWash, in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(Color.amberWarm.opacity(palette.isDark ? 0.34 : 0.24), lineWidth: 0.7)
+            )
+            .contentShape(Rectangle().inset(by: -6))
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.92))
+        .accessibilityLabel(count == 1 ? "查看或修改这段的意见" : "查看这段的 \(count) 条修改意见")
     }
 
     // MARK: - Inline Markdown Editor Mode
@@ -1505,22 +1887,111 @@ struct DocumentSheetView: View {
             x: 0,
             y: 3
         )
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 12)
-        .background {
-            LinearGradient(
-                stops: [
-                    .init(color: documentCanvas.opacity(0.0), location: 0.0),
-                    .init(color: documentCanvas.opacity(0.92), location: 0.35),
-                    .init(color: documentCanvas, location: 1.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea(.container, edges: .bottom)
-            .allowsHitTesting(false)
+    }
+
+    // MARK: - Bottom Pending Annotations Bar
+
+    private func pendingAnnotationsBar(doc: UltronDocument, unmatchedCount: Int) -> some View {
+        let count = annotationStore.annotations.count
+        let brown = DuetDocumentStyle.reviewBrown(palette)
+
+        return HStack(spacing: 10) {
+            Button {
+                Haptics.tap()
+                activeAnnotationsList = .all
+            } label: {
+                HStack(spacing: 8) {
+                    ZStack {
+                        Circle()
+                            .fill(palette.amberWash)
+                        Image(systemName: "text.bubble.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(brown)
+                    }
+                    .frame(width: 28, height: 28)
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        HStack(spacing: 4) {
+                            Text("\(count) 条意见")
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(palette.ink)
+                                .contentTransition(.numericText(value: Double(count)))
+
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.tertiaryInk)
+                        }
+
+                        if unmatchedCount > 0 {
+                            Text("含 \(unmatchedCount) 条原段已变更")
+                                .font(.caption2)
+                                .foregroundStyle(brown)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.97))
+            .accessibilityLabel("查看全部 \(count) 条修改意见\(unmatchedCount > 0 ? "，其中 \(unmatchedCount) 条原段已变更" : "")")
+
+            Spacer(minLength: 8)
+
+            Button {
+                submitAnnotatedRevision(doc: doc)
+            } label: {
+                HStack(spacing: 5.5) {
+                    if isRevising {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(palette.composerActionForeground)
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    Text("让 Ultron 修改")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(
+                    isRevising
+                        ? palette.composerActionForeground.opacity(0.65)
+                        : palette.composerActionForeground
+                )
+                .padding(.horizontal, 14)
+                .frame(height: 36)
+                .background(
+                    isRevising
+                        ? palette.composerActionFill.opacity(0.36)
+                        : palette.composerActionFill,
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.95))
+            .disabled(isRevising)
+            .accessibilityLabel(isRevising ? "正在修订文档" : "将 \(count) 条意见发给 Ultron 修改")
         }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.vertical, 7)
+        .frame(minHeight: 50)
+        .ultronGlass(
+            .regular,
+            in: RoundedRectangle(cornerRadius: 25, style: .continuous),
+            interactive: false,
+            palette: palette
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 25, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 0.65)
+                .allowsHitTesting(false)
+        }
+        .shadow(
+            color: palette.ambientShadow.opacity(0.45),
+            radius: 10,
+            x: 0,
+            y: 3
+        )
     }
 
     // MARK: - Missing Document Fallback
@@ -1599,6 +2070,158 @@ struct DocumentSheetView: View {
             revisionInstruction = ""
             revisionFieldFocused = false
         }
+    }
+
+    private func requestAddAnnotation(excerpt: String, occurrenceIndex: Int) {
+        let cleanExcerpt = DocumentAnnotationStore.normalizeExcerpt(excerpt)
+        guard !cleanExcerpt.isEmpty else { return }
+        guard annotationStore.canAddMore else {
+            Haptics.warning()
+            showFeedback("每篇文档最多保留 \(DocumentAnnotationStore.maxAnnotationsPerDocument) 条意见，请先处理或删减")
+            return
+        }
+        Haptics.tap()
+        activeAnnotationComposer = DocumentAnnotationComposerRequest(
+            mode: .add(excerpt: cleanExcerpt, occurrenceIndex: occurrenceIndex)
+        )
+    }
+
+    private func openAnnotationInspector(
+        blockKey: String,
+        annotations: [DocumentParagraphAnnotation],
+        excerpt: String,
+        occurrenceIndex: Int
+    ) {
+        guard !annotations.isEmpty else { return }
+        if annotations.count == 1, let single = annotations.first {
+            activeAnnotationComposer = DocumentAnnotationComposerRequest(
+                mode: .edit(annotation: single, isOrphaned: false)
+            )
+        } else {
+            activeAnnotationsList = .block(
+                blockKey: blockKey,
+                excerpt: excerpt,
+                occurrenceIndex: occurrenceIndex
+            )
+        }
+    }
+
+    @discardableResult
+    private func handleAddAnnotation(excerpt: String, occurrenceIndex: Int, comment: String) -> Bool {
+        let result = UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            annotationStore.add(excerpt: excerpt, occurrenceIndex: occurrenceIndex, comment: comment)
+        }
+        switch result {
+        case .added:
+            Haptics.success()
+            showFeedback("已添加修改意见")
+            return true
+        case .limitReached(let maxCount):
+            Haptics.warning()
+            showFeedback("每篇文档最多保留 \(maxCount) 条意见")
+            return false
+        case .emptyExcerpt, .emptyComment:
+            return false
+        }
+    }
+
+    @discardableResult
+    private func handleUpdateAnnotation(id: UUID, comment: String) -> Bool {
+        let updated = UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            annotationStore.update(id: id, comment: comment)
+        }
+        if updated {
+            Haptics.success()
+            showFeedback("已更新修改意见")
+        }
+        return updated
+    }
+
+    private func handleDeleteAnnotation(id: UUID) {
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            annotationStore.delete(id: id)
+        }
+        showFeedback("已删除意见")
+    }
+
+    private func submitAnnotatedRevision(doc: UltronDocument) {
+        guard !isRevising else { return }
+        let instruction = DocumentAnnotationStore.buildRevisionInstruction(from: annotationStore.annotations)
+        guard !instruction.isEmpty else { return }
+        Haptics.tap()
+        let accepted = onRequestRevision(doc, instruction)
+        if accepted {
+            Haptics.success()
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                annotationStore.clearAll()
+            }
+            activeAnnotationsList = nil
+            showFeedback("已将修改意见发给 Ultron")
+        }
+    }
+
+    private static func headingBlockKey(sectionID: String) -> String {
+        "\(sectionID)-heading"
+    }
+
+    private static func annotatableText(for block: DocumentBlockParser.DocumentBlock) -> String? {
+        let raw: String
+        switch block {
+        case .checklist(_, _, _, let text):
+            raw = text
+        case .bullet(_, _, let text):
+            raw = text
+        case .numbered(_, _, _, let text):
+            raw = text
+        case .paragraph(_, let text):
+            raw = text
+        case .quote(_, let text):
+            raw = text
+        case .code(_, _, let code):
+            raw = code
+        case .divider:
+            return nil
+        }
+        let normalized = DocumentAnnotationStore.normalizeExcerpt(raw)
+        return normalized.isEmpty ? nil : raw
+    }
+
+    private static func collectAnnotatableBlocks(
+        from sections: [DocumentBlockParser.DocumentSection]
+    ) -> [DocumentAnnotatableBlock] {
+        var result: [DocumentAnnotatableBlock] = []
+        for section in sections {
+            if let heading = section.heading,
+               !DocumentAnnotationStore.normalizeExcerpt(heading).isEmpty {
+                result.append(DocumentAnnotatableBlock(
+                    key: headingBlockKey(sectionID: section.id),
+                    text: heading
+                ))
+            }
+            for block in section.blocks {
+                if let text = annotatableText(for: block) {
+                    result.append(DocumentAnnotatableBlock(key: block.id, text: text))
+                }
+            }
+        }
+        return result
+    }
+
+    private static func childAnnotationCountsBySection(
+        sections: [DocumentBlockParser.DocumentSection],
+        matchResult: DocumentAnnotationMatchResult
+    ) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for section in sections {
+            var total = 0
+            for block in section.blocks {
+                total += matchResult.annotations(forBlockKey: block.id).count
+            }
+            if total > 0 {
+                counts[section.id] = total
+            }
+        }
+        return counts
     }
 
     private func beginEditing(doc: UltronDocument) {
@@ -1729,6 +2352,7 @@ private struct DocumentChecklistRow: View {
     let canCreateTask: Bool
     let onToggle: () -> Void
     let onCreateTask: () -> Void
+    let onAddAnnotation: (() -> Void)?
     let onCopyText: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1798,6 +2422,14 @@ private struct DocumentChecklistRow: View {
                     onCreateTask()
                 } label: {
                     Label("转为一条任务", systemImage: "checklist.checked")
+                }
+            }
+
+            if let onAddAnnotation {
+                Button {
+                    onAddAnnotation()
+                } label: {
+                    Label("对这段提意见", systemImage: "text.bubble")
                 }
             }
 
@@ -2083,6 +2715,871 @@ private struct DocumentVersionHistorySheet: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(palette.hairline, lineWidth: 0.65)
         )
+    }
+}
+
+// MARK: - Paragraph Annotation Sheets & Cards
+
+private struct DocumentAnnotationComposerRequest: Identifiable, Equatable {
+    enum Mode: Equatable {
+        case add(excerpt: String, occurrenceIndex: Int)
+        case edit(annotation: DocumentParagraphAnnotation, isOrphaned: Bool)
+    }
+
+    let id = UUID()
+    let mode: Mode
+}
+
+private enum DocumentAnnotationsListMode: Identifiable, Equatable {
+    case all
+    case block(blockKey: String, excerpt: String, occurrenceIndex: Int)
+
+    var id: String {
+        switch self {
+        case .all:
+            return "all"
+        case .block(let blockKey, _, let occurrenceIndex):
+            return "block-\(blockKey)-\(occurrenceIndex)"
+        }
+    }
+}
+
+private struct DocumentAnnotationExcerptCard: View {
+    let excerpt: String
+    let isOrphaned: Bool
+    let palette: UltronPalette
+
+    var body: some View {
+        let brown = DuetDocumentStyle.reviewBrown(palette)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("引用原文")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.secondaryInk)
+
+                if isOrphaned {
+                    Text("原段在新版本中未找到")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(brown)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(palette.amberWash, in: Capsule())
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(Color.amberWarm.opacity(palette.isDark ? 0.72 : 0.62))
+                    .frame(width: 2.5)
+
+                MarkdownRenderCache.inlineText(excerpt)
+                    .font(.subheadline)
+                    .foregroundStyle(palette.secondaryInk)
+                    .lineSpacing(3.5)
+                    .lineLimit(3)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .stroke(palette.hairline, lineWidth: 0.65)
+            )
+        }
+    }
+}
+
+private struct DocumentAnnotationComposerSheet: View {
+    let request: DocumentAnnotationComposerRequest
+    let currentCount: Int
+    let palette: UltronPalette
+    let disableAutoFocus: Bool
+    let onAdd: (String, Int, String) -> Bool
+    let onUpdate: (UUID, String) -> Bool
+    let onDelete: (UUID) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var commentDraft: String
+    @FocusState private var commentFieldFocused: Bool
+    @State private var focusTask: Task<Void, Never>?
+
+    init(
+        request: DocumentAnnotationComposerRequest,
+        currentCount: Int,
+        palette: UltronPalette,
+        disableAutoFocus: Bool,
+        onAdd: @escaping (String, Int, String) -> Bool,
+        onUpdate: @escaping (UUID, String) -> Bool,
+        onDelete: @escaping (UUID) -> Void
+    ) {
+        self.request = request
+        self.currentCount = currentCount
+        self.palette = palette
+        self.disableAutoFocus = disableAutoFocus
+        self.onAdd = onAdd
+        self.onUpdate = onUpdate
+        self.onDelete = onDelete
+        switch request.mode {
+        case .add:
+            self._commentDraft = State(initialValue: "")
+        case .edit(let annotation, _):
+            self._commentDraft = State(initialValue: annotation.comment)
+        }
+    }
+
+    private var isEditingExisting: Bool {
+        if case .edit = request.mode {
+            return true
+        }
+        return false
+    }
+
+    private var excerpt: String {
+        switch request.mode {
+        case .add(let excerpt, _):
+            return excerpt
+        case .edit(let annotation, _):
+            return annotation.excerpt
+        }
+    }
+
+    private var isOrphaned: Bool {
+        if case .edit(_, let isOrphaned) = request.mode {
+            return isOrphaned
+        }
+        return false
+    }
+
+    private var trimmedComment: String {
+        commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canCommit: Bool {
+        !trimmedComment.isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 16) {
+                    DocumentAnnotationExcerptCard(
+                        excerpt: excerpt,
+                        isOrphaned: isOrphaned,
+                        palette: palette
+                    )
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("修改意见")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(palette.secondaryInk)
+                            Spacer()
+                            if !isEditingExisting {
+                                Text("\(currentCount)/\(DocumentAnnotationStore.maxAnnotationsPerDocument)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(palette.tertiaryInk)
+                            }
+                        }
+
+                        TextField(
+                            "写下这段希望如何修改…",
+                            text: $commentDraft,
+                            axis: .vertical
+                        )
+                        .textFieldStyle(.plain)
+                        .font(.body)
+                        .foregroundStyle(palette.ink)
+                        .lineSpacing(4)
+                        .lineLimit(4...8)
+                        .focused($commentFieldFocused)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(palette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(
+                                    commentFieldFocused ? palette.focusBorder : palette.hairline,
+                                    lineWidth: commentFieldFocused ? 1.0 : 0.7
+                                )
+                                .allowsHitTesting(false)
+                        )
+                    }
+
+                    if case .edit(let annotation, _) = request.mode {
+                        Button(role: .destructive) {
+                            Haptics.warning()
+                            onDelete(annotation.id)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text("删除这条意见")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .foregroundStyle(Color.vermilion)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(palette.vermilionWash, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .stroke(Color.vermilion.opacity(palette.isDark ? 0.30 : 0.20), lineWidth: 0.7)
+                            )
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.98))
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 24)
+            }
+            .ultronScrollEdgeSoft(.vertical)
+            .background(palette.paper.ignoresSafeArea())
+            .navigationTitle(isEditingExisting ? "修改意见" : "对这段提意见")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        Haptics.tap()
+                        dismiss()
+                    }
+                    .foregroundStyle(palette.secondaryInk)
+                }
+
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isEditingExisting ? "保存" : "添加") {
+                        commit()
+                    }
+                    .fontWeight(.semibold)
+                    .foregroundStyle(canCommit ? palette.ink : palette.tertiaryInk)
+                    .disabled(!canCommit)
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        #endif
+        .presentationDragIndicator(.visible)
+        .modifier(DocumentSheetChromeModifier(minWidth: 420, idealWidth: 480, minHeight: 340, idealHeight: 400))
+        .onAppear {
+            if !disableAutoFocus {
+                focusTask?.cancel()
+                focusTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(80))
+                    guard !Task.isCancelled else { return }
+                    commentFieldFocused = true
+                }
+            }
+        }
+        .onDisappear {
+            focusTask?.cancel()
+            focusTask = nil
+        }
+    }
+
+    private func commit() {
+        let comment = trimmedComment
+        guard !comment.isEmpty else { return }
+        switch request.mode {
+        case .add(let excerpt, let occurrenceIndex):
+            if onAdd(excerpt, occurrenceIndex, comment) {
+                dismiss()
+            }
+        case .edit(let annotation, _):
+            if onUpdate(annotation.id, comment) {
+                dismiss()
+            }
+        }
+    }
+}
+
+private struct DocumentAnnotationsListSheet: View {
+    private enum AnnotationListRoute: Hashable {
+        case edit(UUID)
+        case addForBlock(excerpt: String, occurrenceIndex: Int)
+    }
+
+    @ObservedObject var annotationStore: DocumentAnnotationStore
+    let mode: DocumentAnnotationsListMode
+    let annotatableBlocks: [DocumentAnnotatableBlock]
+    let palette: UltronPalette
+    let isRevising: Bool
+    let disableAutoFocus: Bool
+    let onRequestRevisionFromAnnotations: () -> Void
+    let onShowFeedback: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var navigationPath: [AnnotationListRoute] = []
+    @State private var showClearAllConfirmation = false
+
+    private var matchResult: DocumentAnnotationMatchResult {
+        DocumentAnnotationStore.match(
+            annotations: annotationStore.annotations,
+            against: annotatableBlocks
+        )
+    }
+
+    private var displayedAnnotations: [DocumentParagraphAnnotation] {
+        switch mode {
+        case .all:
+            return annotationStore.annotations
+        case .block(let blockKey, _, _):
+            return matchResult.annotations(forBlockKey: blockKey)
+        }
+    }
+
+    private var navigationTitleText: String {
+        switch mode {
+        case .all:
+            return "待处理意见（\(annotationStore.annotations.count)）"
+        case .block:
+            return "该段修改意见"
+        }
+    }
+
+    var body: some View {
+        let liveMatch = matchResult
+        let items = displayedAnnotations
+        let isAllMode: Bool = {
+            if case .all = mode { return true }
+            return false
+        }()
+
+        NavigationStack(path: $navigationPath) {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if case .block(_, let excerpt, let occurrenceIndex) = mode {
+                        DocumentAnnotationExcerptCard(
+                            excerpt: excerpt,
+                            isOrphaned: false,
+                            palette: palette
+                        )
+
+                        HStack {
+                            Text("共 \(items.count) 条意见")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(palette.secondaryInk)
+                            Spacer()
+                            Button {
+                                if annotationStore.canAddMore {
+                                    Haptics.tap()
+                                    navigationPath.append(.addForBlock(excerpt: excerpt, occurrenceIndex: occurrenceIndex))
+                                } else {
+                                    Haptics.warning()
+                                    onShowFeedback("每篇文档最多保留 \(DocumentAnnotationStore.maxAnnotationsPerDocument) 条意见")
+                                }
+                            } label: {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("再提一条")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(DuetDocumentStyle.reviewBrown(palette))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(palette.amberWash, in: Capsule())
+                            }
+                            .buttonStyle(PressScaleStyle(scale: 0.96))
+                        }
+                        .padding(.horizontal, 2)
+                    } else {
+                        HStack(spacing: 6) {
+                            Text("共 \(items.count)/\(DocumentAnnotationStore.maxAnnotationsPerDocument) 条")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(palette.secondaryInk)
+
+                            if liveMatch.unmatchedCount > 0 {
+                                Text("· \(liveMatch.unmatchedCount) 条原段已变更")
+                                    .font(.caption)
+                                    .foregroundStyle(DuetDocumentStyle.reviewBrown(palette))
+                            }
+
+                            Spacer()
+
+                            if !items.isEmpty {
+                                Button {
+                                    Haptics.warning()
+                                    showClearAllConfirmation = true
+                                } label: {
+                                    Text("清空全部")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(Color.vermilion)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                    }
+
+                    if items.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "text.bubble")
+                                .font(.system(size: 22, weight: .light))
+                                .foregroundStyle(palette.tertiaryInk)
+                            Text("暂无待处理意见")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(palette.secondaryInk)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 32)
+                        .background(palette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(palette.hairline, lineWidth: 0.65)
+                        )
+                    } else {
+                        LazyVStack(spacing: 10) {
+                            ForEach(items) { item in
+                                annotationCard(
+                                    item,
+                                    showExcerpt: isAllMode,
+                                    isOrphaned: isAllMode && !liveMatch.isMatched(item.id)
+                                )
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 28)
+            }
+            .ultronScrollEdgeSoft(.vertical)
+            .background(palette.paper.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if isAllMode && !items.isEmpty {
+                    VStack(spacing: 0) {
+                        Button {
+                            onRequestRevisionFromAnnotations()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isRevising {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .tint(palette.composerActionForeground)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                }
+                                Text("让 Ultron 修改")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundStyle(
+                                isRevising
+                                    ? palette.composerActionForeground.opacity(0.65)
+                                    : palette.composerActionForeground
+                            )
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                            .background(
+                                isRevising
+                                    ? palette.composerActionFill.opacity(0.36)
+                                    : palette.composerActionFill,
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.97))
+                        .disabled(isRevising)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 10)
+                        .padding(.bottom, 14)
+                    }
+                    .background(palette.paper.opacity(0.95))
+                    .overlay(alignment: .top) {
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(height: 0.6)
+                    }
+                }
+            }
+            .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: items)
+            .navigationTitle(navigationTitleText)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        Haptics.tap()
+                        dismiss()
+                    }
+                    .foregroundStyle(palette.ink)
+                }
+            }
+            .navigationDestination(for: AnnotationListRoute.self) { route in
+                switch route {
+                case .edit(let annotationID):
+                    if let target = annotationStore.annotations.first(where: { $0.id == annotationID }) {
+                        DocumentAnnotationDetailEditorView(
+                            mode: .edit(target, isOrphaned: !liveMatch.isMatched(target.id)),
+                            palette: palette,
+                            disableAutoFocus: disableAutoFocus,
+                            onCommit: { newComment in
+                                let ok = UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                    annotationStore.update(id: target.id, comment: newComment)
+                                }
+                                if ok {
+                                    Haptics.success()
+                                    onShowFeedback("已更新修改意见")
+                                    if !navigationPath.isEmpty {
+                                        navigationPath.removeLast()
+                                    }
+                                }
+                            },
+                            onDelete: {
+                                Haptics.warning()
+                                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                    annotationStore.delete(id: target.id)
+                                }
+                                onShowFeedback("已删除意见")
+                                if !navigationPath.isEmpty {
+                                    navigationPath.removeLast()
+                                }
+                            }
+                        )
+                    } else {
+                        Color.clear
+                            .onAppear {
+                                if !navigationPath.isEmpty {
+                                    navigationPath.removeLast()
+                                }
+                            }
+                    }
+
+                case .addForBlock(let excerpt, let occurrenceIndex):
+                    DocumentAnnotationDetailEditorView(
+                        mode: .add(excerpt: excerpt, occurrenceIndex: occurrenceIndex),
+                        palette: palette,
+                        disableAutoFocus: disableAutoFocus,
+                        onCommit: { newComment in
+                            let result = UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                annotationStore.add(
+                                    excerpt: excerpt,
+                                    occurrenceIndex: occurrenceIndex,
+                                    comment: newComment
+                                )
+                            }
+                            switch result {
+                            case .added:
+                                Haptics.success()
+                                onShowFeedback("已添加修改意见")
+                                if !navigationPath.isEmpty {
+                                    navigationPath.removeLast()
+                                }
+                            case .limitReached(let maxCount):
+                                Haptics.warning()
+                                onShowFeedback("每篇文档最多保留 \(maxCount) 条意见")
+                            case .emptyExcerpt, .emptyComment:
+                                break
+                            }
+                        },
+                        onDelete: nil
+                    )
+                }
+            }
+            .confirmationDialog(
+                "清空全部待处理意见？",
+                isPresented: $showClearAllConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("清空全部", role: .destructive) {
+                    Haptics.warning()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        annotationStore.clearAll()
+                    }
+                    onShowFeedback("已清空修改意见")
+                    dismiss()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将移除这篇文档的 \(annotationStore.annotations.count) 条未发送意见。")
+            }
+            .onChange(of: items.isEmpty) { _, isEmpty in
+                if isEmpty {
+                    dismiss()
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        #endif
+        .presentationDragIndicator(.visible)
+        .modifier(DocumentSheetChromeModifier(minWidth: 440, idealWidth: 500, minHeight: 420, idealHeight: 540))
+    }
+
+    private func annotationCard(
+        _ item: DocumentParagraphAnnotation,
+        showExcerpt: Bool,
+        isOrphaned: Bool
+    ) -> some View {
+        let brown = DuetDocumentStyle.reviewBrown(palette)
+
+        return VStack(alignment: .leading, spacing: 9) {
+            if showExcerpt {
+                VStack(alignment: .leading, spacing: 5) {
+                    if isOrphaned {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.circle")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("原段已变更 · 仍可查看或删除")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .foregroundStyle(brown)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(palette.amberWash, in: Capsule())
+                    }
+
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(Color.amberWarm.opacity(palette.isDark ? 0.68 : 0.56))
+                            .frame(width: 2)
+
+                        MarkdownRenderCache.inlineText(item.excerpt)
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryInk)
+                            .lineSpacing(3)
+                            .lineLimit(3)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Text(verbatim: item.comment)
+                .font(.subheadline)
+                .foregroundStyle(palette.ink)
+                .lineSpacing(3.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 10) {
+                Text(DocumentDateFormatters.relativeDate(item.updatedAt))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(palette.tertiaryInk)
+
+                Spacer()
+
+                Button {
+                    Haptics.tap()
+                    navigationPath.append(.edit(item.id))
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("修改")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(palette.secondaryInk)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(palette.surfaceSoft, in: Capsule())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.95))
+
+                Button(role: .destructive) {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        annotationStore.delete(id: item.id)
+                    }
+                    onShowFeedback("已删除意见")
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("删除")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(Color.vermilion)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(palette.vermilionWash, in: Capsule())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.95))
+            }
+        }
+        .padding(14)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(
+                    isOrphaned ? Color.amberWarm.opacity(palette.isDark ? 0.34 : 0.24) : palette.hairline,
+                    lineWidth: isOrphaned ? 0.8 : 0.65
+                )
+        )
+    }
+}
+
+private struct DocumentAnnotationDetailEditorView: View {
+    enum Mode {
+        case edit(DocumentParagraphAnnotation, isOrphaned: Bool)
+        case add(excerpt: String, occurrenceIndex: Int)
+    }
+
+    let mode: Mode
+    let palette: UltronPalette
+    let disableAutoFocus: Bool
+    let onCommit: (String) -> Void
+    let onDelete: (() -> Void)?
+
+    @State private var commentDraft: String
+    @FocusState private var commentFieldFocused: Bool
+    @State private var focusTask: Task<Void, Never>?
+
+    init(
+        mode: Mode,
+        palette: UltronPalette,
+        disableAutoFocus: Bool,
+        onCommit: @escaping (String) -> Void,
+        onDelete: (() -> Void)?
+    ) {
+        self.mode = mode
+        self.palette = palette
+        self.disableAutoFocus = disableAutoFocus
+        self.onCommit = onCommit
+        self.onDelete = onDelete
+        switch mode {
+        case .edit(let annotation, _):
+            self._commentDraft = State(initialValue: annotation.comment)
+        case .add:
+            self._commentDraft = State(initialValue: "")
+        }
+    }
+
+    private var isEditingExisting: Bool {
+        if case .edit = mode { return true }
+        return false
+    }
+
+    private var excerpt: String {
+        switch mode {
+        case .edit(let annotation, _):
+            return annotation.excerpt
+        case .add(let excerpt, _):
+            return excerpt
+        }
+    }
+
+    private var isOrphaned: Bool {
+        if case .edit(_, let isOrphaned) = mode {
+            return isOrphaned
+        }
+        return false
+    }
+
+    private var trimmedComment: String {
+        commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 16) {
+                DocumentAnnotationExcerptCard(
+                    excerpt: excerpt,
+                    isOrphaned: isOrphaned,
+                    palette: palette
+                )
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("修改意见")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.secondaryInk)
+
+                    TextField(
+                        "写下这段希望如何修改…",
+                        text: $commentDraft,
+                        axis: .vertical
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.body)
+                    .foregroundStyle(palette.ink)
+                    .lineSpacing(4)
+                    .lineLimit(4...8)
+                    .focused($commentFieldFocused)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(palette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(
+                                commentFieldFocused ? palette.focusBorder : palette.hairline,
+                                lineWidth: commentFieldFocused ? 1.0 : 0.7
+                            )
+                            .allowsHitTesting(false)
+                    )
+                }
+
+                if let onDelete {
+                    Button(role: .destructive) {
+                        onDelete()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text("删除这条意见")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .foregroundStyle(Color.vermilion)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(palette.vermilionWash, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .stroke(Color.vermilion.opacity(palette.isDark ? 0.30 : 0.20), lineWidth: 0.7)
+                        )
+                    }
+                    .buttonStyle(PressScaleStyle(scale: 0.98))
+                    .padding(.top, 2)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+            .padding(.bottom, 24)
+        }
+        .ultronScrollEdgeSoft(.vertical)
+        .background(palette.paper.ignoresSafeArea())
+        .navigationTitle(isEditingExisting ? "修改意见" : "对这段提意见")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button(isEditingExisting ? "保存" : "添加") {
+                    let comment = trimmedComment
+                    guard !comment.isEmpty else { return }
+                    onCommit(comment)
+                }
+                .fontWeight(.semibold)
+                .foregroundStyle(!trimmedComment.isEmpty ? palette.ink : palette.tertiaryInk)
+                .disabled(trimmedComment.isEmpty)
+            }
+        }
+        .onAppear {
+            if !disableAutoFocus {
+                focusTask?.cancel()
+                focusTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(80))
+                    guard !Task.isCancelled else { return }
+                    commentFieldFocused = true
+                }
+            }
+        }
+        .onDisappear {
+            focusTask?.cancel()
+            focusTask = nil
+        }
     }
 }
 
