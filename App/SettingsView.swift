@@ -82,7 +82,7 @@ struct SettingsView: View {
             case .linkMode:
                 return ["链接打开方式", "链接", "浏览器", "safari", "应用内", "links", "体验"]
             case .cloudSync:
-                return ["云端同步", "同步", "VPS", "vps", "备份", "加密备份", "Google Drive", "google drive", "USER.md", "跨设备", "cloud", "sync", "backup", "隐私"]
+                return ["云端同步", "同步", "文档", "document", "VPS", "vps", "备份", "加密备份", "Google Drive", "google drive", "USER.md", "跨设备", "cloud", "sync", "backup", "隐私"]
             case .memory:
                 return ["记忆", "时间线", "chronicle", "来源", "从对话生成记忆", "偏好", "账本", "memory", "同步", "云端同步", "VPS", "备份", "Google Drive", "USER.md", "跨设备", "隐私"]
             case .shareLocation:
@@ -259,9 +259,9 @@ struct SettingsView: View {
 
     private var appVersion: String {
         let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.0"
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "2.1.0"
         let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "18"
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "19"
         return "\(ver) (\(build))"
     }
 
@@ -1530,7 +1530,7 @@ private struct SettingsCloudSyncRow: View {
                 }
 
                 if showDescription {
-                    Text("所有频道、任务、记忆、规则与语气设置会跨设备同步至私网 VPS、写入 Hermes USER.md，并由 VPS 每日加密备份至 Google Drive。")
+                    Text("所有频道、文档、任务、记忆、规则与语气设置都会跨设备同步至私网 VPS、写入 Hermes USER.md，并由 VPS 每日加密备份至 Google Drive。")
                         .font(.caption)
                         .foregroundStyle(palette.tertiaryInk)
                         .lineSpacing(2.5)
@@ -3046,7 +3046,7 @@ private struct AccountAndTransportSettingsView: View {
                     .stroke(palette.hairline, lineWidth: 0.6)
             )
 
-            Text("所有频道、任务、记忆、规则与语气设置会跨设备同步至私网 VPS、写入 Hermes USER.md，并由 VPS 每日加密备份至 Google Drive。")
+            Text("所有频道、文档、任务、记忆、规则与语气设置都会跨设备同步至私网 VPS、写入 Hermes USER.md，并由 VPS 每日加密备份至 Google Drive。")
                 .font(.caption)
                 .foregroundStyle(palette.tertiaryInk)
                 .lineSpacing(2.5)
@@ -4635,7 +4635,7 @@ struct MemoryPrivacySettingsView: View {
                             .foregroundStyle(palette.ink)
                     }
 
-                    Text("所有频道、任务、记忆、规则与语气设置都会跨设备同步至你的私网 VPS、写入 Hermes USER.md，并由 VPS 每日加密备份至 Google Drive。除你的私有服务器与加密备份外，不会上传至任何第三方服务；已启用的偏好与规则将在对话、晨报与晚间语音卸载时持续生效。")
+                    Text("所有频道、文档、任务、记忆、规则与语气设置都会跨设备同步至你的私网 VPS、写入 Hermes USER.md，并由 VPS 每日加密备份至 Google Drive。除你的私有服务器与加密备份外，不会上传至任何第三方服务；已启用的偏好与规则将在对话、晨报与晚间语音卸载时持续生效。")
                         .font(.caption)
                         .foregroundStyle(palette.secondaryInk)
                         .lineSpacing(3)

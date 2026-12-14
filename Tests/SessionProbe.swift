@@ -1043,6 +1043,8 @@ final class Fixture {
 
         try await cloudSyncProbes()
         try perfProbes()
+        try await documentProbes()
+        try await v210AuditRegressionProbes()
     }
 
     // MARK: - 2.0.0 Cloud Sync Probes
@@ -1884,6 +1886,955 @@ final class Fixture {
         precondition(MessageBody(text: "a", plain: false) != MessageBody(text: "a", plain: true))
         print(String(format: "PASS Markdown memo (cold %.3f ms, hit %.4f ms), precompiled patterns, safe links, Equatable MessageBody", parseCold, parseWarm))
     }
+
+    // MARK: - 2.1.0 Living Documents Probes
+
+    @MainActor static func documentProbes() async throws {
+        // 12a. DocumentKind metadata & tolerant Codable decoding.
+        precondition(DocumentKind.allCases == [.checklist, .plan, .note, .draft, .code])
+        precondition(DocumentKind.checklist.title == "清单" && DocumentKind.checklist.icon == "checklist")
+        precondition(DocumentKind.plan.title == "方案" && DocumentKind.plan.icon == "map")
+        precondition(DocumentKind.note.title == "纪要" && DocumentKind.note.icon == "doc.text")
+        precondition(DocumentKind.draft.title == "草稿" && DocumentKind.draft.icon == "doc.richtext")
+        precondition(DocumentKind.code.title == "代码" && DocumentKind.code.icon == "chevron.left.forwardslash.chevron.right")
+        let decodedUnknownKind = try JSONDecoder().decode(DocumentKind.self, from: Data(#""spreadsheet""#.utf8))
+        let decodedUpperKind = try JSONDecoder().decode(DocumentKind.self, from: Data(#""  PLAN  ""#.utf8))
+        precondition(decodedUnknownKind == .note && decodedUpperKind == .plan)
+
+        // 12b. DocumentStreamSplitter: plain text, single/multiple docs, attribute variations, zero-flicker streaming.
+        let plainText = "今天天气很好，3 < 5 且 2 < 8，不需要文档。"
+        let plainSplit = DocumentStreamSplitter.split(plainText)
+        precondition(plainSplit.prose == plainText && plainSplit.completedDocs.isEmpty && plainSplit.streamingDoc == nil && !plainSplit.hasAnyDocumentMarkup)
+
+        let multiDocRaw = """
+        我帮你整理好了两份文档：
+
+        <ultron_doc title="搬家打包清单" kind="checklist">
+        - [ ] 打包书房与线材
+        - [x] 预约搬家公司
+        </ultron_doc>
+
+        补充说明：第一份可以直接勾选。
+
+        <ULTRON_DOC kind='plan' title='A > B 搬家路线'>
+        ## 上午安排
+        先搬大件家具。
+        </ULTRON_DOC>
+
+        <ultron_doc title="临时备忘">
+        钥匙交给物业前台。
+        </ultron_doc>
+
+        <ultron_doc>
+        # 临行检查
+        - [ ] 关水电总阀
+        </ultron_doc>
+
+        有需要再告诉我。
+        """
+        let multiSplit = DocumentStreamSplitter.split(multiDocRaw)
+        precondition(multiSplit.hasAnyDocumentMarkup && multiSplit.streamingDoc == nil)
+        precondition(multiSplit.completedDocs.count == 4)
+        precondition(multiSplit.completedDocs[0].title == "搬家打包清单" && multiSplit.completedDocs[0].kind == .checklist && multiSplit.completedDocs[0].isComplete)
+        precondition(multiSplit.completedDocs[1].title == "A > B 搬家路线" && multiSplit.completedDocs[1].kind == .plan && multiSplit.completedDocs[1].isComplete)
+        precondition(multiSplit.completedDocs[2].title == "临时备忘" && multiSplit.completedDocs[2].kind == .note)
+        precondition(multiSplit.completedDocs[3].title == "临行检查" && multiSplit.completedDocs[3].kind == .checklist)
+        precondition(multiSplit.prose.contains("我帮你整理好了两份文档：") && multiSplit.prose.contains("补充说明") && multiSplit.prose.contains("有需要再告诉我。"))
+        precondition(!multiSplit.prose.contains("ultron_doc") && !multiSplit.prose.contains("<"))
+
+        // Streaming partial opening prefixes must NEVER flash into prose.
+        for partial in [
+            "好的，帮你整理好了：\n<",
+            "好的，帮你整理好了：\n<u",
+            "好的，帮你整理好了：\n<ul",
+            "好的，帮你整理好了：\n<ultron_",
+            "好的，帮你整理好了：\n<ultron_doc",
+            "好的，帮你整理好了：\n<ultron_doc ",
+            "好的，帮你整理好了：\n<ultron_doc title=\"搬家",
+            "好的，帮你整理好了：\n<ultron_doc kind='checklist' title=\"搬家清单"
+        ] {
+            let s = DocumentStreamSplitter.split(partial)
+            precondition(s.prose == "好的，帮你整理好了：", "partial tag leaked into prose for \(partial): \(s.prose)")
+            precondition(!s.prose.contains("<") && !s.prose.contains("ultron"))
+            precondition(s.completedDocs.isEmpty && s.streamingDoc == nil && s.hasAnyDocumentMarkup)
+        }
+
+        // Open streaming doc with partial closing tag strips closing tag cleanly.
+        let streamingRaw = """
+        已经开始为你起草清单：
+
+        <ultron_doc title="搬家清单" kind="checklist">
+        - [ ] 退租结算水电
+        - [ ] 打包显示器
+        </ultron_d
+        """
+        let streamingSplit = DocumentStreamSplitter.split(streamingRaw)
+        precondition(streamingSplit.hasAnyDocumentMarkup && streamingSplit.prose == "已经开始为你起草清单：")
+        precondition(streamingSplit.completedDocs.isEmpty)
+        guard let liveDraft = streamingSplit.streamingDoc else { fatalError("expected live streamingDoc") }
+        precondition(!liveDraft.isComplete && liveDraft.title == "搬家清单" && liveDraft.kind == .checklist)
+        precondition(liveDraft.content == "- [ ] 退租结算水电\n- [ ] 打包显示器" && !liveDraft.content.contains("</ultron"))
+
+        // Completing the closing tag moves draft into completedDocs.
+        let finishedSplit = DocumentStreamSplitter.split(streamingRaw + "oc>")
+        precondition(finishedSplit.streamingDoc == nil && finishedSplit.completedDocs.count == 1 && finishedSplit.completedDocs[0].isComplete)
+        precondition(finishedSplit.completedDocs[0].content == "- [ ] 退租结算水电\n- [ ] 打包显示器")
+        print("PASS DocumentStreamSplitter multi-doc, attr order/quotes, kind inference, zero-flicker streaming")
+
+        // 12c. Heuristic candidate detection.
+        let shortChecklist = "- [ ] A\n- [ ] B\n- [ ] C\n- [ ] D"
+        precondition(DocumentStreamSplitter.detectHeuristicCandidate(in: shortChecklist) == nil)
+        precondition(DocumentStreamSplitter.detectHeuristicCandidate(in: multiDocRaw) == nil)
+
+        let plainLongProse = String(repeating: "这是一段没有标题也没有列表结构的普通长段落回复内容，用来确认纯叙事文本不会被误判为文档候选。", count: 6)
+        precondition(plainLongProse.count >= 200 && DocumentStreamSplitter.detectHeuristicCandidate(in: plainLongProse) == nil)
+
+        let longChecklist = """
+        # 下周搬家与退租全流程执行清单（含物业水电交接与新家开荒细节检查）
+        - [ ] 提前三天通知现物业办理退租验房与水电煤气表读数拍照留存，确认押金退还周期与收款账号信息
+        - [ ] 整理书房电脑主机、显示器原装泡沫箱以及各类电源线材，贴好房间编号标签避免拆箱混乱
+        - [x] 对比两家搬家公司周末早班报价并确认电梯保护费与大件拆装费用明细，锁定周六上午九点发车
+        - [ ] 提前将新家宽带移机与净水器滤芯更换预约到周日下午，确保入住当晚网络和饮水正常可用
+        """
+        guard let checklistCandidate = DocumentStreamSplitter.detectHeuristicCandidate(in: longChecklist) else {
+            fatalError("expected heuristic checklist candidate")
+        }
+        precondition(checklistCandidate.kind == .checklist && checklistCandidate.isComplete)
+        precondition(!checklistCandidate.title.isEmpty && checklistCandidate.title.count <= 22)
+        precondition(checklistCandidate.content == longChecklist.trimmingCharacters(in: .whitespacesAndNewlines))
+
+        let shortTwoHeadings = "## 阶段一\n先确认需求范围。\n\n## 阶段二\n完成开发并上线。"
+        precondition(shortTwoHeadings.count < 200 && DocumentStreamSplitter.detectHeuristicCandidate(in: shortTwoHeadings) == nil)
+
+        let longPlan = """
+        ## 第一阶段：需求拆解与边界确认
+        先梳理本次产品升级的核心用户路径，明确哪些能力放在首屏呈现，哪些细节折叠在二级抽屉中，确保整体节奏克制清晰，避免界面堆砌冗余信息，同时提前与各端约定好数据结构、向后兼容字段和错误降级策略。
+
+        ## 第二阶段：引擎落地与双端验证
+        完成端侧流式解析器、文档历史版本栈与私网云同步三方合并逻辑，并在 macOS 与 iOS 模拟器上运行全量回归测试，验证冷启动恢复、离线重试与并发冲突收敛，确保整个升级过程零闪烁、零卡顿、零敏感信息泄露。
+        """
+        precondition(longPlan.count >= 200)
+        guard let planCandidate = DocumentStreamSplitter.detectHeuristicCandidate(in: longPlan) else {
+            fatalError("expected heuristic plan candidate")
+        }
+        precondition(planCandidate.kind == .plan && planCandidate.title.count <= 22 && planCandidate.title.contains("第一阶段"))
+
+        let shortFiveBullets = "- 第一条要点说明内容\n- 第二条要点说明内容\n- 第三条要点说明内容\n- 第四条要点说明内容\n- 第五条要点说明内容\n" + String(repeating: "补充文字", count: 35)
+        precondition(shortFiveBullets.count >= 200 && shortFiveBullets.count < 240)
+        precondition(DocumentStreamSplitter.detectHeuristicCandidate(in: shortFiveBullets) == nil)
+
+        let longFiveList = """
+        本次复盘整理出以下五条长期改进原则，供后续每个迭代直接参考执行：
+        1. 所有网络与编解码重操作一律离开主线程执行，绝不在首屏滚动或切换会话时阻塞界面响应。
+        2. 端侧持久化与云端快照统一对齐到整秒时间戳，避免冷启动重启后误判已删除记录并造成复活。
+        3. 面向用户的隐私上下文在发送前保持最小必要原则，默认透明可折叠且支持按频道独立覆盖。
+        4. 对话中产出的长清单与方案沉淀为可勾选可修订的活文档，避免重要结论沉没在聊天长流里。
+        5. 每次发版前必须通过双端命令行探针测试与 Generic iOS Release 零警告编译验证。
+        """
+        precondition(longFiveList.count >= 240)
+        guard let listCandidate = DocumentStreamSplitter.detectHeuristicCandidate(in: longFiveList) else {
+            fatalError("expected heuristic >=5 list candidate")
+        }
+        precondition((listCandidate.kind == .plan || listCandidate.kind == .note) && listCandidate.title.count <= 22)
+        print("PASS DocumentStreamSplitter.detectHeuristicCandidate checklist/plan/list/short thresholds")
+
+        // 12d. DocumentBlockParser, surgical checkbox toggle, and UltronDocument computed properties.
+        let sampleMarkdown = """
+        先看这份总体说明。
+
+        ## 准备工作
+        - [ ] 买纸箱
+          - [X] 预约货拉拉
+        * 普通要点
+        1. 第一步打包
+        > 引用备注第一行
+        > 引用备注第二行
+
+        ---
+
+        ### 代码片段
+        ```swift
+        // - [x] 代码块里的假复选框不能计入进度
+        let ready = true
+        ```
+        """
+        let sections = DocumentBlockParser.parseSections(sampleMarkdown)
+        precondition(sections.count == 3)
+        precondition(sections[0].heading == nil && sections[0].headingLevel == 0 && sections[0].blocks.count == 1)
+        precondition(sections[1].heading == "准备工作" && sections[1].headingLevel == 2)
+        precondition(sections[2].heading == "代码片段" && sections[2].headingLevel == 3)
+
+        let prepBlocks = sections[1].blocks
+        var firstCheckLine = -1
+        var secondCheckLine = -1
+        var sawBullet = false, sawNumbered = false, sawQuote = false, sawDivider = false
+        for block in prepBlocks {
+            switch block {
+            case .checklist(_, let lineIdx, let checked, let text):
+                if text == "买纸箱" { precondition(!checked); firstCheckLine = lineIdx }
+                if text == "预约货拉拉" { precondition(checked); secondCheckLine = lineIdx }
+            case .bullet(_, _, let text):
+                precondition(text == "普通要点"); sawBullet = true
+            case .numbered(_, _, let num, let text):
+                precondition(num == "1." && text == "第一步打包"); sawNumbered = true
+            case .quote(_, let text):
+                precondition(text == "引用备注第一行\n引用备注第二行"); sawQuote = true
+            case .divider:
+                sawDivider = true
+            default:
+                break
+            }
+        }
+        precondition(firstCheckLine == 3 && secondCheckLine == 4 && sawBullet && sawNumbered && sawQuote && sawDivider)
+        if case .code(_, let lang, let code) = sections[2].blocks.first {
+            precondition(lang == "swift" && code.contains("let ready = true"))
+        } else {
+            fatalError("expected fenced code block in section 2")
+        }
+
+        // Surgical checkbox toggle preserves indentation, CRLF, and every other byte verbatim.
+        let crlfMarkdown = "标题\r\n  - [ ] 缩进项\r\n- [X] 已完成\r\n尾行\r\n"
+        let crlfSections = DocumentBlockParser.parseSections(crlfMarkdown)
+        precondition(crlfSections.count == 1 && crlfSections[0].blocks.count == 4)
+        let toggled1 = DocumentBlockParser.togglingCheckbox(in: crlfMarkdown, atLineIndex: 1)
+        precondition(toggled1 == "标题\r\n  - [x] 缩进项\r\n- [X] 已完成\r\n尾行\r\n")
+        let toggled2 = DocumentBlockParser.togglingCheckbox(in: toggled1, atLineIndex: 2)
+        precondition(toggled2 == "标题\r\n  - [x] 缩进项\r\n- [ ] 已完成\r\n尾行\r\n")
+        precondition(DocumentBlockParser.togglingCheckbox(in: toggled2, atLineIndex: 0) == toggled2)
+        precondition(DocumentBlockParser.togglingCheckbox(in: toggled2, atLineIndex: 99) == toggled2)
+
+        let richDoc = UltronDocument(title: "搬家准备", kind: .checklist, content: sampleMarkdown)
+        let progress = richDoc.checklistProgress
+        precondition(progress.completed == 1 && progress.total == 2, "code fence checkbox must not count: \(progress)")
+        let snippetDoc = UltronDocument(title: "摘要测试", kind: .note, content: "## **重点** 见 [官网](https://example.com)\n- [ ] 执行 `swift test`\n第三行不显示")
+        precondition(snippetDoc.previewSnippet == "重点 见 官网\n执行 swift test")
+        precondition(UltronDocument(title: "字数", kind: .note, content: "搬家清单 Swift 5.9 ready!").wordCount == 7)
+
+        let revPrompt = DocumentBlockParser.buildRevisionPrompt(document: richDoc, instruction: "把打包步骤再细分一下")
+        precondition(revPrompt.contains("搬家准备") && revPrompt.contains("checklist") && revPrompt.contains("把打包步骤再细分一下") && revPrompt.contains("<ultron_doc") && revPrompt.contains("买纸箱"))
+        print("PASS DocumentBlockParser AST, surgical checkbox toggle, checklistProgress, previewSnippet, wordCount, revisionPrompt")
+
+        // 12e. DocumentStore: dedupe, versioning (cap <= 6), undo/restore, toggleCheckbox, queries, off-main disk persistence.
+        do {
+            let store = DocumentStore(inMemory: true)
+            var mutations = 0
+            store.onDidMutate = { mutations += 1 }
+
+            let d1 = store.upsertFromMessage(
+                title: "周末采购清单",
+                kind: .checklist,
+                content: "- [ ] 牛奶\n- [ ] 鸡蛋",
+                channelID: "ch-life",
+                channelName: "生活",
+                sourceMessageID: "msg-100"
+            )
+            precondition(store.documents.count == 1 && mutations == 1)
+
+            // Same sourceMessageID + title + content is a pure no-op (history reload dedupe).
+            let dup = store.upsertFromMessage(
+                title: "  周末采购清单 ",
+                kind: .checklist,
+                content: "- [ ] 牛奶\n- [ ] 鸡蛋",
+                channelID: "ch-life",
+                channelName: "生活",
+                sourceMessageID: "msg-100"
+            )
+            precondition(dup.id == d1.id && store.documents.count == 1 && mutations == 1)
+
+            // Same sourceMessageID + title with updated content updates in place without duplicating.
+            let updatedMsg = store.upsertFromMessage(
+                title: "周末采购清单",
+                kind: .checklist,
+                content: "- [ ] 牛奶\n- [ ] 鸡蛋\n- [ ] 面包",
+                channelID: "ch-life",
+                channelName: "生活",
+                sourceMessageID: "msg-100"
+            )
+            precondition(updatedMsg.id == d1.id && store.documents.count == 1 && mutations == 2)
+            precondition(store.documents(forMessageID: "msg-100").map(\.id) == [d1.id])
+
+            // toggleCheckbox flips in-place WITHOUT incrementing version or pushing history.
+            let toggledDoc = store.toggleCheckbox(documentID: d1.id, lineIndex: 0)
+            precondition(toggledDoc?.version == 1 && toggledDoc?.previousVersions.isEmpty == true)
+            precondition(toggledDoc?.content == "- [x] 牛奶\n- [ ] 鸡蛋\n- [ ] 面包" && mutations == 3)
+
+            // 8 recorded content updates push version to 9 while capping previousVersions at 6.
+            for step in 1...8 {
+                let res = store.updateContent(
+                    id: d1.id,
+                    content: "版本内容 \(step)",
+                    summary: "第 \(step) 次修改",
+                    recordVersion: true
+                )
+                precondition(res?.version == step + 1)
+            }
+            guard let afterEdits = store.document(id: d1.id) else { fatalError("missing doc") }
+            precondition(afterEdits.version == 9 && afterEdits.previousVersions.count == 6)
+            precondition(afterEdits.previousVersions.map(\.version) == [8, 7, 6, 5, 4, 3])
+            precondition(afterEdits.content == "版本内容 8")
+
+            // undoLastVersion pops v8 then v7.
+            let undo1 = store.undoLastVersion(documentID: d1.id)
+            precondition(undo1?.version == 8 && undo1?.content == "版本内容 7" && undo1?.previousVersions.count == 5)
+            let undo2 = store.undoLastVersion(documentID: d1.id)
+            precondition(undo2?.version == 7 && undo2?.content == "版本内容 6" && undo2?.previousVersions.count == 4)
+
+            // restoreVersion restores v3 while preserving current v7 in previousVersions and advancing to v8.
+            guard let snapV3 = store.document(id: d1.id)?.previousVersions.first(where: { $0.version == 3 }) else {
+                fatalError("expected v3 snapshot")
+            }
+            let restored = store.restoreVersion(documentID: d1.id, snapshotID: snapV3.id)
+            precondition(restored?.version == 8 && restored?.content == "版本内容 2" && restored?.previousVersions.first?.version == 7)
+
+            // Pinning, task linking, channel filtering, and applyCloudDocuments (zero mutation callback).
+            let linkedTask = UUID()
+            let d2 = store.createManual(title: "项目方案", kind: .plan, content: "## 目标\n上线 2.1.0", channelID: "ch-work", channelName: "工作", linkedTaskID: linkedTask)
+            store.togglePin(id: d1.id)
+            precondition(store.documents(forChannelID: nil).first?.id == d1.id)
+            precondition(store.documents(forChannelID: "ch-work").map(\.id) == [d2.id])
+            precondition(store.documents(forTaskID: linkedTask).map(\.id) == [d2.id])
+
+            let mutationsBeforeCloud = mutations
+            store.applyCloudDocuments([d2])
+            precondition(store.documents.map(\.id) == [d2.id] && mutations == mutationsBeforeCloud, "applyCloudDocuments must never fire onDidMutate")
+        }
+
+        // Disk persistence round-trip on serial background queue (fractional & whole-second ISO-8601).
+        do {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ultron-docs-test-\(UUID().uuidString)", isDirectory: true)
+            let fileURL = tempDir.appendingPathComponent("documents.json", isDirectory: false)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let diskStore = DocumentStore(inMemory: false, storageURL: fileURL)
+            await diskStore.ensureLoaded()
+            let created = diskStore.createManual(title: "落盘验证", kind: .note, content: "持久化正文")
+            await diskStore.flushPersistence()
+
+            let reloaded = DocumentStore(inMemory: false, storageURL: fileURL)
+            await reloaded.ensureLoaded()
+            precondition(reloaded.documents.count == 1 && reloaded.documents[0].id == created.id && reloaded.documents[0].title == "落盘验证")
+
+            // Whole-second legacy `.iso8601` JSON also reloads cleanly.
+            let legacyEnc = JSONEncoder()
+            legacyEnc.dateEncodingStrategy = .iso8601
+            try legacyEnc.encode(reloaded.exportDocuments()).write(to: fileURL, options: [.atomic])
+            let reloadedLegacy = DocumentStore(inMemory: false, storageURL: fileURL)
+            await reloadedLegacy.ensureLoaded()
+            precondition(reloadedLegacy.documents.count == 1 && reloadedLegacy.documents[0].id == created.id)
+        }
+        print("PASS DocumentStore dedupe, version cap <=6, undo/restore, toggleCheckbox, queries, off-main disk persistence")
+
+        // 12f. CloudSyncPayload & CloudSyncEngine with Living Documents (backwards compat, 3-way merge, no resurrection, 2-device sync).
+        do {
+            // Legacy 2.0.0 server snapshot without `documents` key stays authoritative and defaults `documents` to [].
+            let legacySnap = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":5,"channels":[],"tasks":[],"memories":[]}"#.utf8))
+            precondition(legacySnap.isAuthoritative && legacySnap.payload.revision == 5 && legacySnap.payload.documents.isEmpty)
+            // Partial snapshot with only `documents` (missing channels/tasks/memories) must still be rejected.
+            let partialDocsOnly = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":5,"documents":[]}"#.utf8))
+            precondition(!partialDocsOnly.isAuthoritative)
+            let malformedDocsField = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":5,"channels":[],"tasks":[],"memories":[],"documents":"bad"}"#.utf8))
+            precondition(!malformedDocsField.isAuthoritative)
+
+            // Round-trip + 3-way merge + single-side deletion staying deleted + pinned-first ordering.
+            let t0 = Date(timeIntervalSince1970: 1_800_000_000.456)
+            let t1 = Date(timeIntervalSince1970: 1_800_000_100.789)
+            let t2 = Date(timeIntervalSince1970: 1_800_000_200.123)
+            let keepDoc = UltronDocument(title: "保留文档", kind: .note, content: "原样", createdAt: t0, updatedAt: t0)
+            let localDeletedDoc = UltronDocument(title: "本地删除文档", kind: .draft, content: "待删", createdAt: t0, updatedAt: t0)
+            let remoteDeletedDoc = UltronDocument(title: "远端删除文档", kind: .code, content: "待远端删", createdAt: t0, updatedAt: t0)
+            let editedDoc = UltronDocument(title: "并发修订文档", kind: .checklist, content: "- [ ] 项1", createdAt: t0, updatedAt: t0)
+            var localEditedDoc = editedDoc
+            localEditedDoc.content = "- [x] 项1"
+            localEditedDoc.updatedAt = t1
+            var remoteEditedDoc = editedDoc
+            remoteEditedDoc.content = "- [x] 项1\n- [ ] 项2"
+            remoteEditedDoc.version = 2
+            remoteEditedDoc.previousVersions = [DocumentVersionSnapshot(version: 1, title: editedDoc.title, content: editedDoc.content, createdAt: t0)]
+            remoteEditedDoc.pinned = true
+            remoteEditedDoc.updatedAt = t2
+            let localNewDoc = UltronDocument(title: "本地新增文档", kind: .plan, content: "## 计划", createdAt: t1, updatedAt: t1)
+            let remoteNewDoc = UltronDocument(title: "远端新增文档", kind: .note, content: "纪要", createdAt: t1, updatedAt: t1)
+
+            let basePayload = CloudSyncPayload(revision: 1, documents: [keepDoc, localDeletedDoc, remoteDeletedDoc, editedDoc])
+            let localPayload = CloudSyncPayload(revision: 1, documents: [keepDoc, remoteDeletedDoc, localEditedDoc, localNewDoc])
+            let remotePayload = CloudSyncPayload(revision: 2, documents: [keepDoc, localDeletedDoc, remoteEditedDoc, remoteNewDoc])
+
+            let encodedPayload = try remotePayload.encodedData()
+            let roundTripped = try CloudSyncPayload.decodeAuthoritative(from: encodedPayload)
+            precondition(roundTripped == remotePayload && !roundTripped.isEmpty)
+
+            let merged = CloudSyncPayload.merge(base: basePayload, local: localPayload, remote: remotePayload)
+            let mergedTitles = Set(merged.documents.map(\.title))
+            precondition(mergedTitles == ["保留文档", "并发修订文档", "本地新增文档", "远端新增文档"], "unexpected merged docs: \(mergedTitles)")
+            precondition(merged.documents.first?.id == editedDoc.id && merged.documents.first?.pinned == true, "pinned doc must sort first")
+            precondition(merged.documents.first?.content == "- [x] 项1\n- [ ] 项2" && merged.documents.first?.version == 2)
+
+            // Whole-second relaunch precision alignment prevents deleted document resurrection (P1 #6).
+            let subsecBaseDoc = UltronDocument(
+                id: UUID(),
+                title: "精度测试文档",
+                kind: .note,
+                content: "v2",
+                version: 2,
+                previousVersions: [DocumentVersionSnapshot(version: 1, title: "精度测试文档", content: "v1", createdAt: t0)],
+                createdAt: t0,
+                updatedAt: t0
+            )
+            let wholeSecondLocalDoc = UltronDocument(
+                id: subsecBaseDoc.id,
+                title: subsecBaseDoc.title,
+                kind: subsecBaseDoc.kind,
+                content: subsecBaseDoc.content,
+                version: subsecBaseDoc.version,
+                previousVersions: [DocumentVersionSnapshot(id: subsecBaseDoc.previousVersions[0].id, version: 1, title: "精度测试文档", content: "v1", createdAt: Date(timeIntervalSince1970: floor(t0.timeIntervalSince1970)))],
+                createdAt: Date(timeIntervalSince1970: floor(t0.timeIntervalSince1970)),
+                updatedAt: Date(timeIntervalSince1970: floor(t0.timeIntervalSince1970))
+            )
+            let relaunchMerge = CloudSyncPayload.merge(
+                base: CloudSyncPayload(revision: 1, documents: [subsecBaseDoc]),
+                local: CloudSyncPayload(revision: 1, documents: [wholeSecondLocalDoc]),
+                remote: CloudSyncPayload(revision: 2, documents: [])
+            )
+            precondition(relaunchMerge.documents.isEmpty, "deleted doc must not resurrect after whole-second reload")
+
+            // End-to-end two-device CloudSyncEngine with DocumentStore.
+            let srv = FakeSyncServer()
+            func makeDocDevice() -> (Gateway, ChannelStore, TaskStore, MemoryStore, LifeRhythmStore, DocumentStore, CloudSyncEngine) {
+                let gw = Gateway()
+                gw.fixtureCredentials = Credentials(
+                    access_token: "tok-sync", refresh_token: "ref-sync", provider: "self-hosted",
+                    expires_at: Date().timeIntervalSince1970 + 3600
+                )
+                gw.fixtureHTTP = { path, body, bearer, _ in try srv.handle(path: path, body: body, bearer: bearer) }
+                let ch = ChannelStore(inMemory: true)
+                let tk = TaskStore(inMemory: true)
+                let mem = MemoryStore(inMemory: true)
+                let rh = LifeRhythmStore(inMemory: true)
+                let docs = DocumentStore(inMemory: true)
+                let eng = CloudSyncEngine(inMemory: true)
+                eng.attach(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh, documents: docs)
+                return (gw, ch, tk, mem, rh, docs, eng)
+            }
+
+            let devA = makeDocDevice()
+            let devB = makeDocDevice()
+            let doc1 = devA.5.createManual(title: "同步清单", kind: .checklist, content: "- [ ] 项A\n- [ ] 项B")
+            let doc2 = devA.5.createManual(title: "待删草稿", kind: .draft, content: "草稿内容")
+            precondition(devA.6.hasPendingChanges)
+            await devA.6.pull(gateway: devA.0, channels: devA.1, tasks: devA.2, memory: devA.3, rhythm: devA.4, documents: devA.5)
+            precondition(srv.revision == 1 && devA.6.revision == 1 && !devA.6.hasPendingChanges)
+
+            await devB.6.pull(gateway: devB.0, channels: devB.1, tasks: devB.2, memory: devB.3, rhythm: devB.4, documents: devB.5)
+            precondition(devB.5.documents.count == 2 && !devB.6.hasPendingChanges)
+
+            // Device B checks off an item and deletes doc2 -> rev 2.
+            devB.5.toggleCheckbox(documentID: doc1.id, lineIndex: 0)
+            devB.5.delete(id: doc2.id)
+            await devB.6.flush(gateway: devB.0, channels: devB.1, tasks: devB.2, memory: devB.3, rhythm: devB.4, documents: devB.5)
+            precondition(srv.revision == 2 && !devB.6.hasPendingChanges)
+
+            // Device A concurrently creates doc3 and flushes -> hits 409, 3-way merges cleanly -> rev 3.
+            _ = devA.5.createManual(title: "设备A新增方案", kind: .plan, content: "## 方案")
+            await devA.6.flush(gateway: devA.0, channels: devA.1, tasks: devA.2, memory: devA.3, rhythm: devA.4, documents: devA.5)
+            precondition(srv.revision == 3 && devA.6.revision == 3 && !devA.6.hasPendingChanges)
+            precondition(Set(devA.5.documents.map(\.title)) == ["同步清单", "设备A新增方案"], "doc2 deletion must survive 409 merge")
+            precondition(devA.5.document(id: doc1.id)?.content == "- [x] 项A\n- [ ] 项B")
+
+            // Device B pulls rev 3 and converges cleanly.
+            await devB.6.pull(gateway: devB.0, channels: devB.1, tasks: devB.2, memory: devB.3, rhythm: devB.4, documents: devB.5)
+            precondition(Set(devB.5.documents.map(\.title)) == ["同步清单", "设备A新增方案"] && !devB.6.hasPendingChanges)
+        }
+        print("PASS CloudSyncPayload & CloudSyncEngine Living Documents backwards compat, 3-way merge, precision alignment, 2-device sync")
+    }
+
+    // MARK: - 2.1.0 Codex Final Audit Regression Probes
+
+    @MainActor static func v210AuditRegressionProbes() async throws {
+        func makeJWT(payload: [String: Any]) throws -> String {
+            func b64url(_ data: Data) -> String {
+                data.base64EncodedString()
+                    .replacingOccurrences(of: "+", with: "-")
+                    .replacingOccurrences(of: "/", with: "_")
+                    .replacingOccurrences(of: "=", with: "")
+            }
+            let headerData = try JSONSerialization.data(withJSONObject: ["alg": "HS256", "typ": "JWT"])
+            let payloadData = try JSONSerialization.data(withJSONObject: payload)
+            return "\(b64url(headerData)).\(b64url(payloadData)).sig"
+        }
+
+        func makeDevice(
+            server: FakeSyncServer,
+            token: String = "tok-sync",
+            storageURL: URL? = nil
+        ) -> (gw: Gateway, ch: ChannelStore, tk: TaskStore, mem: MemoryStore, rh: LifeRhythmStore, docs: DocumentStore, eng: CloudSyncEngine) {
+            let gw = Gateway()
+            gw.fixtureCredentials = Credentials(
+                access_token: token,
+                refresh_token: "ref-sync",
+                provider: "self-hosted",
+                expires_at: Date().timeIntervalSince1970 + 3600
+            )
+            gw.fixtureHTTP = { path, body, bearer, _ in try server.handle(path: path, body: body, bearer: bearer) }
+            let ch = ChannelStore(inMemory: true)
+            let tk = TaskStore(inMemory: true)
+            let mem = MemoryStore(inMemory: true)
+            let rh = LifeRhythmStore(inMemory: true)
+            let docs = storageURL != nil
+                ? DocumentStore(inMemory: false, storageURL: storageURL)
+                : DocumentStore(inMemory: true)
+            let eng = CloudSyncEngine(inMemory: true)
+            eng.attach(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh, documents: docs)
+            return (gw, ch, tk, mem, rh, docs, eng)
+        }
+
+        // 13a. P0-1: Pulling a newer legacy 2.0.0 payload omitting `documents` must NEVER erase 2.1.0 documents
+        // (both clean-local path and dirty 3-way merge path), while an explicit `"documents": []` still deletes.
+        do {
+            let legacyOmitted = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":11,"channels":[],"tasks":[],"memories":[]}"#.utf8))
+            precondition(legacyOmitted.isAuthoritative && !legacyOmitted.hasDocumentsField)
+            let legacyEnvelope = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":11,"state":{"channels":[],"tasks":[],"memories":[]}}"#.utf8))
+            precondition(legacyEnvelope.isAuthoritative && !legacyEnvelope.hasDocumentsField)
+            let legacyNullDocs = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":11,"channels":[],"tasks":[],"memories":[],"documents":null}"#.utf8))
+            precondition(legacyNullDocs.isAuthoritative && !legacyNullDocs.hasDocumentsField)
+            let explicitEmptyDocs = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":11,"channels":[],"tasks":[],"memories":[],"documents":[]}"#.utf8))
+            precondition(explicitEmptyDocs.isAuthoritative && explicitEmptyDocs.hasDocumentsField)
+            let emptyRev0 = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":0}"#.utf8))
+            precondition(emptyRev0.isAuthoritative && emptyRev0.hasDocumentsField)
+
+            let srv = FakeSyncServer()
+            let dev = makeDevice(server: srv)
+            let doc1 = dev.docs.createManual(title: "搬家总清单", kind: .checklist, content: "- [x] 退租确认\n- [ ] 预约货车")
+            _ = dev.docs.updateContent(id: doc1.id, content: "- [x] 退租确认\n- [ ] 预约货车\n- [ ] 打包书房", summary: "补充书房", recordVersion: true)
+            let doc2 = dev.docs.createManual(title: "私密方案", kind: .plan, content: "## 里程碑\n按期发布")
+            await dev.eng.pull(gateway: dev.gw, channels: dev.ch, tasks: dev.tk, memory: dev.mem, rhythm: dev.rh, documents: dev.docs)
+            precondition(srv.revision == 1 && dev.eng.revision == 1 && !dev.eng.hasPendingChanges)
+
+            // Simulate a 2.0.0 client writing rev 2 with a new task and NO `documents` key.
+            let legacyTask = UltronTask(title: "旧版客户端新增任务")
+            let legacyTaskJSON = try JSONSerialization.jsonObject(with: try CloudSyncPayload.makeEncoder().encode([legacyTask]))
+            srv.revision = 2
+            srv.document = [
+                "revision": 2,
+                "updatedAt": "2027-01-01T00:00:02Z",
+                "channels": [],
+                "tasks": legacyTaskJSON,
+                "memories": [],
+                "defaultTone": "warm",
+                "quietHours": ["enabled": false, "startHour": 23, "startMinute": 0, "endHour": 7, "endMinute": 30]
+            ]
+
+            // Clean-local pull of rev 2 must apply the new task while keeping BOTH 2.1.0 documents + history intact.
+            await dev.eng.pull(gateway: dev.gw, channels: dev.ch, tasks: dev.tk, memory: dev.mem, rhythm: dev.rh, documents: dev.docs)
+            precondition(dev.eng.revision == 2 && !dev.eng.hasPendingChanges)
+            precondition(dev.tk.tasks.map(\.title) == ["旧版客户端新增任务"])
+            precondition(Set(dev.docs.documents.map(\.id)) == [doc1.id, doc2.id], "clean pull of legacy payload erased documents!")
+            precondition(dev.docs.document(id: doc1.id)?.version == 2 && dev.docs.document(id: doc1.id)?.previousVersions.count == 1)
+
+            // Dirty-local 3-way merge against another legacy rev 3 (no `documents` key) must ALSO preserve documents and restore them to VPS.
+            dev.tk.addTask(title: "本地并发任务")
+            srv.revision = 3
+            srv.document["revision"] = 3
+            srv.document.removeValue(forKey: "documents")
+            await dev.eng.pull(gateway: dev.gw, channels: dev.ch, tasks: dev.tk, memory: dev.mem, rhythm: dev.rh, documents: dev.docs)
+            precondition(srv.revision == 4 && dev.eng.revision == 4 && !dev.eng.hasPendingChanges)
+            precondition(Set(dev.docs.documents.map(\.id)) == [doc1.id, doc2.id], "3-way merge with legacy payload erased documents!")
+            precondition(Set(dev.tk.tasks.map(\.title)) == ["旧版客户端新增任务", "本地并发任务"])
+            precondition((srv.document["documents"] as? [Any])?.count == 2, "merged push should restore documents on server")
+
+            // Explicit `"documents": []` from a 2.1.0 client at rev 5 DOES legitimately delete all documents.
+            srv.revision = 5
+            srv.document["revision"] = 5
+            srv.document["documents"] = []
+            await dev.eng.pull(gateway: dev.gw, channels: dev.ch, tasks: dev.tk, memory: dev.mem, rhythm: dev.rh, documents: dev.docs)
+            precondition(dev.eng.revision == 5 && dev.docs.documents.isEmpty, "explicit empty documents array should delete documents")
+        }
+        print("PASS P0-1 legacy 2.0.0 payload omitting documents preserves 2.1.0 documents across clean & 3-way merge paths")
+
+        // 13b. P0-2: Concurrent local mutations during suspended `mergeOffMain` must NOT be overwritten by stale merge (pull + 409).
+        do {
+            let srv = FakeSyncServer()
+            let devA = makeDevice(server: srv)
+            let devB = makeDevice(server: srv)
+
+            let sharedDoc = devA.docs.createManual(title: "并发勾选清单", kind: .checklist, content: "- [ ] 项1\n- [ ] 项2")
+            await devA.eng.pull(gateway: devA.gw, channels: devA.ch, tasks: devA.tk, memory: devA.mem, rhythm: devA.rh, documents: devA.docs)
+            await devB.eng.pull(gateway: devB.gw, channels: devB.ch, tasks: devB.tk, memory: devB.mem, rhythm: devB.rh, documents: devB.docs)
+            precondition(srv.revision == 1 && devB.docs.document(id: sharedDoc.id)?.content == "- [ ] 项1\n- [ ] 项2")
+
+            // Device B adds a task and pushes rev 2.
+            devB.tk.addTask(title: "远端任务")
+            await devB.eng.flush(gateway: devB.gw, channels: devB.ch, tasks: devB.tk, memory: devB.mem, rhythm: devB.rh, documents: devB.docs)
+            precondition(srv.revision == 2)
+
+            // Device A makes a local task edit, starts pull (triggers mergeOffMain), and DURING mergeOffMain toggles checkbox 0!
+            devA.tk.addTask(title: "本地任务")
+            var pullHookAttempts = 0
+            devA.eng.testOnMergeOffMainCompleted = { attempt in
+                pullHookAttempts += 1
+                if attempt == 0 {
+                    _ = devA.docs.toggleCheckbox(documentID: sharedDoc.id, lineIndex: 0)
+                }
+            }
+            await devA.eng.pull(gateway: devA.gw, channels: devA.ch, tasks: devA.tk, memory: devA.mem, rhythm: devA.rh, documents: devA.docs)
+            devA.eng.testOnMergeOffMainCompleted = nil
+            precondition(pullHookAttempts == 2, "expected stale pull merge to discard and re-merge (attempts=\(pullHookAttempts))")
+            precondition(devA.docs.document(id: sharedDoc.id)?.content == "- [x] 项1\n- [ ] 项2", "concurrent checkbox toggle lost during pull merge!")
+            precondition(srv.revision == 3 && !devA.eng.hasPendingChanges)
+
+            // Verify server received the concurrent checkbox toggle too.
+            await devB.eng.pull(gateway: devB.gw, channels: devB.ch, tasks: devB.tk, memory: devB.mem, rhythm: devB.rh, documents: devB.docs)
+            precondition(devB.docs.document(id: sharedDoc.id)?.content == "- [x] 项1\n- [ ] 项2")
+
+            // Now test the 409 conflict path: Device B updates task to rev 4; Device A flushes (409) and toggles checkbox 1 during mergeOffMain!
+            devB.tk.addTask(title: "远端冲突任务")
+            await devB.eng.flush(gateway: devB.gw, channels: devB.ch, tasks: devB.tk, memory: devB.mem, rhythm: devB.rh, documents: devB.docs)
+            precondition(srv.revision == 4)
+
+            devA.tk.addTask(title: "本地冲突任务")
+            var conflictHookAttempts = 0
+            devA.eng.testOnMergeOffMainCompleted = { attempt in
+                conflictHookAttempts += 1
+                if attempt == 0 {
+                    _ = devA.docs.toggleCheckbox(documentID: sharedDoc.id, lineIndex: 1)
+                }
+            }
+            await devA.eng.flush(gateway: devA.gw, channels: devA.ch, tasks: devA.tk, memory: devA.mem, rhythm: devA.rh, documents: devA.docs)
+            devA.eng.testOnMergeOffMainCompleted = nil
+            precondition(conflictHookAttempts == 2, "expected stale 409 merge to discard and re-merge (attempts=\(conflictHookAttempts))")
+            precondition(devA.docs.document(id: sharedDoc.id)?.content == "- [x] 项1\n- [x] 项2", "concurrent checkbox toggle lost during 409 merge!")
+            precondition(srv.revision == 5 && !devA.eng.hasPendingChanges)
+
+            // Continuous mutations across all 3 retries must NEVER overwrite fresh local edits with a stale merge.
+            devB.tk.addTask(title: "远端持续冲突任务")
+            await devB.eng.flush(gateway: devB.gw, channels: devB.ch, tasks: devB.tk, memory: devB.mem, rhythm: devB.rh, documents: devB.docs)
+            devA.tk.addTask(title: "本地连续编辑")
+            var continuousAttempts = 0
+            devA.eng.testOnMergeOffMainCompleted = { attempt in
+                continuousAttempts += 1
+                _ = devA.docs.updateContent(id: sharedDoc.id, content: "连续修改第 \(attempt + 1) 次", recordVersion: false)
+            }
+            await devA.eng.pull(gateway: devA.gw, channels: devA.ch, tasks: devA.tk, memory: devA.mem, rhythm: devA.rh, documents: devA.docs)
+            devA.eng.testOnMergeOffMainCompleted = nil
+            precondition(continuousAttempts == 3)
+            precondition(devA.docs.document(id: sharedDoc.id)?.content == "连续修改第 3 次", "stale merge overwrote active local editing!")
+            precondition(devA.eng.hasPendingChanges)
+        }
+        print("PASS P0-2 concurrent local edits during suspended mergeOffMain survive pull, 409 conflict & retry-exhausted paths")
+
+        // 13c. P0-3: Gateway.accountIdentifier (JWT SHA-256, zero PII) + same-endpoint account switching namespace isolation & logout reset.
+        do {
+            let jwtSubA = try makeJWT(payload: ["sub": "user-alpha-001", "email": "alpha@example.com"])
+            let jwtSubB = try makeJWT(payload: ["sub": "user-beta-002", "email": "beta@example.com"])
+            let jwtEmailOnly = try makeJWT(payload: ["email": "  Carol@Example.COM "])
+            let jwtUsernameOnly = try makeJWT(payload: ["preferred_username": "DaveUser"])
+
+            let idA = Gateway.deriveAccountIdentifier(accessToken: jwtSubA)
+            let idB = Gateway.deriveAccountIdentifier(accessToken: jwtSubB)
+            let idEmail = Gateway.deriveAccountIdentifier(accessToken: jwtEmailOnly)
+            let idUser = Gateway.deriveAccountIdentifier(accessToken: jwtUsernameOnly)
+            let idFromIDToken = Gateway.deriveAccountIdentifier(accessToken: "opaque-token", idToken: jwtSubA)
+
+            guard let idA, let idB, let idEmail, let idUser, let idFromIDToken else {
+                fatalError("expected derived account identifiers")
+            }
+            precondition(idA.count == 16 && idB.count == 16 && idEmail.count == 16 && idUser.count == 16)
+            precondition(idA != idB && idA == idFromIDToken)
+            precondition(!idA.contains("alpha") && !idEmail.contains("carol") && !idUser.contains("dave"), "zero plaintext PII allowed")
+            precondition(Gateway.deriveAccountIdentifier(accessToken: "opaque-token") == nil)
+            precondition(Gateway.deriveAccountIdentifier(accessToken: "not.a.valid.jwt.token") == nil)
+
+            // Login / refresh / forget lifecycle on Gateway.
+            let gwLifecycle = Gateway()
+            precondition(gwLifecycle.accountIdentifier == nil)
+            gwLifecycle.fixtureHTTP = { path, _, _, _ in
+                if path == "/auth/native/token" {
+                    return Data(#"{"access_token":"\#(jwtSubA)","refresh_token":"ref-a","provider":"self-hosted","expires_at":9999999999}"#.utf8)
+                }
+                if path == "/auth/native/refresh" {
+                    return Data(#"{"access_token":"\#(jwtSubB)","refresh_token":"ref-b","provider":"self-hosted","expires_at":9999999999}"#.utf8)
+                }
+                throw GateError.invalid
+            }
+            try await gwLifecycle.testExchangeLoginToken(code: "c1", verifier: "v1")
+            precondition(gwLifecycle.accountIdentifier == idA)
+            _ = try await gwLifecycle.testAccessToken(forceRefresh: true)
+            precondition(gwLifecycle.accountIdentifier == idB)
+            _ = gwLifecycle.forget()
+            precondition(gwLifecycle.accountIdentifier == nil)
+
+            // Same endpoint host, switching Account A -> Account B without logout must isolate disk files & sync state.
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ultron-p03-test-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let srvA = FakeSyncServer(); srvA.expectedBearer = nil
+            let srvB = FakeSyncServer(); srvB.expectedBearer = nil
+            let gwA = Gateway()
+            gwA.fixtureCredentials = Credentials(access_token: jwtSubA, refresh_token: "rA", provider: "self-hosted", expires_at: Date().timeIntervalSince1970 + 3600)
+            gwA.fixtureHTTP = { path, body, bearer, _ in try srvA.handle(path: path, body: body, bearer: bearer) }
+            let gwB = Gateway()
+            gwB.fixtureCredentials = Credentials(access_token: jwtSubB, refresh_token: "rB", provider: "self-hosted", expires_at: Date().timeIntervalSince1970 + 3600)
+            gwB.fixtureHTTP = { path, body, bearer, _ in try srvB.handle(path: path, body: body, bearer: bearer) }
+
+            let ch = ChannelStore(inMemory: true), tk = TaskStore(inMemory: true), mem = MemoryStore(inMemory: true), rh = LifeRhythmStore(inMemory: true)
+            let docs = DocumentStore(inMemory: false, storageURL: tempDir.appendingPathComponent("documents.json"))
+            let eng = CloudSyncEngine(inMemory: true)
+            eng.attach(gateway: gwA, channels: ch, tasks: tk, memory: mem, rhythm: rh, documents: docs)
+
+            let nsA = CloudSyncEngine.resolvedNamespace(endpoint: "https://same-vps.example.com", accountIdentifier: gwA.accountIdentifier)
+            let nsB = CloudSyncEngine.resolvedNamespace(endpoint: "https://same-vps.example.com", accountIdentifier: gwB.accountIdentifier)
+            precondition(nsA != nsB && nsA == "same-vps.example.com#\(idA)" && nsB == "same-vps.example.com#\(idB)")
+
+            docs.switchNamespace(nsA)
+            eng.configureNamespace(nsA)
+            await docs.ensureLoaded()
+            _ = docs.createManual(title: "账户A私密文档", kind: .note, content: "仅账户A可见")
+            await docs.flushPersistence()
+            await eng.pull(gateway: gwA, channels: ch, tasks: tk, memory: mem, rhythm: rh, documents: docs)
+            precondition(srvA.revision == 1 && eng.revision == 1 && docs.documents.count == 1)
+
+            // Re-authenticate on SAME endpoint as Account B -> immediate memory wipe + foreign protection + distinct disk file.
+            docs.switchNamespace(nsB)
+            eng.configureNamespace(nsB)
+            precondition(docs.documents.isEmpty && docs.deletedSourceKeys.isEmpty, "previous account docs leaked into memory on switch!")
+            precondition(eng.isProtectingForeignLocalData && eng.revision == 0)
+            await eng.pull(gateway: gwB, channels: ch, tasks: tk, memory: mem, rhythm: rh, documents: docs)
+            precondition(srvB.puts == 0 && srvB.revision == 0 && docs.documents.isEmpty, "Account A data leaked to Account B VPS!")
+
+            // Account B writes its own doc; disk now holds two distinct `documents-<hash>.json` files.
+            _ = docs.createManual(title: "账户B专属文档", kind: .plan, content: "账户B正文")
+            await docs.flushPersistence()
+            let files = try FileManager.default.contentsOfDirectory(atPath: tempDir.path).filter { $0.hasPrefix("documents-") && $0.hasSuffix(".json") }
+            precondition(files.count == 2, "expected 2 isolated namespace document files, got \(files)")
+
+            // Logout immediately clears memory docs & tombstones.
+            _ = docs.ingestFromMessage(title: "待删消息文档", kind: .note, content: "测试墓碑", channelID: "c1", channelName: "主频道", sourceMessageID: "msg-logout", sourceIndex: 0)
+            if let toDel = docs.document(forSourceKey: "msg-logout#0") { docs.delete(id: toDel.id) }
+            precondition(!docs.deletedSourceKeys.isEmpty)
+            docs.resetForLogout()
+            eng.reset()
+            precondition(docs.documents.isEmpty && docs.deletedSourceKeys.isEmpty && eng.isProtectingForeignLocalData)
+        }
+        print("PASS P0-3 Gateway.accountIdentifier JWT SHA-256 (zero PII), same-endpoint account isolation & logout reset")
+
+        // 13d. P1-3/4/5 + P2-5: Deterministic UUID, rename-safe O(1) dedupe, cross-device synced tombstones, fingerprint, cached progress, channel count.
+        do {
+            let det1 = DocumentStore.deterministicID(sourceKey: "msg-42#0")
+            let det2 = DocumentStore.deterministicID(sourceKey: "msg-42#0")
+            let detOther = DocumentStore.deterministicID(sourceKey: "msg-42#1")
+            precondition(det1 == det2 && det1 != detOther)
+
+            let fp1 = DocumentStore.contentFingerprint(title: "标题", content: "- [ ] 项1")
+            let fp2 = DocumentStore.contentFingerprint(title: "标题", content: "- [x] 项1")
+            let fp3 = DocumentStore.contentFingerprint(title: "新标题", content: "- [ ] 项1")
+            precondition(fp1 != fp2 && fp1 != fp3 && fp1.count == 64)
+
+            let srv = FakeSyncServer()
+            let devA = makeDevice(server: srv)
+            let devB = makeDevice(server: srv)
+            let devC = makeDevice(server: srv)
+
+            // Device A and Device B independently ingest the same assistant message BEFORE syncing -> identical deterministic UUID!
+            guard let docA0 = devA.docs.ingestFromMessage(
+                title: "出行清单", kind: .checklist, content: "- [ ] 护照\n- [ ] 充电器",
+                channelID: "ch-trip", channelName: "旅行", sourceMessageID: "msg-trip-1", sourceIndex: 0
+            ),
+            let docA1 = devA.docs.ingestFromMessage(
+                title: "行程安排", kind: .plan, content: "## 第一天\n抵达酒店",
+                channelID: "ch-trip", channelName: "旅行", sourceMessageID: "msg-trip-1", sourceIndex: 1
+            ),
+            let docB0 = devB.docs.ingestFromMessage(
+                title: "出行清单", kind: .checklist, content: "- [ ] 护照\n- [ ] 充电器",
+                channelID: "ch-trip", channelName: "旅行", sourceMessageID: "msg-trip-1", sourceIndex: 0
+            ) else {
+                fatalError("expected ingestFromMessage to succeed")
+            }
+            precondition(docA0.id == docB0.id && docA0.sourceKey == "msg-trip-1#0")
+            precondition(devA.docs.count(forChannelID: "ch-trip") == 2 && devA.docs.count(forChannelID: nil) == 2)
+            precondition(devA.docs.document(forSourceKey: "msg-trip-1#0")?.id == docA0.id)
+
+            // Sync both devices -> zero duplicate documents!
+            await devA.eng.pull(gateway: devA.gw, channels: devA.ch, tasks: devA.tk, memory: devA.mem, rhythm: devA.rh, documents: devA.docs)
+            await devB.eng.pull(gateway: devB.gw, channels: devB.ch, tasks: devB.tk, memory: devB.mem, rhythm: devB.rh, documents: devB.docs)
+            await devA.eng.pull(gateway: devA.gw, channels: devA.ch, tasks: devA.tk, memory: devA.mem, rhythm: devA.rh, documents: devA.docs)
+            precondition(devA.docs.documents.count == 2 && devB.docs.documents.count == 2)
+
+            // Device A renames doc0 and toggles a checkbox -> syncs -> Device B pulls & reopens history -> NO duplicate, keeps rename & checkbox!
+            _ = devA.docs.updateContent(id: docA0.id, title: "日本自由行终版清单", content: "- [ ] 护照\n- [ ] 充电器", recordVersion: true)
+            let toggled = devA.docs.toggleCheckbox(documentID: docA0.id, lineIndex: 0)
+            precondition(toggled?.checklistProgress.completed == 1 && toggled?.checklistProgress.total == 2)
+            await devA.eng.flush(gateway: devA.gw, channels: devA.ch, tasks: devA.tk, memory: devA.mem, rhythm: devA.rh, documents: devA.docs)
+            await devB.eng.pull(gateway: devB.gw, channels: devB.ch, tasks: devB.tk, memory: devB.mem, rhythm: devB.rh, documents: devB.docs)
+            precondition(devB.docs.document(id: docA0.id)?.title == "日本自由行终版清单")
+            precondition(devB.docs.document(id: docA0.id)?.checklistProgress.completed == 1)
+
+            let reopened = devB.docs.ingestFromMessage(
+                title: "出行清单", kind: .checklist, content: "- [ ] 护照\n- [ ] 充电器",
+                channelID: "ch-trip", channelName: "旅行", sourceMessageID: "msg-trip-1", sourceIndex: 0
+            )
+            precondition(reopened?.id == docA0.id && devB.docs.documents.count == 2)
+            precondition(reopened?.title == "日本自由行终版清单" && reopened?.content == "- [x] 护照\n- [ ] 充电器")
+
+            // Device A deletes doc0 -> tombstone syncs to Device B -> Device B reopens history -> NEVER resurrects!
+            // Sibling doc1 (`msg-trip-1#1`) remains alive and unblocked!
+            devA.docs.delete(id: docA0.id)
+            precondition(devA.docs.isSourceDeleted("msg-trip-1#0") && !devA.docs.isSourceDeleted("msg-trip-1#1"))
+            precondition(devA.docs.count(forChannelID: "ch-trip") == 1)
+            await devA.eng.flush(gateway: devA.gw, channels: devA.ch, tasks: devA.tk, memory: devA.mem, rhythm: devA.rh, documents: devA.docs)
+            await devB.eng.pull(gateway: devB.gw, channels: devB.ch, tasks: devB.tk, memory: devB.mem, rhythm: devB.rh, documents: devB.docs)
+            precondition(devB.docs.documents.map(\.id) == [docA1.id])
+            precondition(devB.docs.isSourceDeleted("msg-trip-1#0") && !devB.docs.isSourceDeleted("msg-trip-1#1"))
+            let attemptResurrect = devB.docs.ingestFromMessage(
+                title: "出行清单", kind: .checklist, content: "- [ ] 护照\n- [ ] 充电器",
+                channelID: "ch-trip", channelName: "旅行", sourceMessageID: "msg-trip-1", sourceIndex: 0
+            )
+            precondition(attemptResurrect == nil && devB.docs.documents.map(\.id) == [docA1.id], "deleted doc resurrected from history!")
+
+            // Offline Device C (never synced, base == nil) ingested doc0 before syncing -> pulling tombstones suppresses resurrection!
+            _ = devC.docs.ingestFromMessage(
+                title: "出行清单", kind: .checklist, content: "- [ ] 护照\n- [ ] 充电器",
+                channelID: "ch-trip", channelName: "旅行", sourceMessageID: "msg-trip-1", sourceIndex: 0
+            )
+            await devC.eng.pull(gateway: devC.gw, channels: devC.ch, tasks: devC.tk, memory: devC.mem, rhythm: devC.rh, documents: devC.docs)
+            precondition(devC.docs.documents.map(\.id) == [docA1.id] && devC.docs.isSourceDeleted("msg-trip-1#0"), "base-less device resurrected tombstoned doc!")
+        }
+        print("PASS P1-3/4/5 & P2-5 deterministic UUID, rename-safe O(1) dedupe, cross-device tombstones, cached progress & count")
+
+        // 13e. P1-6: Immediate synchronous mutation on cold start must NEVER overwrite existing disk `documents.json`.
+        do {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ultron-p16-test-\(UUID().uuidString)", isDirectory: true)
+            let fileURL = tempDir.appendingPathComponent("documents.json", isDirectory: false)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            // Seed disk with 2 existing docs + 1 tombstone.
+            let seedStore = DocumentStore(inMemory: false, storageURL: fileURL)
+            await seedStore.ensureLoaded()
+            let existing1 = seedStore.createManual(title: "既有磁盘文档1", kind: .note, content: "不能被覆盖1")
+            let existing2 = seedStore.createManual(title: "既有磁盘文档2", kind: .plan, content: "不能被覆盖2")
+            if let tempDoc = seedStore.ingestFromMessage(title: "已删文档", kind: .note, content: "墓碑验证", channelID: nil, channelName: nil, sourceMessageID: "msg-disk-del", sourceIndex: 0) {
+                seedStore.delete(id: tempDoc.id)
+            }
+            await seedStore.flushPersistence()
+
+            // Cold launch: mutate IMMEDIATELY BEFORE awaiting `ensureLoaded()`!
+            let coldStore = DocumentStore(inMemory: false, storageURL: fileURL)
+            let coldDoc = coldStore.createManual(title: "冷启立改文档", kind: .checklist, content: "- [ ] 立即写入")
+            await coldStore.flushPersistence()
+
+            // Reload fresh from disk: all 3 documents AND the tombstone must be intact!
+            let verifyStore = DocumentStore(inMemory: false, storageURL: fileURL)
+            await verifyStore.ensureLoaded()
+            precondition(Set(verifyStore.documents.map(\.id)) == [existing1.id, existing2.id, coldDoc.id], "cold-start write destroyed existing disk docs!")
+            precondition(verifyStore.isSourceDeleted("msg-disk-del#0"), "cold-start write lost disk tombstones!")
+        }
+        print("PASS P1-6 cold-start immediate mutation merges cleanly without overwriting existing disk documents.json")
+
+        // 13f. P1-7 & P1-8: Explicit `DocumentSaveError.exceedsSizeLimit` + Cloud payload budget auto-trims `previousVersions` & preserves basic data.
+        do {
+            let store = DocumentStore(inMemory: true)
+            let doc = store.createManual(title: "大小限制测试", kind: .note, content: "初始内容")
+
+            let exactLimit = String(repeating: "a", count: DocumentStore.maxDocumentUTF8Bytes)
+            let ok = try store.tryUpdateContent(id: doc.id, content: exactLimit, recordVersion: false)
+            precondition(ok?.content.utf8.count == DocumentStore.maxDocumentUTF8Bytes)
+
+            let overCJK = String(repeating: "测", count: 22_000) // 66,000 UTF-8 bytes > 64,000
+            do {
+                _ = try store.tryUpdateContent(id: doc.id, content: overCJK, recordVersion: true)
+                fatalError("expected DocumentSaveError.exceedsSizeLimit")
+            } catch let error as DocumentStore.DocumentSaveError {
+                precondition(error == .exceedsSizeLimit(actualBytes: overCJK.utf8.count, maxBytes: DocumentStore.maxDocumentUTF8Bytes))
+            }
+            // Existing content remained untouched (no silent truncation).
+            precondition(store.document(id: doc.id)?.content == exactLimit)
+
+            // Tier 1 P1-8: 8 docs × ~56 KB each + 6 full snapshots -> >2.5 MB raw, auto-trims `previousVersions` and syncs full current content!
+            let srv1 = FakeSyncServer()
+            let dev1 = makeDevice(server: srv1)
+            var expectedCurrentBodies: [UUID: String] = [:]
+            for idx in 0..<8 {
+                let d = dev1.docs.createManual(title: "大版本文档\(idx)", kind: .note, content: String(repeating: "A", count: 55_000) + "-\(idx)-v0")
+                for step in 1...6 {
+                    let body = String(repeating: Character(UnicodeScalar(65 + step)!), count: 55_000) + "-\(idx)-v\(step)"
+                    _ = try dev1.docs.tryUpdateContent(id: d.id, content: body, summary: "v\(step)", recordVersion: true)
+                    expectedCurrentBodies[d.id] = body
+                }
+            }
+            let rawBytes = try dev1.eng.localSnapshot(
+                channels: dev1.ch, tasks: dev1.tk, memory: dev1.mem, rhythm: dev1.rh, documents: dev1.docs
+            ).encodedData().count
+            precondition(rawBytes > CloudSyncEngine.safePayloadBudgetBytes, "test fixture should exceed 2.5MB budget (actual=\(rawBytes))")
+
+            await dev1.eng.pull(gateway: dev1.gw, channels: dev1.ch, tasks: dev1.tk, memory: dev1.mem, rhythm: dev1.rh, documents: dev1.docs)
+            precondition(srv1.revision == 1 && !dev1.eng.hasPendingChanges && !dev1.eng.payloadBudgetExceeded)
+            if case .synced = dev1.eng.status {} else { fatalError("expected .synced after auto-trimming version history") }
+            let serverData = try JSONSerialization.data(withJSONObject: srv1.document)
+            precondition(serverData.count <= CloudSyncEngine.safePayloadBudgetBytes)
+            let serverPayload = try CloudSyncPayload.decodeAuthoritative(from: serverData)
+            precondition(serverPayload.documents.count == 8)
+            for serverDoc in serverPayload.documents {
+                precondition(serverDoc.content == expectedCurrentBodies[serverDoc.id], "current document content must stay 100% intact!")
+                precondition(serverDoc.previousVersions.count < 6, "old version snapshots should be auto-trimmed")
+            }
+
+            // Tier 2 P1-8: Even with zero `previousVersions`, >2.5 MB of current documents must NOT block basic data sync or stick in `.offline`.
+            let srv2 = FakeSyncServer()
+            let dev2 = makeDevice(server: srv2)
+            for idx in 0..<48 {
+                _ = dev2.docs.createManual(title: "超额文档\(idx)", kind: .note, content: String(repeating: "X", count: 56_000) + "-\(idx)")
+            }
+            dev2.tk.addTask(title: "预算超限时基础任务仍同步")
+            await dev2.eng.pull(gateway: dev2.gw, channels: dev2.ch, tasks: dev2.tk, memory: dev2.mem, rhythm: dev2.rh, documents: dev2.docs)
+            precondition(srv2.revision == 1, "basic data push must succeed even when documents exceed budget")
+            precondition(dev2.eng.payloadBudgetExceeded && dev2.eng.syncWarning != nil)
+            precondition(dev2.eng.status != .offline, "must provide clear readable status instead of sticking in .offline")
+            precondition(dev2.eng.statusSummary.contains("上限"))
+            let basicSnap = try CloudSyncPayload.decodeSnapshot(from: try JSONSerialization.data(withJSONObject: srv2.document))
+            precondition(!basicSnap.hasDocumentsField && basicSnap.payload.tasks.map(\.title) == ["预算超限时基础任务仍同步"])
+        }
+        print("PASS P1-7 & P1-8 DocumentSaveError.exceedsSizeLimit, auto-trim previousVersions & basic-data budget resilience")
+
+        // 13g. P2-6: Self-closing `<ultron_doc .../>` & final-mode (`isStreaming: false`) unclosed tag boundary safety.
+        do {
+            let selfClosing = "前文说明\n<ultron_doc title=\"A\"/>\n后续正文不能被吞掉"
+            for streaming in [true, false] {
+                let res = DocumentStreamSplitter.split(selfClosing, isStreaming: streaming)
+                precondition(res.hasAnyDocumentMarkup && res.completedDocs.isEmpty && res.streamingDoc == nil)
+                precondition(res.prose.contains("前文说明") && res.prose.contains("后续正文不能被吞掉"), "self-closing tag swallowed prose (streaming=\(streaming)): \(res.prose)")
+            }
+
+            let selfClosingThenValid = "<ultron_doc title=\"Empty\" />\n<ultron_doc title=\"a/b\" kind=\"note\">含斜杠标题的正文</ultron_doc>\n尾声"
+            let resMixed = DocumentStreamSplitter.split(selfClosingThenValid, isStreaming: false)
+            precondition(resMixed.completedDocs.count == 1 && resMixed.completedDocs[0].title == "a/b" && resMixed.completedDocs[0].content == "含斜杠标题的正文")
+            precondition(resMixed.prose == "尾声" && resMixed.streamingDoc == nil)
+
+            // Final mode (`isStreaming: false`): unclosed `<ultron_doc ...>` does NOT swallow following legitimate dialogue.
+            let malformedFinal = "先提醒一下：\n<ultron_doc title=\"未闭合文档\">\n后续合法对话内容必须完整保留。"
+            let finalRes = DocumentStreamSplitter.split(malformedFinal, isStreaming: false)
+            precondition(finalRes.completedDocs.isEmpty && finalRes.streamingDoc == nil)
+            precondition(finalRes.prose.contains("先提醒一下：") && finalRes.prose.contains("后续合法对话内容必须完整保留。"))
+
+            // Final mode: unclosed opening tag (`<ultron_doc title="半截`) does NOT swallow subsequent lines.
+            let malformedOpenFinal = "提示：<ultron_doc title=\"半截\n后面的合法回复"
+            let openFinalRes = DocumentStreamSplitter.split(malformedOpenFinal, isStreaming: false)
+            precondition(openFinalRes.completedDocs.isEmpty && openFinalRes.streamingDoc == nil)
+            precondition(openFinalRes.prose.contains("后面的合法回复"))
+
+            // Final mode: lone trailing `<` is preserved literally; streaming mode strips `\n<` and `</ultron_doc` + >8 spaces.
+            let trailingLT = "比较结果：\n<"
+            precondition(DocumentStreamSplitter.split(trailingLT, isStreaming: false).prose == trailingLT)
+            precondition(DocumentStreamSplitter.split(trailingLT, isStreaming: true).prose == "比较结果：")
+
+            let longSpacePartialClose = "<ultron_doc title=\"流式\">正文内容\n</ultron_doc                    "
+            let streamCloseRes = DocumentStreamSplitter.split(longSpacePartialClose, isStreaming: true)
+            precondition(streamCloseRes.streamingDoc?.content == "正文内容")
+
+            let loneNewlineLTInStream = "<ultron_doc title=\"流式\">第一行\n<"
+            precondition(DocumentStreamSplitter.split(loneNewlineLTInStream, isStreaming: true).streamingDoc?.content == "第一行")
+            let inlineLTInStream = "<ultron_doc title=\"流式\">if a <"
+            precondition(DocumentStreamSplitter.split(inlineLTInStream, isStreaming: true).streamingDoc?.content == "if a <")
+        }
+        print("PASS P2-6 XML self-closing tags, quoted slash attributes & final-mode vs streaming-mode boundary safety")
+    }
 }
 
 /// Minimal optimistic-concurrency VPS double for `/api/ultron-sync/state`.
@@ -1896,9 +2847,10 @@ final class FakeSyncServer {
     var offline = false
     var failNextPut = false
     var partialConflictBody = false
+    var expectedBearer: String? = "tok-sync"
 
     func handle(path: String, body: String, bearer: String) throws -> Data {
-        precondition(path == DirectMTLSChannel.cloudSyncStatePath && bearer == "tok-sync")
+        precondition(path == DirectMTLSChannel.cloudSyncStatePath && (expectedBearer == nil || bearer == expectedBearer))
         if offline { throw GateError.unavailable }
         if body.isEmpty {
             gets += 1

@@ -41,6 +41,10 @@ enum PreviewScene: String {
     case v200DuetDrawer = "v200-duet-drawer"
     case v200CloudMemory = "v200-cloud-memory"
     case v200DuetTasks = "v200-duet-tasks"
+    case v210DocChat = "v210-doc-chat"
+    case v210DocSheet = "v210-doc-sheet"
+    case v210ChannelHub = "v210-channel-hub"
+    case v210TasksBranchDoc = "v210-tasks-branch-doc"
 
     static var current: PreviewScene? {
         let args = ProcessInfo.processInfo.arguments
@@ -1128,6 +1132,286 @@ enum PreviewScene: String {
                     channelName: "搬家规划",
                     snippet: "晚上十点后就收尾休息，不再安排高强度事务。"
                 )
+            )
+        ]
+    }
+
+    // MARK: - v2.1.0 Living Documents Acceptance Fixtures (Strictly In-Memory)
+
+    static let v210MovingChecklistDocID = UUID(uuidString: "21000000-0000-4000-8000-000000000001")!
+    static let v210MovingQuoteDocID = UUID(uuidString: "21000000-0000-4000-8000-000000000002")!
+    static let v210UtilityHandoverDocID = UUID(uuidString: "21000000-0000-4000-8000-000000000003")!
+    static let v210FirstWeekBuyDocID = UUID(uuidString: "21000000-0000-4000-8000-000000000004")!
+    static let v210TokyoPackingDocID = UUID(uuidString: "21000000-0000-4000-8000-000000000005")!
+
+    static let v210MovingTaskID = UUID(uuidString: "21000000-0000-4000-8000-000000000101")!
+    static let v210ReviewTaskID = UUID(uuidString: "21000000-0000-4000-8000-000000000102")!
+    static let v210TokyoTaskID = UUID(uuidString: "21000000-0000-4000-8000-000000000103")!
+
+    private static let v210ChecklistV1Markdown = """
+    ## 本周五前
+    - [x] 确认搬家公司档期与大件拆装报价
+    - [x] 提前网购 15 个加厚纸箱与封箱胶带
+
+    ## 下周二晚
+    - [ ] 打包非日常衣物并按房间贴标
+
+    ## 搬家当天
+    - [ ] 水电燃气抄表拍照留底并结清尾款
+    """
+
+    private static let v210ChecklistV2Markdown = """
+    ## 本周五前
+    - [x] 确认搬家公司档期与大件拆装报价
+    - [x] 提前网购 15 个加厚纸箱与封箱胶带
+    - [ ] 预约新居保洁与物业搬入登记
+
+    ## 下周二晚
+    - [ ] 打包非日常衣物并按房间贴标
+
+    ## 搬家当天
+    - [ ] 水电燃气抄表拍照留底并结清尾款
+    """
+
+    static var sampleV210DocChatLines: [Line] {
+        let v1Doc = UltronDocument(
+            id: v210MovingChecklistDocID,
+            title: "搬家时间清单",
+            kind: .checklist,
+            content: v210ChecklistV1Markdown,
+            channelID: v15MovingChannelSessionID,
+            channelName: "搬家规划",
+            version: 1
+        )
+        let revisionPrompt = DocumentBlockParser.buildRevisionPrompt(
+            document: v1Doc,
+            instruction: "把周五前的物业搬入登记和保洁预约也补进清单"
+        )
+        return [
+            Line(
+                mine: true,
+                text: "下周准备搬家，东西不算多，帮我按时间节点整理一份可以逐项打勾的搬家时间清单。"
+            ),
+            Line(
+                mine: false,
+                text: """
+                搬家前的三个核心节点已经整理进可勾选清单，并同步关联到本周重点任务。随时点开逐项打勾，或在文档里直接提出修改。
+
+                <ultron_doc title="搬家时间清单" kind="checklist">
+                \(v210ChecklistV2Markdown)
+                </ultron_doc>
+                """
+            ),
+            Line(
+                mine: true,
+                text: revisionPrompt
+            ),
+            Line(
+                mine: false,
+                text: """
+                已将「预约新居保洁与物业搬入登记」补充到本周五前节点，搬家时间清单已原地更新至 v2。
+
+                <ultron_doc title="搬家时间清单" kind="checklist">
+                \(v210ChecklistV2Markdown)
+                </ultron_doc>
+                """
+            )
+        ]
+    }
+
+    static var sampleV210Tasks: [UltronTask] {
+        let now = Date()
+        return [
+            UltronTask(
+                id: v210ReviewTaskID,
+                title: "确认写入搬家比价与档期摘要",
+                note: "Hermes 已整理 3 家搬家团队报价与打包服务，确认后锁定周五上午档期",
+                status: .awaitingReview,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                sourceLinePreview: "优先推荐蓝犀牛精致搬家方案，预估预算 ¥1,680",
+                dueLabel: nil,
+                createdAt: now.addingTimeInterval(-25 * 60),
+                updatedAt: now.addingTimeInterval(-18 * 60),
+                isStarred: false
+            ),
+            UltronTask(
+                id: v210MovingTaskID,
+                title: "确认搬家公司档期与纸箱数量",
+                note: "优先锁定周五上午档期，并核对大件拆装费用",
+                status: .active,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                sourceLinePreview: "本周五前：确认搬家公司档期与纸箱数量",
+                dueLabel: "周五 18:00",
+                createdAt: now.addingTimeInterval(-90 * 60),
+                updatedAt: now.addingTimeInterval(-30 * 60),
+                isStarred: true
+            ),
+            UltronTask(
+                id: v210TokyoTaskID,
+                title: "核对下周东京出差轻装清单",
+                note: "带一件可折叠防风外套与高功率 C-to-C 线",
+                status: .active,
+                channelID: "demo-1",
+                channelName: "东京出差",
+                sourceLinePreview: "东京这周夜间降温，带一件可折叠防风外套即可",
+                dueLabel: "明天 12:00",
+                createdAt: now.addingTimeInterval(-3 * 3600),
+                updatedAt: now.addingTimeInterval(-65 * 60),
+                isStarred: false
+            ),
+            UltronTask(
+                title: "完成新居宽带迁移预约",
+                note: "已预约下周三下午上门装机",
+                status: .resolved,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                createdAt: now.addingTimeInterval(-18 * 3600),
+                updatedAt: now.addingTimeInterval(-4 * 3600),
+                resolvedAt: now.addingTimeInterval(-4 * 3600),
+                isStarred: false
+            ),
+            UltronTask(
+                title: "同步本周产品与设计评审结论",
+                note: nil,
+                status: .resolved,
+                channelID: primarySessionID,
+                channelName: "全部",
+                createdAt: now.addingTimeInterval(-22 * 3600),
+                updatedAt: now.addingTimeInterval(-6 * 3600),
+                resolvedAt: now.addingTimeInterval(-6 * 3600),
+                isStarred: false
+            ),
+            UltronTask(
+                title: "预订羽田往返接送与酒店入住",
+                note: nil,
+                status: .resolved,
+                channelID: "demo-1",
+                channelName: "东京出差",
+                createdAt: now.addingTimeInterval(-30 * 3600),
+                updatedAt: now.addingTimeInterval(-9 * 3600),
+                resolvedAt: now.addingTimeInterval(-9 * 3600),
+                isStarred: false
+            )
+        ]
+    }
+
+    static func sampleV210Documents(for chatLines: [Line] = []) -> [UltronDocument] {
+        let now = Date()
+        let sourceLine = chatLines.count > 1 ? chatLines[1] : nil
+        let checklistSourceMessageID = sourceLine.map {
+            UltronMessageMemo.stableMessageID(sessionID: v15MovingChannelSessionID, text: $0.text)
+        }
+
+        let v1Snapshot = DocumentVersionSnapshot(
+            version: 1,
+            title: "搬家时间清单",
+            content: v210ChecklistV1Markdown,
+            summary: "把周五前的物业搬入登记和保洁预约也补进清单",
+            createdAt: now.addingTimeInterval(-26 * 60)
+        )
+
+        return [
+            UltronDocument(
+                id: v210MovingChecklistDocID,
+                title: "搬家时间清单",
+                kind: .checklist,
+                content: v210ChecklistV2Markdown,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                sourceMessageID: checklistSourceMessageID,
+                linkedTaskID: v210MovingTaskID,
+                version: 2,
+                previousVersions: [v1Snapshot],
+                pinned: true,
+                createdAt: now.addingTimeInterval(-45 * 60),
+                updatedAt: now.addingTimeInterval(-8 * 60)
+            ),
+            UltronDocument(
+                id: v210MovingQuoteDocID,
+                title: "搬家公司比价摘要",
+                kind: .plan,
+                content: """
+                ## 推荐方案
+                - **首选**：蓝犀牛精致搬家（含 2 名师傅 + 15 个纸箱，预估 ¥1,680）
+                - **备选**：货拉拉中面包 + 自行打包（预估 ¥980，需自备缓冲膜）
+
+                ## 预约前确认项
+                1. 新旧小区货车地下车库限高（2.2m）
+                2. 电梯保护垫是否由物业提供
+                """,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                sourceMessageID: nil,
+                linkedTaskID: v210ReviewTaskID,
+                version: 1,
+                previousVersions: [],
+                pinned: false,
+                createdAt: now.addingTimeInterval(-3 * 3600),
+                updatedAt: now.addingTimeInterval(-28 * 60)
+            ),
+            UltronDocument(
+                id: v210UtilityHandoverDocID,
+                title: "水电燃气交接纪要",
+                kind: .note,
+                content: """
+                ## 退租现场核对
+                - 拍摄水表、电表、燃气表当日读数并同步发房东确认
+                - 核对押金原路退还日期与门禁卡归还数量
+
+                > 宽带已预约下周三下午迁移，旧光猫需一并带走。
+                """,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                sourceMessageID: nil,
+                linkedTaskID: nil,
+                version: 1,
+                previousVersions: [],
+                pinned: false,
+                createdAt: now.addingTimeInterval(-6 * 3600),
+                updatedAt: now.addingTimeInterval(-2 * 3600)
+            ),
+            UltronDocument(
+                id: v210FirstWeekBuyDocID,
+                title: "新居首周必需品",
+                kind: .checklist,
+                content: """
+                ## 入住当天到位
+                - [x] 客厅与卧室遮光帘尺寸复核
+                - [x] 路由器与千兆网线备齐
+                - [x] 厨房基础调味与垃圾袋补齐
+                """,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                sourceMessageID: nil,
+                linkedTaskID: nil,
+                version: 1,
+                previousVersions: [],
+                pinned: false,
+                createdAt: now.addingTimeInterval(-12 * 3600),
+                updatedAt: now.addingTimeInterval(-5 * 3600)
+            ),
+            UltronDocument(
+                id: v210TokyoPackingDocID,
+                title: "东京出差轻装清单",
+                kind: .checklist,
+                content: """
+                ## 随身与衣物
+                - [x] 护照、电子登机牌与 Suica 余额确认
+                - [ ] 可折叠防风外套（晚间降温备用）
+                - [ ] 65W 氮化镓充电头 + 高功率 C-to-C 线
+                - [ ] 商务名片与周三涩谷会议纸质备忘
+                """,
+                channelID: "demo-1",
+                channelName: "东京出差",
+                sourceMessageID: nil,
+                linkedTaskID: v210TokyoTaskID,
+                version: 1,
+                previousVersions: [],
+                pinned: false,
+                createdAt: now.addingTimeInterval(-4 * 3600),
+                updatedAt: now.addingTimeInterval(-50 * 60)
             )
         ]
     }

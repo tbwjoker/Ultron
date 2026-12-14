@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 @MainActor final class Gateway {
     /// Effective Authentik authorization origin: prefers valid `Site.current.root` (from Local.json),
@@ -33,6 +34,7 @@ import Foundation
     private var lastSocketActivity: ContinuousClock.Instant?
     private(set) var lastDiagnosticNote: String?
     private(set) var selected:String?
+    private(set) var accountIdentifier: String?
     private var running=false
     private var openings=[String:String]()
     #if SESSION_TEST
@@ -49,6 +51,7 @@ import Foundation
             credentialsPersistenceDirty = false
             memory = newValue
             selected = newValue?.lastSession
+            accountIdentifier = Self.deriveAccountIdentifier(accessToken: newValue?.access_token)
         }
     }
     var idleProbeThreshold: Duration = .seconds(20)
@@ -76,6 +79,61 @@ import Foundation
         }
     }
     var hasCredentials: Bool { memory != nil }
+
+    /// Derives a stable, PII-free 16-hex-character account identifier from a JWT access or ID token
+    /// (`sub`, falling back to `email` or `preferred_username`, hashed with SHA-256).
+    nonisolated static func deriveAccountIdentifier(accessToken: String?, idToken: String? = nil) -> String? {
+        guard let rawIdentity = extractJWTIdentityClaim(from: accessToken) ?? extractJWTIdentityClaim(from: idToken) else {
+            return nil
+        }
+        let digest = SHA256.hash(data: Data(rawIdentity.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private nonisolated static func extractJWTIdentityClaim(from rawToken: String?) -> String? {
+        guard let token = rawToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty,
+              token.utf8.count <= 65_536 else {
+            return nil
+        }
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts[0].isEmpty, !parts[1].isEmpty else {
+            return nil
+        }
+        guard let payloadData = decodeBase64URL(String(parts[1])),
+              let payload = (try? JSONSerialization.jsonObject(with: payloadData)) as? [String: Any] else {
+            return nil
+        }
+        if let sub = payload["sub"] as? String {
+            let trimmed = sub.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        } else if let num = payload["sub"] as? NSNumber,
+                  CFGetTypeID(num) != CFBooleanGetTypeID() {
+            let text = num.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { return text }
+        }
+        if let email = payload["email"] as? String {
+            let normalized = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normalized.isEmpty { return normalized }
+        }
+        if let username = payload["preferred_username"] as? String {
+            let normalized = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normalized.isEmpty { return normalized }
+        }
+        return nil
+    }
+
+    private nonisolated static func decodeBase64URL(_ input: String) -> Data? {
+        var base64 = input
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = base64.count % 4
+        if remainder == 1 { return nil }
+        if remainder > 0 {
+            base64 += String(repeating: "=", count: 4 - remainder)
+        }
+        return Data(base64Encoded: base64)
+    }
     private func resolvedDirectChannel() throws -> DirectMTLSChannel {
         let cfg = MTLSConfigStore.load()
         let hasIdentity = MTLSIdentityVault.hasIdentity()
@@ -141,6 +199,7 @@ import Foundation
         if let creds = Vault.read() {
             memory = creds
             selected = creds.lastSession
+            accountIdentifier = Self.deriveAccountIdentifier(accessToken: creds.access_token)
         }
         #endif
     }
@@ -164,11 +223,18 @@ import Foundation
         }
         return try await activeDirect.call(path, body: json, bearer: bearer ?? "")
     }
-    private func store(_ data:Data) throws {
+    private func store(_ data:Data, isLogin: Bool = false) throws {
         var v = try JSONDecoder().decode(Credentials.self,from:data)
         guard v.provider == "self-hosted", !v.access_token.isEmpty, !v.refresh_token.isEmpty else { throw GateError.invalid }
         v.lastSession=selected
         memory = v
+        let idToken = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["id_token"] as? String
+        let derivedAccountID = Self.deriveAccountIdentifier(accessToken: v.access_token, idToken: idToken)
+        if isLogin {
+            accountIdentifier = derivedAccountID
+        } else if let derivedAccountID {
+            accountIdentifier = derivedAccountID
+        }
         #if SESSION_TEST
         if fixtureHTTP == nil || fixtureVaultSave != nil {
             persistCredentials(v)
@@ -278,7 +344,7 @@ import Foundation
         credentialGeneration += 1
         refreshTask?.cancel()
         refreshTask = nil
-        try store(tokenData)
+        try store(tokenData, isLogin: true)
     }
     func login() async throws {
         do {
@@ -321,6 +387,7 @@ import Foundation
         openings.removeAll()
         selected=nil
         memory = nil
+        accountIdentifier = nil
         recordDiagnostic("auth.forget")
         // Drain queued background writes first so a stale write can never resurrect removed credentials.
         return Self.vaultQueue.sync { Vault.remove() }
@@ -506,7 +573,7 @@ import Foundation
                 guard self.credentialGeneration == gen, self.loginInFlightCount == 0 else {
                     throw GateError.cancelled
                 }
-                try self.store(data)
+                try self.store(data, isLogin: false)
                 guard let updated = self.memory else { throw GateError.invalid }
                 self.recordDiagnostic("auth.refresh.ok")
                 return updated.access_token

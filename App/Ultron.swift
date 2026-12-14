@@ -1,5 +1,6 @@
 import SwiftUI
 import Observation
+import CryptoKit
 #if os(iOS)
 import UIKit
 import SafariServices
@@ -87,6 +88,38 @@ private struct ReplyQuoteContext: Equatable {
 private struct InAppBrowserItem: Identifiable {
     let id = UUID()
     let url: URL
+}
+
+private struct PresentedDocumentItem: Identifiable, Equatable {
+    let id: UUID
+    var openRevisionBar: Bool = false
+    var sourceMessageID: String? = nil
+    var zoomSourceID: String? = nil
+}
+
+private struct DocumentRevisionContext: Equatable {
+    let token: UUID
+    let documentID: UUID
+    let title: String
+    let instruction: String
+    let baseFingerprint: String
+}
+
+private struct RejectedRevisionPayload: Equatable {
+    let token: UUID
+    let documentID: UUID
+    let instruction: String
+}
+
+private enum PendingSheetHandoff {
+    case editActiveChannel
+    case openLinkedTask(UUID)
+    case openDocument(UltronDocument)
+    case dispatchTaskToUltron(UltronTask)
+}
+
+private struct PresentedLinkedTaskItem: Identifiable, Equatable {
+    let id: UUID
 }
 
 private struct ScrollBottomMetrics: Equatable {
@@ -236,17 +269,61 @@ private final class VoiceEngineBox {
     }
 }
 
-/// Cached user-message parsing (`StructuredUserMessage.parse` + quoted reply split).
-private enum UltronMessageMemo {
+/// Cached user-message & assistant-document parsing (zero re-scan on scroll or timestamp drag).
+enum UltronMessageMemo {
+    struct ParsedRevisionRequest: Equatable, Sendable {
+        let title: String
+        let fromVersion: Int
+        let instruction: String
+    }
+
+    struct ParsedTaskDispatch: Equatable, Sendable {
+        let title: String
+    }
+
     struct ParsedUserPayload {
         let parsed: StructuredUserMessage
         let quote: String?
         let displayBody: String
+        let revisionRequest: ParsedRevisionRequest?
+        let taskDispatch: ParsedTaskDispatch?
+    }
+
+    struct ParsedAssistantPayload: Equatable, Sendable {
+        let split: DocumentStreamSplitter.SplitResult
+        let heuristicCandidate: DocumentStreamSplitter.ExtractedDocDraft?
     }
 
     private final class PayloadBox {
         let value: ParsedUserPayload
         init(_ value: ParsedUserPayload) { self.value = value }
+    }
+
+    private final class AssistantPayloadBox {
+        let value: ParsedAssistantPayload
+        init(_ value: ParsedAssistantPayload) { self.value = value }
+    }
+
+    private final class StreamingSlot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lineID: UUID?
+        private var text: String?
+        private var payload: ParsedAssistantPayload?
+
+        func get(lineID: UUID, text: String) -> ParsedAssistantPayload? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard self.lineID == lineID, self.text == text else { return nil }
+            return payload
+        }
+
+        func set(lineID: UUID, text: String, payload: ParsedAssistantPayload) {
+            lock.lock()
+            self.lineID = lineID
+            self.text = text
+            self.payload = payload
+            lock.unlock()
+        }
     }
 
     private static let cache: NSCache<NSString, PayloadBox> = {
@@ -256,6 +333,21 @@ private enum UltronMessageMemo {
         return c
     }()
 
+    private static let assistantCache: NSCache<NSString, AssistantPayloadBox> = {
+        let c = NSCache<NSString, AssistantPayloadBox>()
+        c.countLimit = 512
+        c.totalCostLimit = 2 << 20
+        return c
+    }()
+
+    private static let stableIDCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 1024
+        return c
+    }()
+
+    private static let streamingSlot = StreamingSlot()
+
     static func userPayload(
         for rawText: String,
         splitQuote: (String) -> (quote: String?, body: String)
@@ -264,15 +356,190 @@ private enum UltronMessageMemo {
         if let hit = cache.object(forKey: key) {
             return hit.value
         }
+
         let parsed = StructuredUserMessage.parse(rawText)
+        let revisionRequest = parseRevisionRequest(from: parsed.displayText)
+            ?? parseRevisionRequest(from: rawText)
+        if let req = revisionRequest {
+            let cleanSummary = "请求修订文档 · \(req.title)：\(req.instruction)"
+            let folded = StructuredUserMessage(
+                kind: .plain,
+                displayText: cleanSummary,
+                attachments: [],
+                summaryLabel: nil,
+                previewTitle: cleanSummary
+            )
+            let payload = ParsedUserPayload(
+                parsed: folded,
+                quote: nil,
+                displayBody: cleanSummary,
+                revisionRequest: req,
+                taskDispatch: nil
+            )
+            cache.setObject(PayloadBox(payload), forKey: key, cost: rawText.utf8.count)
+            return payload
+        }
+
         let split = splitQuote(parsed.displayText)
         let rawDisplayBody = split.body.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayBody = rawDisplayBody.isEmpty
             ? (parsed.attachments.first?.title ?? parsed.previewTitle)
             : rawDisplayBody
-        let payload = ParsedUserPayload(parsed: parsed, quote: split.quote, displayBody: displayBody)
+        let taskDispatch = parseTaskDispatch(from: displayBody)
+        let payload = ParsedUserPayload(
+            parsed: parsed,
+            quote: split.quote,
+            displayBody: displayBody,
+            revisionRequest: nil,
+            taskDispatch: taskDispatch
+        )
         cache.setObject(PayloadBox(payload), forKey: key, cost: rawText.utf8.count)
         return payload
+    }
+
+    static func assistantPayload(
+        for lineID: UUID,
+        text: String,
+        isStreaming: Bool
+    ) -> ParsedAssistantPayload {
+        if isStreaming {
+            if let hit = streamingSlot.get(lineID: lineID, text: text) {
+                return hit
+            }
+            let split: DocumentStreamSplitter.SplitResult
+            if text.utf8.contains(0x3C) {
+                split = DocumentStreamSplitter.split(text, isStreaming: true)
+            } else {
+                split = DocumentStreamSplitter.SplitResult(
+                    prose: text,
+                    completedDocs: [],
+                    streamingDoc: nil,
+                    hasAnyDocumentMarkup: false
+                )
+            }
+            let payload = ParsedAssistantPayload(split: split, heuristicCandidate: nil)
+            streamingSlot.set(lineID: lineID, text: text, payload: payload)
+            return payload
+        }
+
+        let key = "\(lineID.uuidString):\(text)" as NSString
+        if let hit = assistantCache.object(forKey: key) {
+            return hit.value
+        }
+        let split = DocumentStreamSplitter.split(text, isStreaming: false)
+        let candidate: DocumentStreamSplitter.ExtractedDocDraft? = split.hasAnyDocumentMarkup
+            ? nil
+            : DocumentStreamSplitter.detectHeuristicCandidate(in: text)
+        let payload = ParsedAssistantPayload(split: split, heuristicCandidate: candidate)
+        assistantCache.setObject(AssistantPayloadBox(payload), forKey: key, cost: text.utf8.count)
+        return payload
+    }
+
+    /// Deterministic message identity across session restores, snapshot cache reloads, and cross-device sync.
+    static func stableMessageID(sessionID: String?, text: String) -> String {
+        let trimmedSession = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let scope = trimmedSession.isEmpty ? "unbound" : trimmedSession
+        let cacheKey = "\(scope)\u{0}\(text)" as NSString
+        if let hit = stableIDCache.object(forKey: cacheKey) {
+            return hit as String
+        }
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = SHA256.hash(data: Data("\(scope)\u{0}\(normalized)".utf8))
+        let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        let result = "msg-\(hex)"
+        stableIDCache.setObject(result as NSString, forKey: cacheKey)
+        return result
+    }
+
+    struct HistoryIngestionInput: Sendable {
+        let id: UUID
+        let mine: Bool
+        let text: String
+    }
+
+    struct HistoryIngestionItem: Sendable {
+        let lineID: UUID
+        let stableID: String
+        let revisionRequestTitle: String?
+        let completedDocs: [DocumentStreamSplitter.ExtractedDocDraft]
+    }
+
+    static func extractHistoryDocuments(
+        lines: [HistoryIngestionInput],
+        sessionID: String?
+    ) -> [HistoryIngestionItem] {
+        var results: [HistoryIngestionItem] = []
+        for (idx, line) in lines.enumerated() where !line.mine {
+            guard line.text.utf8.contains(0x3C) else { continue }
+            let split = DocumentStreamSplitter.split(line.text, isStreaming: false)
+            guard !split.completedDocs.isEmpty else { continue }
+
+            var revisionTitle: String? = nil
+            if idx > 0 && lines[idx - 1].mine {
+                if let revReq = parseRevisionRequest(from: lines[idx - 1].text) {
+                    revisionTitle = revReq.title
+                }
+            }
+            let stableID = stableMessageID(sessionID: sessionID, text: line.text)
+            results.append(
+                HistoryIngestionItem(
+                    lineID: line.id,
+                    stableID: stableID,
+                    revisionRequestTitle: revisionTitle,
+                    completedDocs: split.completedDocs
+                )
+            )
+        }
+        return results
+    }
+
+    static func parseRevisionRequest(from raw: String) -> ParsedRevisionRequest? {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let leadPrefix = "请根据下面的修订指令更新文档「"
+        guard normalized.hasPrefix(leadPrefix) else { return nil }
+        let afterPrefix = normalized.dropFirst(leadPrefix.count)
+        guard let closeTitle = afterPrefix.firstIndex(of: "」") else { return nil }
+        let title = String(afterPrefix[..<closeTitle]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+
+        var fromVersion = 1
+        let afterTitle = afterPrefix[afterPrefix.index(after: closeTitle)...]
+        if let verRange = afterTitle.range(of: "当前 v") {
+            let digits = afterTitle[verRange.upperBound...].prefix { $0.isASCII && $0.isNumber }
+            if let parsedVer = Int(digits), parsedVer >= 1 {
+                fromVersion = parsedVer
+            }
+        }
+
+        let instruction: String
+        if let instHeader = normalized.range(of: "修订指令：") {
+            let afterInst = normalized[instHeader.upperBound...]
+            let endIdx = afterInst.range(of: "\n\n当前文档正文：")?.lowerBound
+                ?? afterInst.range(of: "\n当前文档正文：")?.lowerBound
+                ?? afterInst.endIndex
+            let extracted = String(afterInst[..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            instruction = extracted.isEmpty ? "请优化并完善这份文档" : extracted
+        } else {
+            instruction = "请优化并完善这份文档"
+        }
+
+        return ParsedRevisionRequest(title: title, fromVersion: fromVersion, instruction: instruction)
+    }
+
+    private static func parseTaskDispatch(from text: String) -> ParsedTaskDispatch? {
+        let prefix = "帮我一起推进这项任务：「"
+        guard text.hasPrefix(prefix) else { return nil }
+        let rest = text.dropFirst(prefix.count)
+        guard let close = rest.firstIndex(of: "」") else { return nil }
+        let title = String(rest[..<close]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        return ParsedTaskDispatch(title: title)
     }
 }
 
@@ -403,6 +670,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @Namespace private var headerGlassNS
     @Namespace private var dockGlassNS
     @Namespace private var dockSegmentNS
+    @Namespace private var documentZoomNS
+    @Namespace private var hubDocumentZoomNS
 
     // Primary tab & scroll-morphing bottom Liquid Glass Dock state
     @State private var selectedTab: MainTab
@@ -454,6 +723,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @StateObject private var contextBridge: LocalContextBridge
     @StateObject private var memoryStore: MemoryStore
     @StateObject private var taskStore: TaskStore
+    @StateObject private var documentStore: DocumentStore
     @StateObject private var lifeRhythm: LifeRhythmStore
     @State private var voiceEngineBox: VoiceEngineBox
     @State private var voiceCaptureState: VoiceCaptureEngine.CaptureState = .idle
@@ -525,6 +795,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     // Sheets, alerts & lightweight UX feedback
     @State private var settings = false
     @State private var settingsInitialDestination: SettingsView.InitialDestination = .root
+    @State private var presentedDocument: PresentedDocumentItem?
+    @State private var presentedHubDocument: PresentedDocumentItem?
+    @State private var revisingDocumentID: UUID?
+    @State private var revisingStatusText: String?
+    @State private var activeRevisionToken: UUID?
+    @State private var rejectedRevision: RejectedRevisionPayload?
+    @State private var showChannelHub = false
+    @State private var presentedLinkedTask: PresentedLinkedTaskItem?
+    @State private var pendingSheetHandoff: PendingSheetHandoff?
+    @State private var revisionDocIDByLineID: [UUID: UUID] = [:]
+    @State private var dismissedCandidateLineIDs: Set<UUID> = []
     @State private var inAppBrowserItem: InAppBrowserItem?
     @State private var confirmArchiveCurrent = false
     @State private var toastNotice: ToastNotice?
@@ -554,7 +835,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let inMemory = scene != nil
         let initialTab: MainTab = {
             switch scene {
-            case .v11TodayHealth, .v12TodayPanoramic, .v12TodayNoWatch, .v15DuetTasks, .v15CalmEmpty, .v200DuetTasks:
+            case .v11TodayHealth, .v12TodayPanoramic, .v12TodayNoWatch, .v15DuetTasks, .v15CalmEmpty, .v200DuetTasks, .v210TasksBranchDoc:
                 return .today
             case .v11MemoryTab, .v15DotChronicle, .v200CloudMemory:
                 return .memory
@@ -576,10 +857,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         _contextBridge = StateObject(wrappedValue: LocalContextBridge(inMemory: inMemory))
         _memoryStore = StateObject(wrappedValue: MemoryStore(inMemory: inMemory))
         _taskStore = StateObject(wrappedValue: TaskStore(inMemory: inMemory))
+        _documentStore = StateObject(wrappedValue: DocumentStore(inMemory: inMemory))
         _lifeRhythm = StateObject(wrappedValue: LifeRhythmStore(inMemory: inMemory))
         _voiceEngineBox = State(initialValue: VoiceEngineBox(inMemory: inMemory))
         _snapshotCache = StateObject(wrappedValue: SnapshotCache(inMemory: inMemory))
     }
+
+    private static let deletedDocMessageIDsKey = "app.zhaoxi.ultron.documents.deletedMessageIDs.v1"
 
     private var palette: UltronPalette { UltronPalette(scheme: theme) }
     private var configured: Bool {
@@ -1076,6 +1360,22 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }) { target in
                 channelEditorSheet(for: target)
             }
+            .sheet(item: $presentedDocument, onDismiss: {
+                flushPendingSheetHandoff()
+            }) { item in
+                documentSheetContent(for: item)
+            }
+            .sheet(isPresented: $showChannelHub, onDismiss: {
+                presentedHubDocument = nil
+                flushPendingSheetHandoff()
+            }) {
+                channelHubSheetContent
+            }
+            .sheet(item: $presentedLinkedTask, onDismiss: {
+                flushPendingSheetHandoff()
+            }) { item in
+                linkedTaskSheetContent(taskID: item.id)
+            }
             #if os(iOS)
             .sheet(item: $inAppBrowserItem) { item in
                 InAppSafariView(url: item.url)
@@ -1151,6 +1451,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
                     if let toastNotice {
                         toastPill(toastNotice)
+                            .padding(.horizontal, 16)
                             .padding(.top, (selectedTab == .chat && headerSubtitle != nil) ? 98 : 72)
                             .transition(toastTransition)
                             .zIndex(20)
@@ -1274,7 +1575,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             recordNightActiveAnchorIfNeeded(label: "夜间打开 Ultron")
             handlePendingIntentAction()
             if live {
-                Task { await gateway.ensureFreshTokenSilently() }
+                Task {
+                    await gateway.ensureFreshTokenSilently()
+                    if live {
+                        applyAccountNamespace(authenticated: true)
+                    }
+                }
                 Task { await performCloudSyncPullAndReconcile() }
             }
             if pendingSync && !isSending && !syncState.isSyncing {
@@ -1313,7 +1619,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     channels: channels,
                     tasks: taskStore,
                     memory: memoryStore,
-                    rhythm: lifeRhythm
+                    rhythm: lifeRhythm,
+                    documents: documentStore
                 )
             }
         }
@@ -1663,75 +1970,107 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         .accessibilityLabel("连接与设置")
     }
 
+    private var activeHubChannelID: String? {
+        if activeChannelProfile?.isPrimary == true {
+            return nil
+        }
+        return activeSessionID
+    }
+
+    private var activeHubDocumentCount: Int {
+        documentStore.count(forChannelID: activeHubChannelID)
+    }
+
     @ViewBuilder
     private var centerBrandEmblem: some View {
         if let custom = activeCustomChannelAppearance {
-            Button {
-                Haptics.tap()
-                if pendingChannel != nil {
-                    openEditPendingChannel()
-                } else {
-                    openEditCurrentChannel()
+            let docCount = activeHubDocumentCount
+            Menu {
+                Section(custom.name) {
+                    Button {
+                        openChannelHub()
+                    } label: {
+                        Label(
+                            docCount > 0 ? "频道中枢与文档（\(docCount)）" : "频道中枢与文档",
+                            systemImage: "square.grid.2x2"
+                        )
+                    }
+
+                    if live && activeSessionID != nil {
+                        Button {
+                            openEditCurrentChannel(focusInstructions: true)
+                        } label: {
+                            Label("频道说明与指令", systemImage: "text.alignleft")
+                        }
+                        .disabled(isSending)
+
+                        Button {
+                            openEditCurrentChannel(expandPicker: true)
+                        } label: {
+                            Label("自定义频道", systemImage: "slider.horizontal.3")
+                        }
+                        .disabled(isSending)
+
+                        Button {
+                            setCurrentAsPrimary()
+                        } label: {
+                            Label("设为主频道", systemImage: "star")
+                        }
+                        .disabled(isSending)
+
+                        Button {
+                            if isPreviewMode {
+                                showToast("对话已是最新状态")
+                            } else {
+                                restore()
+                            }
+                        } label: {
+                            Label("重新同步", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(isSending)
+                    } else if pendingChannel != nil {
+                        Button {
+                            openEditPendingChannel()
+                        } label: {
+                            Label("编辑频道", systemImage: "slider.horizontal.3")
+                        }
+                    }
+                }
+
+                if live && activeSessionID != nil {
+                    Section {
+                        Button(role: .destructive) {
+                            confirmArchiveCurrent = true
+                        } label: {
+                            Label("移入垃圾桶", systemImage: "archivebox")
+                        }
+                        .disabled(isSending)
+                    }
                 }
             } label: {
                 customChannelTopCapsule(custom)
             }
-            .buttonStyle(PressScaleStyle(scale: 0.95))
-            .contextMenu {
-                if live && activeSessionID != nil {
-                    Button {
-                        openEditCurrentChannel(focusInstructions: true)
-                    } label: {
-                        Label("频道说明与指令", systemImage: "text.alignleft")
-                    }
-                    .disabled(isSending)
-
-                    Button {
-                        openEditCurrentChannel(expandPicker: true)
-                    } label: {
-                        Label("自定义频道", systemImage: "slider.horizontal.3")
-                    }
-                    .disabled(isSending)
-
-                    Button {
-                        setCurrentAsPrimary()
-                    } label: {
-                        Label("设为主频道", systemImage: "star")
-                    }
-                    .disabled(isSending)
-
-                    Button {
-                        if isPreviewMode {
-                            showToast("对话已是最新状态")
-                        } else {
-                            restore()
-                        }
-                    } label: {
-                        Label("重新同步", systemImage: "arrow.clockwise")
-                    }
-                    .disabled(isSending)
-
-                    Button(role: .destructive) {
-                        confirmArchiveCurrent = true
-                    } label: {
-                        Label("移入垃圾桶", systemImage: "archivebox")
-                    }
-                    .disabled(isSending)
-                } else if pendingChannel != nil {
-                    Button {
-                        openEditPendingChannel()
-                    } label: {
-                        Label("编辑频道", systemImage: "slider.horizontal.3")
-                    }
-                }
-            }
+            #if os(macOS)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            #endif
             .ultronGlassID("top-center", in: headerGlassNS)
             .ultronGlassTransition(.matchedGeometry)
             .accessibilityLabel("当前频道：\(custom.name)")
-            .accessibilityHint("轻点编辑频道设置")
+            .accessibilityHint("轻点打开频道中枢、文档与频道设置")
         } else if live {
+            let docCount = activeHubDocumentCount
             Menu {
                 Section(centerMenuTitle) {
+                    Button {
+                        openChannelHub()
+                    } label: {
+                        Label(
+                            docCount > 0 ? "频道中枢与文档（\(docCount)）" : "频道中枢与文档",
+                            systemImage: "square.grid.2x2"
+                        )
+                    }
+
                     if activeSessionID != nil {
                         Button {
                             openEditCurrentChannel()
@@ -2047,7 +2386,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             action: onAction
                         )
                     },
-                    previewExpandPulseDetail: resolvedPreviewExpandPulseDetail
+                    previewExpandPulseDetail: resolvedPreviewExpandPulseDetail,
+                    documentStore: documentStore,
+                    onOpenDocument: { doc, zoomSourceID in
+                        openDocumentSheet(doc, zoomSourceID: zoomSourceID)
+                    },
+                    onTaskCompletedToast: { task in
+                        handleTaskCompletedWithUndo(task)
+                    },
+                    zoomNamespace: documentZoomNS
                 )
             case .memory:
                 MemoryHubView(
@@ -2130,13 +2477,19 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 .transition(.opacity)
                         }
 
-                        ForEach(lines) { line in
+                        ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
+                            let prevLine: Line? = index > 0 ? lines[index - 1] : nil
                             VStack(alignment: .leading, spacing: 14) {
                                 if newReplyDividerBeforeLineID == line.id {
                                     newReplyWavyDivider
                                         .transition(.opacity)
                                 }
-                                messageRow(line, lastLineID: lastLineID, lastUserLineID: lastUserLineID)
+                                messageRow(
+                                    line,
+                                    previousLine: prevLine,
+                                    lastLineID: lastLineID,
+                                    lastUserLineID: lastUserLineID
+                                )
                             }
                             .id(line.id)
                             .background(RowFrameObserver(lineID: line.id, registry: rowFrameRegistry))
@@ -2531,7 +2884,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     @ViewBuilder
-    private func messageRow(_ line: Line, lastLineID: UUID?, lastUserLineID: UUID?) -> some View {
+    private func messageRow(
+        _ line: Line,
+        previousLine: Line?,
+        lastLineID: UUID?,
+        lastUserLineID: UUID?
+    ) -> some View {
         let timestampText = Self.shortTimeFormatter.string(from: timestampForLine(line))
         let isLatestLine = (line.id == lastLineID)
 
@@ -2549,7 +2907,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 timestampText: timestampText,
                 reveal: timestampReveal,
                 palette: palette,
-                content: assistantMessageRow(line, isLatestLine: isLatestLine)
+                content: assistantMessageRow(line, previousLine: previousLine, isLatestLine: isLatestLine)
             )
         }
     }
@@ -2577,7 +2935,23 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             HStack {
                 Spacer(minLength: 48)
                 VStack(alignment: .leading, spacing: 4.5) {
-                    if parsed.kind == .morningBrief {
+                    if memo.revisionRequest != nil {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("协作文档修订")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(accentColor.opacity(0.90))
+                    } else if memo.taskDispatch != nil {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checklist")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("推进任务")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(accentColor.opacity(0.90))
+                    } else if parsed.kind == .morningBrief {
                         HStack(spacing: 4) {
                             Image(systemName: "sparkles")
                                 .font(.system(size: 10, weight: .semibold))
@@ -2783,9 +3157,54 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     @ViewBuilder
-    private func assistantMessageRow(_ line: Line, isLatestLine: Bool) -> some View {
+    private func assistantMessageRow(
+        _ line: Line,
+        previousLine: Line?,
+        isLatestLine: Bool
+    ) -> some View {
         let streamingThis = isSending && isLatestLine
         let hasSteps = !line.steps.isEmpty
+        let assistantMemo = UltronMessageMemo.assistantPayload(
+            for: line.id,
+            text: line.text,
+            isStreaming: streamingThis
+        )
+        let split = assistantMemo.split
+        let prevUserMemo: UltronMessageMemo.ParsedUserPayload? = (previousLine?.mine == true)
+            ? UltronMessageMemo.userPayload(for: previousLine!.text, splitQuote: Self.splitQuotedReply)
+            : nil
+        let revisionHeader = resolveRevisionThreadHeader(
+            for: line,
+            request: prevUserMemo?.revisionRequest,
+            isStreaming: streamingThis
+        )
+        let taskHeader = (revisionHeader == nil)
+            ? resolveTaskThreadHeader(request: prevUserMemo?.taskDispatch)
+            : nil
+
+        let ownedDocs: [UltronDocument] = streamingThis
+            ? []
+            : ownedDocumentsForAssistantLine(line, expectedCount: max(1, split.completedDocs.count))
+        let revisionDoc: UltronDocument? = (revisionHeader != nil && !streamingThis)
+            ? revisionHeader?.document
+            : nil
+        let chipDocs: [UltronDocument] = {
+            if !ownedDocs.isEmpty { return ownedDocs }
+            if let revisionDoc { return [revisionDoc] }
+            return []
+        }()
+        let linkedTasks = linkedTasksForDocuments(chipDocs)
+        let cleanProse = split.prose.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showBubbleContent = !cleanProse.isEmpty
+            || split.streamingDoc != nil
+            || !chipDocs.isEmpty
+        let showHeuristicBanner = isLatestLine
+            && !streamingThis
+            && !isSending
+            && !split.hasAnyDocumentMarkup
+            && chipDocs.isEmpty
+            && !dismissedCandidateLineIDs.contains(line.id)
+        let heuristicCandidate = showHeuristicBanner ? assistantMemo.heuristicCandidate : nil
         let showFollowUps = isLatestLine
             && !streamingThis
             && !isSending
@@ -2797,18 +3216,73 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let followUps: [FollowUpChip] = showFollowUps ? cachedFollowUpChips : []
 
         VStack(alignment: .leading, spacing: 10) {
+            if let rev = revisionHeader {
+                documentThreadHeader(
+                    title: rev.title,
+                    statusSuffix: rev.statusSuffix,
+                    isUpdating: streamingThis,
+                    onTap: {
+                        if let doc = rev.document {
+                            openDocumentSheet(doc)
+                        }
+                    }
+                )
+            } else if let taskHead = taskHeader {
+                taskThreadHeader(
+                    title: taskHead.title,
+                    isResolved: taskHead.task?.status == .resolved,
+                    onTap: {
+                        if let task = taskHead.task {
+                            openLinkedTask(task)
+                        } else {
+                            selectTab(.today)
+                        }
+                    }
+                )
+            }
+
             if hasSteps {
                 activityLineageCapsule(for: line, isActive: streamingThis)
             }
 
-            if !line.text.isEmpty {
-                AssistantBubbleContent(
-                    text: line.text,
-                    plain: streamingThis,
-                    palette: palette,
-                    showCopyFeedback: { showToast($0) }
-                )
-                .equatable()
+            if showBubbleContent {
+                VStack(alignment: .leading, spacing: 10) {
+                    if !cleanProse.isEmpty {
+                        AssistantBubbleContent(
+                            text: cleanProse,
+                            plain: streamingThis,
+                            palette: palette,
+                            showCopyFeedback: { showToast($0) }
+                        )
+                        .equatable()
+                    } else if !chipDocs.isEmpty && !streamingThis {
+                        Text("已为你整理为协作文档，轻点下方即可查阅与勾选。")
+                            .font(.subheadline)
+                            .foregroundStyle(palette.secondaryInk)
+                    }
+
+                    if streamingThis, let streamingDoc = split.streamingDoc {
+                        StreamingDocumentPillView(
+                            title: streamingDoc.title,
+                            kind: streamingDoc.kind,
+                            palette: palette
+                        )
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .leading)))
+                    }
+
+                    if !streamingThis && (!chipDocs.isEmpty || !linkedTasks.isEmpty) {
+                        FlowChipLayout(horizontalSpacing: 10, verticalSpacing: 6) {
+                            ForEach(linkedTasks) { task in
+                                inlineTaskLinkChip(task: task)
+                            }
+                            ForEach(chipDocs) { doc in
+                                InlineDocumentChipView(document: doc, palette: palette) {
+                                    openDocumentSheet(doc)
+                                }
+                            }
+                        }
+                    }
+                }
                 .foregroundStyle(palette.ink)
                 .padding(.horizontal, 15)
                 .padding(.vertical, 12)
@@ -2827,7 +3301,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 #endif
                 .contextMenu {
                     Button {
-                        MessageBody.copy(line.text)
+                        let copyable = formattedCopyText(for: line, split: split)
+                        MessageBody.copy(copyable)
                         showToast("消息已复制")
                     } label: {
                         Label("复制整条消息", systemImage: "doc.on.doc")
@@ -2840,6 +3315,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
 
                     Divider()
+
+                    Button {
+                        promoteOrOpenAssistantLineDocument(line, existingDoc: chipDocs.first)
+                    } label: {
+                        Label(
+                            chipDocs.first != nil ? "打开协作文档" : "收进协作文档",
+                            systemImage: chipDocs.first != nil ? "doc.text" : "doc.badge.plus"
+                        )
+                    }
 
                     Button {
                         condenseAssistantReply(line, isLatest: isLatestLine)
@@ -2863,6 +3347,39 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .padding(.trailing, 12)
             }
 
+            if !streamingThis && !ownedDocs.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(ownedDocs) { doc in
+                        let zoomID = "chat-\(line.id.uuidString)-\(doc.id.uuidString)"
+                        InlineDocumentPreviewCard(
+                            document: doc,
+                            palette: palette,
+                            showBranchLine: false
+                        ) {
+                            openDocumentSheet(doc, zoomSourceID: zoomID)
+                        }
+                        .ultronZoomSource(id: zoomID, in: documentZoomNS)
+                    }
+                }
+                .padding(.trailing, 12)
+            }
+
+            if let candidate = heuristicCandidate {
+                DocumentCandidateBannerView(
+                    title: candidate.title,
+                    kind: candidate.kind,
+                    palette: palette
+                ) {
+                    promoteAssistantLineToDocument(line, draft: candidate, openImmediately: true)
+                }
+                .padding(.trailing, 12)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .opacity.combined(with: .offset(y: 4))
+                )
+            }
+
             if !followUps.isEmpty {
                 followUpChipsRow(followUps, sourceLine: line)
                     .padding(.top, 1)
@@ -2875,6 +3392,118 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: showFollowUps)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: heuristicCandidate != nil)
+    }
+
+    private func inlineTaskLinkChip(task: UltronTask) -> some View {
+        let linkBlue = palette.isDark
+            ? Color(red: 0.45, green: 0.69, blue: 0.96)
+            : Color(red: 0.16, green: 0.44, blue: 0.78)
+        let isResolved = (task.status == .resolved)
+
+        return Button {
+            openLinkedTask(task)
+        } label: {
+            HStack(spacing: 4.5) {
+                Image(systemName: isResolved ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(isResolved ? Color.jade : linkBlue)
+
+                Text(verbatim: task.trimmedTitle)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(linkBlue)
+                    .underline(true, color: linkBlue.opacity(0.55))
+                    .lineLimit(1)
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.97))
+        .accessibilityLabel(isResolved ? "已完成任务：\(task.trimmedTitle)" : "关联任务：\(task.trimmedTitle)")
+    }
+
+    private func documentThreadHeader(
+        title: String,
+        statusSuffix: String?,
+        isUpdating: Bool,
+        onTap: @escaping () -> Void
+    ) -> some View {
+        let linkBlue = palette.isDark
+            ? Color(red: 0.47, green: 0.70, blue: 0.95)
+            : Color(red: 0.18, green: 0.45, blue: 0.76)
+
+        return Button(action: onTap) {
+            HStack(alignment: .bottom, spacing: 6) {
+                ThreadElbowConnector()
+                    .stroke(
+                        palette.tertiaryInk.opacity(palette.isDark ? 0.48 : 0.38),
+                        style: StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round)
+                    )
+                    .frame(width: 14, height: 16)
+                    .offset(y: 4)
+
+                HStack(spacing: 5) {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(linkBlue)
+
+                    Text(verbatim: title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(linkBlue)
+                        .lineLimit(1)
+
+                    if let statusSuffix, !statusSuffix.isEmpty {
+                        Text(verbatim: "· \(statusSuffix)")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(isUpdating ? Color.vermilion : palette.secondaryInk)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.bottom, 1)
+            }
+            .padding(.leading, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.97))
+        .accessibilityLabel("文档线程：\(title)\(statusSuffix.map { "，\($0)" } ?? "")")
+    }
+
+    private func taskThreadHeader(
+        title: String,
+        isResolved: Bool,
+        onTap: @escaping () -> Void
+    ) -> some View {
+        let linkBlue = palette.isDark
+            ? Color(red: 0.47, green: 0.70, blue: 0.95)
+            : Color(red: 0.18, green: 0.45, blue: 0.76)
+
+        return Button(action: onTap) {
+            HStack(alignment: .bottom, spacing: 6) {
+                ThreadElbowConnector()
+                    .stroke(
+                        palette.tertiaryInk.opacity(palette.isDark ? 0.48 : 0.38),
+                        style: StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round)
+                    )
+                    .frame(width: 14, height: 16)
+                    .offset(y: 4)
+
+                HStack(spacing: 5) {
+                    Image(systemName: isResolved ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(isResolved ? Color.jade : linkBlue)
+
+                    Text(verbatim: title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(linkBlue)
+                        .lineLimit(1)
+                }
+                .padding(.bottom, 1)
+            }
+            .padding(.leading, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.97))
+        .accessibilityLabel("任务线程：\(title)")
     }
 
     private func followUpChipsRow(_ chips: [FollowUpChip], sourceLine: Line?) -> some View {
@@ -5473,7 +6102,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             Text(verbatim: notice.text)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(palette.ink)
-                .lineLimit(1)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
 
             if let actionTitle = notice.actionTitle {
                 Rectangle()
@@ -5527,8 +6158,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
-    private func refreshCachedFollowUpSuggestions() {
-        guard !isSending,
+    private func refreshCachedFollowUpSuggestions(allowWhileSending: Bool = false) {
+        guard (allowWhileSending || !isSending),
               let last = lines.last,
               !last.mine,
               !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -5536,9 +6167,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             cachedFollowUpChips = []
             return
         }
+        let split = UltronMessageMemo.assistantPayload(
+            for: last.id,
+            text: last.text,
+            isStreaming: false
+        ).split
+        let suggestionSource = split.prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? last.text
+            : split.prose
         cachedFollowUpLineID = last.id
         cachedFollowUpChips = FollowUpEngine.suggestions(
-            for: last.text,
+            for: suggestionSource,
             channelName: currentTitle,
             hasTodaySchedule: hasTodayScheduleContext
         )
@@ -5547,7 +6186,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func focusChatComposerDeferred() {
         Task { @MainActor in
             await Task.yield()
-            guard selectedTab == .chat, !showHistory, !settings, channelEditorTarget == nil else { return }
+            guard selectedTab == .chat,
+                  !showHistory,
+                  !settings,
+                  channelEditorTarget == nil,
+                  presentedDocument == nil,
+                  !showChannelHub,
+                  presentedLinkedTask == nil else { return }
             typing = true
         }
     }
@@ -5598,10 +6243,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func beginReplyQuote(for line: Line) {
         let cleanedSource: String
         if line.mine {
-            let parsed = StructuredUserMessage.parse(line.text)
-            cleanedSource = Self.splitQuotedReply(from: parsed.displayText).body
+            let memo = UltronMessageMemo.userPayload(for: line.text, splitQuote: Self.splitQuotedReply)
+            cleanedSource = memo.displayBody
         } else {
-            cleanedSource = line.text
+            let split = UltronMessageMemo.assistantPayload(
+                for: line.id,
+                text: line.text,
+                isStreaming: false
+            ).split
+            cleanedSource = split.prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? line.text
+                : split.prose
         }
         let collapsed = cleanedSource
             .replacingOccurrences(of: "```", with: "")
@@ -5743,17 +6395,23 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         #endif
 
         live = gateway.hasCredentials
-        cloudSync.configureNamespace(resolvedCloudSyncNamespace(authenticated: live))
+        applyAccountNamespace(authenticated: live)
         cloudSync.attach(
             gateway: gateway,
             channels: channels,
             tasks: taskStore,
             memory: memoryStore,
-            rhythm: lifeRhythm
+            rhythm: lifeRhythm,
+            documents: documentStore
         )
 
         if live {
-            Task { await gateway.ensureFreshTokenSilently() }
+            Task {
+                await gateway.ensureFreshTokenSilently()
+                if live {
+                    applyAccountNamespace(authenticated: true)
+                }
+            }
             Task { await performCloudSyncPullAndReconcile() }
             // 0ms instant hydration of cached history list
             let cachedHistory = snapshotCache.loadConversations()
@@ -5807,7 +6465,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 channels: channels,
                 tasks: taskStore,
                 memory: memoryStore,
-                rhythm: lifeRhythm
+                rhythm: lifeRhythm,
+                documents: documentStore
             )
             await performCloudSyncPullAndReconcile()
             if case .synced = cloudSync.status, !cloudSync.hasPendingChanges {
@@ -5830,7 +6489,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             return host
         }()
         guard !hostPart.isEmpty else { return "" }
-        return isAuthenticated ? "\(hostPart)#auth" : hostPart
+        guard isAuthenticated else { return hostPart }
+        if let accountID = gateway.accountIdentifier, !accountID.isEmpty {
+            return "\(hostPart)#\(accountID)"
+        }
+        return "\(hostPart)#signed-in"
+    }
+
+    private func applyAccountNamespace(authenticated: Bool) {
+        let ns = resolvedCloudSyncNamespace(authenticated: authenticated)
+        documentStore.switchNamespace(ns)
+        cloudSync.configureNamespace(ns)
     }
 
     private func performCloudSyncPullAndReconcile() async {
@@ -5840,7 +6509,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             channels: channels,
             tasks: taskStore,
             memory: memoryStore,
-            rhythm: lifeRhythm
+            rhythm: lifeRhythm,
+            documents: documentStore
         )
         // If this device launched into empty「全部」and the VPS already has a bound primary channel, load it smoothly.
         let archivedIDs = Set(trashHistory.map(\.id))
@@ -5868,9 +6538,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         directLatencyMs = nil
         transportConfigRevision += 1
         gateway.reloadTransport()
-        cloudSync.configureNamespace(resolvedCloudSyncNamespace(authenticated: live))
+        applyAccountNamespace(authenticated: live)
         if live && phase == .active {
-            Task { await gateway.ensureFreshTokenSilently() }
+            Task {
+                await gateway.ensureFreshTokenSilently()
+                if live {
+                    applyAccountNamespace(authenticated: true)
+                }
+            }
         }
     }
 
@@ -5923,6 +6598,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         backfillLineTimestamps()
         refreshCachedFollowUpSuggestions()
+        scheduleDocumentIngestion(for: cachedLines, sessionID: sessionID, channelName: currentTitle)
     }
 
     private func mergeSyncedLines(existing: [Line], incoming: [Line]) -> [Line] {
@@ -5977,6 +6653,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             )
             memoryStore.seedPreview([])
             taskStore.seedPreview([])
+            documentStore.seedPreviewDocuments([])
             lifeRhythm.seedPreview(schedule: SleepSchedule(), signals: [], focusName: nil)
             voiceEngine.seedPreview(listening: false, transcript: "", audioLevel: 0, elapsedSeconds: 0)
             voiceCaptureState = .idle
@@ -6008,6 +6685,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             activeReplyQuote = nil
             queuedPrompts = []
             toastNotice = nil
+            presentedDocument = nil
+            presentedHubDocument = nil
+            clearActiveRevision()
+            rejectedRevision = nil
+            showChannelHub = false
+            presentedLinkedTask = nil
+            pendingSheetHandoff = nil
+            revisionDocIDByLineID = [:]
+            dismissedCandidateLineIDs = []
             expandedLineageLineIDs = []
             expandedContextLineIDs = []
             newReplyDividerBeforeLineID = nil
@@ -6527,6 +7213,89 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 lines = []
                 currentTitle = nil
                 syncState = .idle
+            case .v210DocChat:
+                let chatLines = PreviewScene.sampleV210DocChatLines
+                selectedTab = .chat
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV15History
+                trashHistory = PreviewScene.sampleTrash
+                channels.seedPreview(PreviewScene.sampleV15Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV210Tasks)
+                documentStore.seedPreviewDocuments(PreviewScene.sampleV210Documents(for: chatLines))
+                cloudSync.seedPreview(status: .synced(Date()), revision: 5)
+                previewSessionID = PreviewScene.v15MovingChannelSessionID
+                lines = chatLines
+                if let lastReply = chatLines.last(where: { !$0.mine }) {
+                    revisionDocIDByLineID[lastReply.id] = PreviewScene.v210MovingChecklistDocID
+                }
+                currentTitle = "搬家规划"
+                currentSessionDate = Date()
+                syncState = .idle
+            case .v210DocSheet:
+                let chatLines = PreviewScene.sampleV210DocChatLines
+                selectedTab = .chat
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV15History
+                trashHistory = PreviewScene.sampleTrash
+                channels.seedPreview(PreviewScene.sampleV15Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV210Tasks)
+                documentStore.seedPreviewDocuments(PreviewScene.sampleV210Documents(for: chatLines))
+                cloudSync.seedPreview(status: .synced(Date()), revision: 5)
+                previewSessionID = PreviewScene.v15MovingChannelSessionID
+                lines = chatLines
+                currentTitle = "搬家规划"
+                currentSessionDate = Date()
+                syncState = .idle
+                presentedDocument = PresentedDocumentItem(
+                    id: PreviewScene.v210MovingChecklistDocID,
+                    openRevisionBar: true
+                )
+            case .v210ChannelHub:
+                let chatLines = PreviewScene.sampleV210DocChatLines
+                selectedTab = .chat
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV15History
+                trashHistory = PreviewScene.sampleTrash
+                channels.seedPreview(PreviewScene.sampleV15Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV210Tasks)
+                documentStore.seedPreviewDocuments(PreviewScene.sampleV210Documents(for: chatLines))
+                cloudSync.seedPreview(status: .synced(Date()), revision: 5)
+                previewSessionID = PreviewScene.v15MovingChannelSessionID
+                lines = chatLines
+                currentTitle = "搬家规划"
+                currentSessionDate = Date()
+                syncState = .idle
+                showChannelHub = true
+            case .v210TasksBranchDoc:
+                let chatLines = PreviewScene.sampleV210DocChatLines
+                selectedTab = .today
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV15History
+                channels.seedPreview(PreviewScene.sampleV15Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV210Tasks)
+                documentStore.seedPreviewDocuments(PreviewScene.sampleV210Documents(for: chatLines))
+                cloudSync.seedPreview(status: .synced(Date()), revision: 5)
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    health: .authorized,
+                    notification: .authorized,
+                    contacts: .authorized,
+                    location: .authorized,
+                    snapshot: PreviewScene.sampleV15TodayPulseSnapshot
+                )
+                lifeRhythm.seedPreview(
+                    schedule: PreviewScene.sampleSleepSchedule,
+                    signals: PreviewScene.samplePanoramicLifeSignals,
+                    focusName: "深度工作"
+                )
+                lines = []
+                currentTitle = nil
+                syncState = .idle
             }
             backfillLineTimestamps()
             refreshCachedFollowUpSuggestions()
@@ -6797,21 +7566,29 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         sendInChannel(targetID: activeSessionID ?? channels.primaryProfile()?.id, prompt: prompt, titleHint: titleHint, fromVoice: fromVoice)
     }
 
+    @discardableResult
     private func sendInChannel(
         targetID explicitTargetID: String?,
         prompt: String,
         titleHint: String,
-        fromVoice: Bool = false
-    ) {
+        fromVoice: Bool = false,
+        switchToChatTab: Bool = true,
+        revisionContext: DocumentRevisionContext? = nil
+    ) -> Bool {
         if historyLoading && historyIsSilent {
             cancelSilentHistoryPrewarm()
         }
-        guard !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else { return }
+        guard !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else {
+            if let revisionContext {
+                clearRevisionIfMatching(token: revisionContext.token)
+            }
+            return false
+        }
         UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
             attachLocalSchedule = false
             attachPersonalMemory = false
         }
-        if selectedTab != .chat {
+        if switchToChatTab && selectedTab != .chat {
             selectTab(.chat)
         }
 
@@ -6819,7 +7596,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if isPreviewMode {
             let resolvedPreviewID = explicitTargetID ?? previewSessionID ?? PreviewScene.primarySessionID
             if previewSessionID != resolvedPreviewID {
+                let previousDraftKey = currentDraftKey
+                saveCurrentDraft(for: previousDraftKey)
                 previewSessionID = resolvedPreviewID
+                restoreDraft(for: "session:\(resolvedPreviewID)")
                 if let profile = channels.profile(for: resolvedPreviewID), !profile.trimmedName.isEmpty {
                     currentTitle = profile.trimmedName
                 } else if let match = history.first(where: { $0.id == resolvedPreviewID }) {
@@ -6834,14 +7614,24 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         : PreviewScene.sampleLongLines
                 }
             }
-            send(overrideText: prompt, attachContextChips: false, titleHint: titleHint, fromVoice: fromVoice)
-            return
+            return send(
+                overrideText: prompt,
+                attachContextChips: false,
+                titleHint: titleHint,
+                fromVoice: fromVoice,
+                revisionContext: revisionContext
+            )
         }
         #endif
 
         if !live {
-            send(overrideText: prompt, attachContextChips: false, titleHint: titleHint, fromVoice: fromVoice)
-            return
+            return send(
+                overrideText: prompt,
+                attachContextChips: false,
+                titleHint: titleHint,
+                fromVoice: fromVoice,
+                revisionContext: revisionContext
+            )
         }
 
         // Route into specified channel, current active channel, or Primary Channel (avoiding scattered one-off sessions)
@@ -6850,14 +7640,24 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             if pendingChannel == nil && activeSessionID == nil && channels.primaryProfile() == nil {
                 isComposingInUnboundPrimaryChannel = true
             }
-            send(overrideText: prompt, attachContextChips: false, titleHint: titleHint, fromVoice: fromVoice)
-            return
+            return send(
+                overrideText: prompt,
+                attachContextChips: false,
+                titleHint: titleHint,
+                fromVoice: fromVoice,
+                revisionContext: revisionContext
+            )
         }
 
         if gateway.selected == targetID && pendingRestoreSessionID == nil && !syncState.isSilentSyncing && !requiresExplicitSyncBeforeSend {
             isComposingInUnboundPrimaryChannel = false
-            send(overrideText: prompt, attachContextChips: false, titleHint: nil, fromVoice: fromVoice)
-            return
+            return send(
+                overrideText: prompt,
+                attachContextChips: false,
+                titleHint: nil,
+                fromVoice: fromVoice,
+                revisionContext: revisionContext
+            )
         }
 
         cancelSilentHistoryPrewarm()
@@ -6868,17 +7668,21 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
         isComposingInUnboundPrimaryChannel = false
         let previousActiveID = activeSessionID
+        let previousDraftKey = currentDraftKey
+        if previousActiveID != targetID {
+            saveCurrentDraft(for: previousDraftKey)
+        }
         pendingRestoreSessionID = targetID
         switchingToSessionID = targetID
         syncTaskSessionID = targetID
 
         if previousActiveID != targetID {
-            saveCurrentDraft()
             let hotCachedLines = snapshotCache.isHot(targetID) ? snapshotCache.loadLines(for: targetID) : nil
             UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                 pendingChannel = nil
                 lines = (hotCachedLines?.isEmpty == false) ? (hotCachedLines ?? []) : []
                 confirmedEmpty = false
+                restoreDraft(for: "session:\(targetID)")
                 if let profile = channels.profile(for: targetID), !profile.trimmedName.isEmpty {
                     currentTitle = profile.trimmedName
                 } else if let matched = history.first(where: { $0.id == targetID }) {
@@ -6911,7 +7715,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let predecessor = cleanupHistoryTask
 
         syncTask = Task {
+            var handedOffRevisionToSend = false
             defer {
+                if let revisionContext, !handedOffRevisionToSend {
+                    clearRevisionIfMatching(token: revisionContext.token)
+                }
                 if gen == syncGeneration {
                     if syncTaskSessionID == targetID {
                         syncTask = nil
@@ -6920,27 +7728,52 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     switchingToSessionID = nil
                 }
             }
-            guard !Task.isCancelled && gen == syncGeneration else { return }
+            guard !Task.isCancelled && gen == syncGeneration else {
+                if let revisionContext {
+                    restoreRejectedRevision(revisionContext, toastMessage: nil)
+                }
+                return
+            }
             if let predecessor {
                 await predecessor.value
                 if cleanupHistoryTask == predecessor {
                     cleanupHistoryTask = nil
                 }
             }
-            guard !Task.isCancelled && gen == syncGeneration else { return }
+            guard !Task.isCancelled && gen == syncGeneration else {
+                if let revisionContext {
+                    restoreRejectedRevision(revisionContext, toastMessage: nil)
+                }
+                return
+            }
             if lines.isEmpty {
                 let asyncCached = await snapshotCache.loadLinesAsync(for: targetID)
-                guard !Task.isCancelled && gen == syncGeneration else { return }
+                guard !Task.isCancelled && gen == syncGeneration else {
+                    if let revisionContext {
+                        restoreRejectedRevision(revisionContext, toastMessage: nil)
+                    }
+                    return
+                }
                 if let asyncCached, !asyncCached.isEmpty {
                     lines = asyncCached
                     backfillLineTimestamps()
                     syncState = .syncing(silent: true)
                 }
             }
-            guard !Task.isCancelled && gen == syncGeneration else { return }
+            guard !Task.isCancelled && gen == syncGeneration else {
+                if let revisionContext {
+                    restoreRejectedRevision(revisionContext, toastMessage: nil)
+                }
+                return
+            }
             do {
                 let resumed = try await gateway.resume(targetID)
-                guard !Task.isCancelled && gen == syncGeneration else { return }
+                guard !Task.isCancelled && gen == syncGeneration else {
+                    if let revisionContext {
+                        restoreRejectedRevision(revisionContext, toastMessage: nil)
+                    }
+                    return
+                }
                 guard resumed.stored == targetID && gateway.selected == targetID else {
                     throw GateError.invalid
                 }
@@ -6960,10 +7793,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
                 backfillLineTimestamps()
                 refreshCachedFollowUpSuggestions()
+                scheduleDocumentIngestion(for: merged, sessionID: resumed.stored, channelName: currentTitle)
                 needsSync = resumed.running
                 if resumed.running {
                     syncState = .serverRunning
-                    showToast("主频道仍在生成回复，稍后再试")
+                    if let revisionContext {
+                        restoreRejectedRevision(revisionContext, toastMessage: "目标频道仍在生成回复，已保留修订指令")
+                    } else {
+                        showToast("主频道仍在生成回复，稍后再试")
+                    }
                     scheduleSync(1)
                 } else {
                     if syncTaskSessionID == targetID {
@@ -6971,24 +7809,56 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         syncTaskSessionID = nil
                     }
                     syncState = .idle
-                    send(overrideText: prompt, attachContextChips: false, titleHint: nil, fromVoice: fromVoice)
+                    let accepted = send(
+                        overrideText: prompt,
+                        attachContextChips: false,
+                        titleHint: nil,
+                        fromVoice: fromVoice,
+                        revisionContext: revisionContext
+                    )
+                    if accepted {
+                        handedOffRevisionToSend = true
+                    } else if let revisionContext {
+                        restoreRejectedRevision(revisionContext, toastMessage: "当前无法发起修订，已保留指令")
+                    }
                 }
             } catch is CancellationError {
+                if let revisionContext {
+                    restoreRejectedRevision(revisionContext, toastMessage: nil)
+                }
                 return
             } catch GateError.denied {
                 guard gen == syncGeneration else { return }
                 syncState = .failed(.authExpired)
+                if let revisionContext {
+                    restoreRejectedRevision(revisionContext, toastMessage: "登录已过期，已保留修订指令")
+                }
             } catch GateError.mtlsNotConfigured {
                 guard gen == syncGeneration else { return }
                 syncState = .failed(.mtlsNotConfigured)
+                if let revisionContext {
+                    restoreRejectedRevision(revisionContext, toastMessage: "连接配置未就绪，已保留修订指令")
+                }
             } catch GateError.invalid {
                 guard gen == syncGeneration else { return }
                 syncState = .failed(.invalidResponse)
+                if let revisionContext {
+                    restoreRejectedRevision(revisionContext, toastMessage: "服务返回异常，已保留修订指令")
+                }
             } catch {
-                guard !Task.isCancelled && gen == syncGeneration else { return }
+                guard !Task.isCancelled && gen == syncGeneration else {
+                    if let revisionContext {
+                        restoreRejectedRevision(revisionContext, toastMessage: nil)
+                    }
+                    return
+                }
                 syncState = .failed(.network("请求未能发出"))
+                if let revisionContext {
+                    restoreRejectedRevision(revisionContext, toastMessage: "切换频道失败，已保留修订指令")
+                }
             }
         }
+        return true
     }
 
     // MARK: - v1.5.0 Task Entry, Dispatch, Session Jump, Follow-Up, Tone & Memory Reflection
@@ -7714,6 +8584,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         sessionToneOverride = nil
         pendingMemoryCandidate = nil
         pendingMemoryCandidateSourceSnippet = nil
+        revisionDocIDByLineID.removeAll()
+        dismissedCandidateLineIDs.removeAll()
         cancelPendingHoldToTalk()
 
         #if DEBUG
@@ -7854,6 +8726,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         draftUsedVoiceCapture = false
         sessionToneOverride = nil
         pendingMemoryCandidateSourceSnippet = nil
+        revisionDocIDByLineID.removeAll()
+        dismissedCandidateLineIDs.removeAll()
         cancelPendingHoldToTalk()
 
         #if DEBUG
@@ -7946,6 +8820,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         sessionToneOverride = nil
         pendingMemoryCandidate = nil
         pendingMemoryCandidateSourceSnippet = nil
+        revisionDocIDByLineID.removeAll()
+        dismissedCandidateLineIDs.removeAll()
         cancelPendingHoldToTalk()
         if isVoiceActive {
             cancelVoiceCapture()
@@ -8064,6 +8940,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         sessionToneOverride = nil
         pendingMemoryCandidate = nil
         pendingMemoryCandidateSourceSnippet = nil
+        revisionDocIDByLineID.removeAll()
+        dismissedCandidateLineIDs.removeAll()
         cancelPendingHoldToTalk()
         if isVoiceActive {
             cancelVoiceCapture()
@@ -8243,15 +9121,28 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
+    @discardableResult
     private func send(
         overrideText: String? = nil,
         attachContextChips: Bool = true,
         titleHint: String? = nil,
-        fromVoice: Bool = false
-    ) {
+        fromVoice: Bool = false,
+        revisionContext: DocumentRevisionContext? = nil
+    ) -> Bool {
+        let preservesDraft = (revisionContext != nil)
         let raw = (overrideText ?? trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty && !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else { return }
-        if requiresExplicitSyncBeforeSend { return }
+        guard !raw.isEmpty && !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else {
+            if let revisionContext {
+                clearRevisionIfMatching(token: revisionContext.token)
+            }
+            return false
+        }
+        if requiresExplicitSyncBeforeSend {
+            if let revisionContext {
+                clearRevisionIfMatching(token: revisionContext.token)
+            }
+            return false
+        }
 
         replySpeaker.stop()
 
@@ -8272,11 +9163,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 rhythm: lifeRhythm
             )
             sendInPrimaryOrActiveChannel(prompt: unloadPrompt, titleHint: "晚间卸载", fromVoice: wasVoiceUnload)
-            return
+            return true
         }
 
         let shouldSpeakReply = speakReplies && !isPreviewMode && (fromVoice || (overrideText == nil && draftUsedVoiceCapture))
-        draftUsedVoiceCapture = false
+        if !preservesDraft {
+            draftUsedVoiceCapture = false
+        }
 
         cancelSilentHistoryPrewarm()
         poll?.cancel()
@@ -8358,17 +9251,19 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         let s = composedSections.joined(separator: "\n\n")
 
-        let draftKeyToClear = currentDraftKey
         Haptics.tap()
         let wasEmpty = lines.isEmpty
         let userLine = Line(mine: true, text: s)
         let sendNow = Date()
         lineTimestamps[userLine.id] = sendNow
 
-        draft = ""
-        draftsBySession.removeValue(forKey: draftKeyToClear)
-        activeReplyQuote = nil
-        lastFailedNewChatDraft = nil
+        if !preservesDraft {
+            let draftKeyToClear = currentDraftKey
+            draft = ""
+            draftsBySession.removeValue(forKey: draftKeyToClear)
+            activeReplyQuote = nil
+            lastFailedNewChatDraft = nil
+        }
         newReplyDividerBeforeLineID = nil
         if attachContextChips {
             attachLocalSchedule = false
@@ -8441,6 +9336,41 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     at: 0
                 )
             }
+            if let rev = revisionContext {
+                Task { @MainActor in
+                    defer {
+                        clearRevisionIfMatching(token: rev.token)
+                    }
+                    try? await Task.sleep(for: .milliseconds(450))
+                    let existingDoc = documentStore.document(id: rev.documentID)
+                    let baseContent = existingDoc?.content ?? ""
+                    let appendedLine = "\n- [ ] \(rev.instruction)"
+                    let updatedContent = baseContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "- [ ] \(rev.instruction)"
+                        : baseContent + appendedLine
+                    let wrapped = """
+                    已按你的要求修订「\(rev.title)」。
+
+                    <ultron_doc title="\(rev.title)" kind="\(existingDoc?.kind.rawValue ?? "checklist")">
+                    \(updatedContent)
+                    </ultron_doc>
+                    """
+                    let demoReply = Line(mine: false, text: wrapped)
+                    lineTimestamps[demoReply.id] = Date()
+                    UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
+                        acknowledgedUserLineID = userLine.id
+                        pendingUserLineID = nil
+                        lines.append(demoReply)
+                    }
+                    completeDocumentRevision(
+                        context: rev,
+                        replyLineID: demoReply.id,
+                        rawReply: wrapped
+                    )
+                    refreshCachedFollowUpSuggestions()
+                }
+                return true
+            }
             let demoReply = Line(mine: false, text: "已收到（预览模式演示回复）。实际使用时将经原生 HTTPS 发往你的 Hermes。")
             lineTimestamps[demoReply.id] = Date()
             UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
@@ -8449,11 +9379,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 lines.append(demoReply)
             }
             refreshCachedFollowUpSuggestions()
-            return
+            return true
         }
         #endif
 
         if !live {
+            if let rev = revisionContext {
+                clearRevisionIfMatching(token: rev.token)
+                showToast("请先连接 Hermes 后再请 Ultron 修订文档", icon: "wifi.slash", iconColor: .amberWarm)
+                return false
+            }
             let remember = s.hasPrefix("记住")
             let value = String(s.dropFirst(remember ? 2 : 0)).trimmingCharacters(in: .whitespacesAndNewlines)
             if !value.isEmpty {
@@ -8471,7 +9406,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 lines.append(demoReply)
             }
             refreshCachedFollowUpSuggestions()
-            return
+            return true
         }
 
         UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
@@ -8494,7 +9429,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 lineTimestamps.removeValue(forKey: userLine.id)
                 pendingUserLineID = nil
                 acknowledgedUserLineID = nil
-                if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !preservesDraft && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     draft = raw
                 }
             }
@@ -8520,6 +9455,21 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             }
 
+            @MainActor func updateRevisionStreamStatusIfNeeded(forLineID lineID: UUID, text: String) {
+                guard let rev = revisionContext,
+                      activeRevisionToken == rev.token,
+                      revisingStatusText != "正在写入新版内容…",
+                      text.utf8.contains(0x3C) else { return }
+                let split = UltronMessageMemo.assistantPayload(
+                    for: lineID,
+                    text: text,
+                    isStreaming: true
+                ).split
+                if split.streamingDoc != nil || !split.completedDocs.isEmpty {
+                    revisingStatusText = "正在写入新版内容…"
+                }
+            }
+
             @MainActor func applyStreamTextNow(_ text: String) {
                 streamFlushTask?.cancel()
                 streamFlushTask = nil
@@ -8533,8 +9483,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         pendingUserLineID = nil
                         lines.append(replyLine)
                     }
+                    updateRevisionStreamStatusIfNeeded(forLineID: replyLine.id, text: text)
                 } else if lines.indices.contains(replyIndex) {
                     lines[replyIndex].text = text
+                    updateRevisionStreamStatusIfNeeded(forLineID: lines[replyIndex].id, text: text)
                 }
             }
 
@@ -8550,8 +9502,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         acknowledgedUserLineID = userLine.id
                         pendingUserLineID = nil
                         lines.append(replyLine)
+                        updateRevisionStreamStatusIfNeeded(forLineID: replyLine.id, text: pending)
                     } else if lines.indices.contains(replyIndex) {
                         lines[replyIndex].text = pending
+                        updateRevisionStreamStatusIfNeeded(forLineID: lines[replyIndex].id, text: pending)
                     }
                 }
             }
@@ -8576,6 +9530,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
             defer {
                 flushPendingStreamText()
+                if let rev = revisionContext {
+                    clearRevisionIfMatching(token: rev.token)
+                }
                 finishSendOrSync()
             }
             await awaitCleanupPredecessor(predecessor)
@@ -8587,12 +9544,19 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         await inFlightRestoreTask.value
                         if syncState == .serverRunning {
                             rollbackUnsentUserLine()
-                            showToast("当前频道仍在生成回复，稍后再试")
+                            if let rev = revisionContext {
+                                restoreRejectedRevision(rev, toastMessage: "当前频道仍在生成回复，已保留修订指令")
+                            } else {
+                                showToast("当前频道仍在生成回复，稍后再试")
+                            }
                             return
                         }
                         if case .failed = syncState,
                            gateway.selected != targetSessionID || pendingRestoreSessionID != nil {
                             rollbackUnsentUserLine()
+                            if let rev = revisionContext {
+                                restoreRejectedRevision(rev, toastMessage: "频道同步失败，已保留修订指令")
+                            }
                             return
                         }
                     }
@@ -8618,12 +9582,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             lineTimestamps.removeValue(forKey: userLine.id)
                             pendingUserLineID = nil
                             acknowledgedUserLineID = nil
-                            if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            if !preservesDraft && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 draft = raw
                             }
                             needsSync = true
                             syncState = .serverRunning
-                            showToast("当前频道仍在生成回复，稍后再试")
+                            if let rev = revisionContext {
+                                restoreRejectedRevision(rev, toastMessage: "当前频道仍在生成回复，已保留修订指令")
+                            } else {
+                                showToast("当前频道仍在生成回复，稍后再试")
+                            }
                             scheduleSync(1)
                             return
                         } else {
@@ -8632,6 +9600,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             lines = merged
                             confirmedEmpty = false
                             backfillLineTimestamps()
+                            scheduleDocumentIngestion(
+                                for: merged,
+                                sessionID: resumed.stored,
+                                channelName: activeChannelDisplayName
+                            )
                         }
                     }
 
@@ -8701,16 +9674,34 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         lines[replyIndex].steps[idx].state = .done
                     }
                 }
-                let finalReplyText = lines.indices.contains(replyIndex)
-                    ? lines[replyIndex].text
-                    : (lines.last(where: { !$0.mine })?.text ?? "")
-                bindSessionIdentityOnceIfNeeded(replyPreview: finalReplyText)
+                let replyLine: Line? = lines.indices.contains(replyIndex)
+                    ? lines[replyIndex]
+                    : lines.last(where: { !$0.mine })
+                let finalReplyText = replyLine?.text ?? ""
+                let finalSplit = DocumentStreamSplitter.split(finalReplyText, isStreaming: false)
+                let cleanReplyPreview = finalSplit.prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? (finalSplit.completedDocs.first.map { "📄 \($0.title)" } ?? finalReplyText)
+                    : finalSplit.prose
+                bindSessionIdentityOnceIfNeeded(replyPreview: cleanReplyPreview)
                 let verifiedSessionID: String? = {
                     if let targetSessionID {
                         return (gateway.selected == targetSessionID) ? targetSessionID : nil
                     }
                     return gateway.selected
                 }()
+                if let rev = revisionContext {
+                    completeDocumentRevision(
+                        context: rev,
+                        replyLineID: replyLine?.id,
+                        rawReply: finalReplyText
+                    )
+                } else if let replyLine {
+                    ingestCompletedDocuments(
+                        from: replyLine,
+                        sessionID: verifiedSessionID ?? activeSessionID,
+                        channelName: activeChannelDisplayName
+                    )
+                }
                 if let realID = verifiedSessionID, !realID.isEmpty {
                     let now = Date()
                     if let idx = history.firstIndex(where: { $0.id == realID }) {
@@ -8719,7 +9710,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             id: realID,
                             title: old.title,
                             opening: old.opening ?? Conversation.clean(s),
-                            answer: Conversation.clean(finalReplyText) ?? old.answer,
+                            answer: Conversation.clean(cleanReplyPreview) ?? old.answer,
                             date: now,
                             count: max(old.count, lines.count)
                         )
@@ -8729,7 +9720,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 id: realID,
                                 title: currentTitle ?? ChannelStore.primaryChannelName,
                                 opening: Conversation.clean(s),
-                                answer: Conversation.clean(finalReplyText),
+                                answer: Conversation.clean(cleanReplyPreview),
                                 date: now,
                                 count: lines.count
                             ),
@@ -8753,18 +9744,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 silentRetrySessionID = nil
                 syncState = .idle
                 backfillLineTimestamps()
-                if let last = lines.last, !last.mine, !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    cachedFollowUpLineID = last.id
-                    cachedFollowUpChips = FollowUpEngine.suggestions(
-                        for: last.text,
-                        channelName: currentTitle,
-                        hasTodaySchedule: hasTodayScheduleContext
-                    )
-                }
+                refreshCachedFollowUpSuggestions(allowWhileSending: true)
                 Haptics.soft()
 
-                if shouldSpeakReply && speakReplies && phase == .active && !finalReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    replySpeaker.speak(finalReplyText)
+                let speakableText = finalSplit.prose.trimmingCharacters(in: .whitespacesAndNewlines)
+                if shouldSpeakReply && speakReplies && phase == .active && !speakableText.isEmpty {
+                    replySpeaker.speak(speakableText)
                 }
 
                 if !queuedPrompts.isEmpty && phase == .active {
@@ -8784,9 +9769,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } else {
                     bindSessionIdentityOnceIfNeeded()
                     pendingUserLineID = nil
-                    if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                    if !preservesDraft && gateway.selected == nil { lastFailedNewChatDraft = raw }
                 }
                 syncState = .failed(.authExpired)
+                if let rev = revisionContext {
+                    restoreRejectedRevision(rev, toastMessage: "登录已过期，已保留修订指令")
+                }
             } catch GateError.mtlsNotConfigured {
                 if !didStartTurn {
                     rollbackUnsentUserLine()
@@ -8794,9 +9782,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } else {
                     bindSessionIdentityOnceIfNeeded()
                     pendingUserLineID = nil
-                    if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                    if !preservesDraft && gateway.selected == nil { lastFailedNewChatDraft = raw }
                 }
                 syncState = .failed(.mtlsNotConfigured)
+                if let rev = revisionContext {
+                    restoreRejectedRevision(rev, toastMessage: "连接配置未就绪，已保留修订指令")
+                }
             } catch GateError.invalid {
                 if !didStartTurn {
                     rollbackUnsentUserLine()
@@ -8806,9 +9797,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     bindSessionIdentityOnceIfNeeded()
                     pendingUserLineID = nil
                     needsSync = gateway.selected != nil
-                    if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                    if !preservesDraft && gateway.selected == nil { lastFailedNewChatDraft = raw }
                 }
                 syncState = .failed(.invalidResponse)
+                if let rev = revisionContext {
+                    restoreRejectedRevision(rev, toastMessage: "服务返回异常，已保留修订指令")
+                }
             } catch GateError.cancelled {
                 if !didStartTurn {
                     rollbackUnsentUserLine()
@@ -8825,6 +9819,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     )
                 }
                 syncState = .failed(.approvalUnsupported)
+                if let rev = revisionContext {
+                    restoreRejectedRevision(rev, toastMessage: "修订未能自动完成，已保留指令")
+                }
             } catch {
                 if !didStartTurn {
                     rollbackUnsentUserLine()
@@ -8837,7 +9834,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     bindSessionIdentityOnceIfNeeded()
                     pendingUserLineID = nil
                     needsSync = gateway.selected != nil
-                    if gateway.selected == nil {
+                    if !preservesDraft && gateway.selected == nil {
                         lastFailedNewChatDraft = raw
                     }
                     syncState = .failed(.network("请求中断"))
@@ -8845,8 +9842,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         scheduleSync(1)
                     }
                 }
+                if let rev = revisionContext {
+                    restoreRejectedRevision(rev, toastMessage: "修订请求中断，已保留指令")
+                }
             }
         }
+        return true
     }
 
     private func restore(_ choice: String? = nil, attempt: Int = 0) {
@@ -8869,11 +9870,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         isComposingInUnboundPrimaryChannel = false
         let hotCachedLines = snapshotCache.isHot(id) ? snapshotCache.loadLines(for: id) : nil
         let previousActiveID = activeSessionID
+        let previousDraftKey = currentDraftKey
         let switching = (choice != nil && choice != previousActiveID)
+        if switching {
+            saveCurrentDraft(for: previousDraftKey)
+        }
         pendingRestoreSessionID = id
         syncTaskSessionID = id
         if switching {
-            saveCurrentDraft()
             replySpeaker.stop()
             queueDrainTask?.cancel()
             queuedPrompts.removeAll()
@@ -9031,6 +10035,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
                 backfillLineTimestamps()
                 refreshCachedFollowUpSuggestions()
+                scheduleDocumentIngestion(
+                    for: merged,
+                    sessionID: snapshot.stored,
+                    channelName: currentTitle
+                )
             } catch is CancellationError {
                 return
             } catch GateError.denied {
@@ -9101,6 +10110,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func finishSendOrSync() {
         UltronMotion.perform(UltronMotion.crossfade, reduceMotion: reduceMotion) {
             isSending = false
+        }
+        if cachedFollowUpLineID != lines.last?.id || cachedFollowUpChips.isEmpty {
+            refreshCachedFollowUpSuggestions()
         }
         if phase == .background && live {
             gateway.close()
@@ -9384,6 +10396,758 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
+    // MARK: - Living Documents, Revision Loop, Channel Hub & Task Confirmation
+
+    private struct RevisionThreadHeaderInfo {
+        let title: String
+        let statusSuffix: String
+        let document: UltronDocument?
+    }
+
+    private struct TaskThreadHeaderInfo {
+        let title: String
+        let task: UltronTask?
+    }
+
+    private func documentSheetContent(
+        for item: PresentedDocumentItem,
+        inHub: Bool = false
+    ) -> some View {
+        let matchingRejected = (rejectedRevision?.documentID == item.id) ? rejectedRevision : nil
+        return DocumentSheetView(
+            documentID: item.id,
+            documentStore: documentStore,
+            taskStore: taskStore,
+            palette: palette,
+            isRevising: revisingDocumentID == item.id,
+            revisionStatusText: revisingDocumentID == item.id ? revisingStatusText : nil,
+            initialShowRevisionBar: item.openRevisionBar,
+            restoredRevisionToken: matchingRejected?.token,
+            restoredRevisionInstruction: matchingRejected?.instruction,
+            onConsumeRestoredRevision: {
+                if rejectedRevision?.token == matchingRejected?.token {
+                    rejectedRevision = nil
+                }
+            },
+            onRequestRevision: { doc, instruction in
+                requestDocumentRevision(document: doc, instruction: instruction)
+            },
+            onCreateTaskFromLine: { lineText, doc in
+                createTaskFromDocumentLine(lineText: lineText, document: doc)
+            },
+            onOpenTask: { task in
+                openLinkedTask(task)
+            },
+            onDelete: { id in
+                handleDeleteDocument(id: id, fallbackSourceMessageID: item.sourceMessageID)
+            }
+        )
+        .ultronZoomDestination(id: item.zoomSourceID, in: inHub ? hubDocumentZoomNS : documentZoomNS)
+    }
+
+    private var channelHubSheetContent: some View {
+        let hubName: String = {
+            if let custom = activeCustomChannelAppearance {
+                return custom.name
+            }
+            return primaryCapsuleTitle
+        }()
+        let hubIcon: String = {
+            if let custom = activeCustomChannelAppearance {
+                return custom.icon
+            }
+            return activeChannelProfile?.icon ?? "sparkles"
+        }()
+        let hubTint: ChannelTint = {
+            if let custom = activeCustomChannelAppearance {
+                return custom.tint
+            }
+            return activeChannelTint
+        }()
+        let hubInstruction: String? = {
+            let note = activeChannelProfile?.trimmedNote
+                ?? pendingChannel?.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let note, !note.isEmpty {
+                return note
+            }
+            return nil
+        }()
+        let canEditChannel = (activeSessionID != nil && live) || pendingChannel != nil
+
+        return ChannelHubSheetView(
+            channelName: hubName,
+            channelIcon: hubIcon,
+            channelTint: hubTint,
+            channelID: activeHubChannelID,
+            channelInstruction: hubInstruction,
+            documentStore: documentStore,
+            taskStore: taskStore,
+            palette: palette,
+            zoomNamespace: hubDocumentZoomNS,
+            onEditChannel: canEditChannel ? {
+                pendingSheetHandoff = .editActiveChannel
+                showChannelHub = false
+            } : nil,
+            onOpenDocument: { doc in
+                openDocumentSheet(doc, fromHub: true, zoomSourceID: "hub-\(doc.id.uuidString)")
+            },
+            onCreateDocument: {
+                createDocumentFromChannelHub()
+            },
+            onToggleTaskComplete: { task in
+                handleToggleTaskFromHub(task)
+            },
+            onOpenTask: { task in
+                openLinkedTask(task)
+            }
+        )
+        .sheet(item: $presentedHubDocument) { item in
+            documentSheetContent(for: item, inHub: true)
+        }
+    }
+
+    private func linkedTaskSheetContent(taskID: UUID) -> some View {
+        TaskLinkDetailSheet(
+            taskID: taskID,
+            taskStore: taskStore,
+            documentStore: documentStore,
+            palette: palette,
+            onToggleComplete: { task in
+                guard let liveTask = taskStore.tasks.first(where: { $0.id == task.id }) else { return }
+                if liveTask.status == .resolved {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        taskStore.restoreStatus(liveTask.id, to: .active)
+                    }
+                    showToast("已重新打开任务")
+                } else {
+                    guard let previous = taskStore.markResolved(liveTask.id),
+                          previous != .resolved else { return }
+                    Haptics.success()
+                    var snapshot = liveTask
+                    snapshot.status = previous
+                    handleTaskCompletedWithUndo(snapshot, previousStatus: previous)
+                }
+            },
+            onDispatchToUltron: { task in
+                pendingSheetHandoff = .dispatchTaskToUltron(task)
+                presentedLinkedTask = nil
+            },
+            onOpenDocument: { doc in
+                pendingSheetHandoff = .openDocument(doc)
+                presentedLinkedTask = nil
+            },
+            onOpenTasksTab: {
+                presentedLinkedTask = nil
+                selectTab(.today)
+            }
+        )
+    }
+
+    private func flushPendingSheetHandoff() {
+        guard presentedDocument == nil,
+              presentedHubDocument == nil,
+              !showChannelHub,
+              presentedLinkedTask == nil,
+              let handoff = pendingSheetHandoff else { return }
+        pendingSheetHandoff = nil
+        switch handoff {
+        case .editActiveChannel:
+            if pendingChannel != nil {
+                openEditPendingChannel()
+            } else {
+                openEditCurrentChannel()
+            }
+        case .openLinkedTask(let taskID):
+            presentedLinkedTask = PresentedLinkedTaskItem(id: taskID)
+        case .openDocument(let doc):
+            openDocumentSheet(doc, zoomSourceID: nil)
+        case .dispatchTaskToUltron(let task):
+            dispatchTaskToUltron(task)
+        }
+    }
+
+    private func openDocumentSheet(
+        _ doc: UltronDocument,
+        openRevisionBar: Bool = false,
+        fromHub: Bool = false,
+        zoomSourceID: String? = nil
+    ) {
+        Haptics.soft()
+        typing = false
+        typingTask = false
+        let item = PresentedDocumentItem(
+            id: doc.id,
+            openRevisionBar: openRevisionBar,
+            sourceMessageID: doc.sourceMessageID,
+            zoomSourceID: zoomSourceID
+        )
+        if fromHub || showChannelHub {
+            presentedHubDocument = item
+        } else {
+            presentedDocument = item
+        }
+    }
+
+    private func openChannelHub() {
+        Haptics.tap()
+        typing = false
+        typingTask = false
+        showChannelHub = true
+    }
+
+    private func createDocumentFromChannelHub() {
+        let targetChannelID = activeSessionID
+        let targetChannelName = activeChannelDisplayName ?? primaryCapsuleTitle
+        let doc = documentStore.createManual(
+            title: "新建协作清单",
+            kind: .checklist,
+            content: "## 待办要点\n- [ ] 第一项内容",
+            channelID: targetChannelID,
+            channelName: targetChannelName
+        )
+        Haptics.success()
+        openDocumentSheet(doc, fromHub: true, zoomSourceID: nil)
+    }
+
+    private func openLinkedTask(_ task: UltronTask) {
+        Haptics.soft()
+        typing = false
+        typingTask = false
+        if showChannelHub {
+            pendingSheetHandoff = .openLinkedTask(task.id)
+            showChannelHub = false
+        } else if presentedDocument != nil {
+            pendingSheetHandoff = .openLinkedTask(task.id)
+            presentedDocument = nil
+        } else {
+            presentedLinkedTask = PresentedLinkedTaskItem(id: task.id)
+        }
+    }
+
+    private func handleTaskCompletedWithUndo(_ task: UltronTask, previousStatus: UltronTaskStatus? = nil) {
+        let resolvedPrevious = previousStatus ?? task.status
+        let restoreStatus: UltronTaskStatus = (resolvedPrevious == .resolved) ? .active : resolvedPrevious
+        let title = task.trimmedTitle
+        let displayTitle = title.count > 18 ? String(title.prefix(17)) + "…" : title
+        showToast(
+            "已完成「\(displayTitle)」",
+            icon: "checkmark.circle.fill",
+            iconColor: .jade,
+            duration: 4.2,
+            actionTitle: "撤销"
+        ) {
+            Haptics.soft()
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                taskStore.restoreStatus(task.id, to: restoreStatus)
+            }
+            showToast("已恢复任务")
+        }
+    }
+
+    private func handleToggleTaskFromHub(_ task: UltronTask) {
+        guard let liveTask = taskStore.tasks.first(where: { $0.id == task.id }) else { return }
+        if liveTask.status == .resolved {
+            Haptics.soft()
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                taskStore.restoreStatus(liveTask.id, to: .active)
+            }
+            showToast("已重新打开任务")
+        } else {
+            guard let previous = taskStore.markResolved(liveTask.id),
+                  previous != .resolved else { return }
+            var snapshot = liveTask
+            snapshot.status = previous
+            handleTaskCompletedWithUndo(snapshot, previousStatus: previous)
+        }
+    }
+
+    private func beginRevisionTracking(context: DocumentRevisionContext) {
+        activeRevisionToken = context.token
+        revisingDocumentID = context.documentID
+        revisingStatusText = "Ultron 正在按你的要求修订文档…"
+    }
+
+    private func clearRevisionIfMatching(token: UUID) {
+        guard activeRevisionToken == token else { return }
+        activeRevisionToken = nil
+        revisingDocumentID = nil
+        revisingStatusText = nil
+    }
+
+    private func clearActiveRevision() {
+        activeRevisionToken = nil
+        revisingDocumentID = nil
+        revisingStatusText = nil
+    }
+
+    private func restoreRejectedRevision(_ context: DocumentRevisionContext, toastMessage: String?) {
+        rejectedRevision = RejectedRevisionPayload(
+            token: UUID(),
+            documentID: context.documentID,
+            instruction: context.instruction
+        )
+        if let toastMessage, !toastMessage.isEmpty {
+            showToast(toastMessage, icon: "exclamationmark.circle", iconColor: .amberWarm, duration: 3.0)
+        }
+    }
+
+    private func requestDocumentRevision(document: UltronDocument, instruction: String) -> Bool {
+        let cleanInstruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanInstruction.isEmpty else { return false }
+
+        guard !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else {
+            showToast("当前正在生成回复，请稍后再修订", icon: "clock", iconColor: .amberWarm)
+            return false
+        }
+
+        if !live && !isPreviewMode {
+            showToast("请先连接 Hermes 后再请 Ultron 修订文档", icon: "wifi.slash", iconColor: .amberWarm)
+            return false
+        }
+
+        let liveDoc = documentStore.document(id: document.id) ?? document
+        let targetsOtherChannel: Bool = {
+            guard let docChannelID = liveDoc.channelID, !docChannelID.isEmpty else { return false }
+            return docChannelID != activeSessionID
+        }()
+
+        if !targetsOtherChannel && requiresExplicitSyncBeforeSend {
+            let reason = (syncState == .serverRunning)
+                ? "当前频道仍在生成回复，请稍后再修订"
+                : "当前频道尚未同步就绪，请先重试同步后再修订"
+            showToast(reason, icon: "exclamationmark.circle", iconColor: .amberWarm)
+            return false
+        }
+
+        let baseFingerprint = DocumentStore.contentFingerprint(
+            title: liveDoc.title,
+            content: liveDoc.content
+        )
+        let prompt = DocumentBlockParser.buildRevisionPrompt(
+            document: liveDoc,
+            instruction: cleanInstruction
+        )
+        let context = DocumentRevisionContext(
+            token: UUID(),
+            documentID: liveDoc.id,
+            title: liveDoc.title,
+            instruction: cleanInstruction,
+            baseFingerprint: baseFingerprint
+        )
+        if rejectedRevision?.documentID == liveDoc.id {
+            rejectedRevision = nil
+        }
+        beginRevisionTracking(context: context)
+
+        let accepted: Bool
+        if targetsOtherChannel, let docChannelID = liveDoc.channelID {
+            accepted = sendInChannel(
+                targetID: docChannelID,
+                prompt: prompt,
+                titleHint: liveDoc.title,
+                fromVoice: false,
+                switchToChatTab: false,
+                revisionContext: context
+            )
+        } else {
+            accepted = send(
+                overrideText: prompt,
+                attachContextChips: false,
+                titleHint: liveDoc.title,
+                fromVoice: false,
+                revisionContext: context
+            )
+        }
+
+        if !accepted {
+            clearRevisionIfMatching(token: context.token)
+            showToast("当前无法发起修订，请稍后重试", icon: "exclamationmark.circle", iconColor: .amberWarm)
+        }
+        return accepted
+    }
+
+    private func completeDocumentRevision(
+        context: DocumentRevisionContext,
+        replyLineID: UUID?,
+        rawReply: String
+    ) {
+        let split = DocumentStreamSplitter.split(rawReply, isStreaming: false)
+        guard let revised = split.completedDocs.first,
+              revised.isComplete,
+              !revised.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showToast(
+                "Ultron 给出的是说明文字，未覆盖原文档",
+                icon: "exclamationmark.circle",
+                iconColor: .amberWarm,
+                duration: 3.2
+            )
+            return
+        }
+
+        guard let currentDoc = documentStore.document(id: context.documentID) else { return }
+        let currentFingerprint = DocumentStore.contentFingerprint(
+            title: currentDoc.title,
+            content: currentDoc.content
+        )
+        let hadConcurrentLocalEdit = (currentFingerprint != context.baseFingerprint)
+        let summaryLabel = hadConcurrentLocalEdit
+            ? "修订期间含本地修改 · \(context.instruction)"
+            : context.instruction
+
+        let updated: UltronDocument
+        do {
+            guard let result = try documentStore.tryUpdateContent(
+                id: context.documentID,
+                title: revised.title,
+                kind: revised.kind,
+                content: revised.content,
+                summary: summaryLabel,
+                recordVersion: true
+            ) else { return }
+            updated = result
+        } catch let saveError as DocumentStore.DocumentSaveError {
+            switch saveError {
+            case .exceedsSizeLimit(_, let maxBytes):
+                let maxKB = max(1, maxBytes / 1000)
+                showToast(
+                    "修订结果超出 \(maxKB) KB 同步上限，未覆盖原文档",
+                    icon: "exclamationmark.triangle.fill",
+                    iconColor: .amberWarm,
+                    duration: 3.8
+                )
+            }
+            return
+        } catch {
+            showToast("未能应用修订内容，原文档保持不变", icon: "exclamationmark.circle", iconColor: .amberWarm)
+            return
+        }
+
+        if let replyLineID {
+            revisionDocIDByLineID[replyLineID] = updated.id
+        }
+        Haptics.success()
+        let updatedID = updated.id
+        if updated.version == currentDoc.version {
+            showToast("文档已是最新内容")
+            return
+        }
+        if hadConcurrentLocalEdit {
+            showToast(
+                "文档在修订期间有本地修改，已将你的版本存入历史",
+                icon: "exclamationmark.triangle.fill",
+                iconColor: .amberWarm,
+                duration: 5.5,
+                actionTitle: "撤销"
+            ) {
+                if let reverted = documentStore.undoLastVersion(documentID: updatedID) {
+                    showToast("已撤销并回到 v\(reverted.version)")
+                }
+            }
+        } else {
+            showToast(
+                "已更新至 v\(updated.version)",
+                icon: "checkmark.circle.fill",
+                iconColor: .jade,
+                duration: 4.5,
+                actionTitle: "撤销"
+            ) {
+                if let reverted = documentStore.undoLastVersion(documentID: updatedID) {
+                    showToast("已撤销并回到 v\(reverted.version)")
+                }
+            }
+        }
+    }
+
+    private func createTaskFromDocumentLine(lineText: String, document: UltronDocument) {
+        var cleaned = lineText.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "- ", "* ", "• "] where cleaned.hasPrefix(prefix) {
+            cleaned = String(cleaned.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            break
+        }
+        guard !cleaned.isEmpty else { return }
+
+        guard let created = taskStore.addTask(
+            title: cleaned,
+            note: "来自文档「\(document.title)」",
+            status: .active,
+            channelID: document.channelID ?? activeSessionID,
+            channelName: document.channelName ?? activeChannelDisplayName,
+            sourceLinePreview: document.title
+        ) else { return }
+
+        documentStore.linkToTask(documentID: document.id, taskID: created.id)
+        Haptics.success()
+        let docID = document.id
+        showToast(
+            "已加入任务",
+            icon: "checkmark.circle.fill",
+            iconColor: .jade,
+            duration: 4.0,
+            actionTitle: "撤销"
+        ) {
+            taskStore.remove(created.id)
+            if documentStore.document(id: docID)?.linkedTaskID == created.id {
+                documentStore.linkToTask(documentID: docID, taskID: nil)
+            }
+            showToast("已撤销刚才的任务")
+        }
+    }
+
+    private func handleDeleteDocument(id: UUID, fallbackSourceMessageID: String? = nil) {
+        _ = fallbackSourceMessageID
+        documentStore.delete(id: id)
+        if presentedDocument?.id == id {
+            presentedDocument = nil
+        }
+        if presentedHubDocument?.id == id {
+            presentedHubDocument = nil
+        }
+        if revisingDocumentID == id {
+            clearActiveRevision()
+        }
+        if rejectedRevision?.documentID == id {
+            rejectedRevision = nil
+        }
+        Haptics.soft()
+        showToast("已删除文档")
+    }
+
+    private func promoteOrOpenAssistantLineDocument(_ line: Line, existingDoc: UltronDocument?) {
+        if let existingDoc {
+            openDocumentSheet(existingDoc)
+            return
+        }
+        let assistantMemo = UltronMessageMemo.assistantPayload(
+            for: line.id,
+            text: line.text,
+            isStreaming: false
+        )
+        if let completed = assistantMemo.split.completedDocs.first {
+            promoteAssistantLineToDocument(line, draft: completed, openImmediately: true)
+            return
+        }
+        if let candidate = assistantMemo.heuristicCandidate {
+            promoteAssistantLineToDocument(line, draft: candidate, openImmediately: true)
+            return
+        }
+        let cleanedBody = assistantMemo.split.prose.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedBody.isEmpty else { return }
+        let kind: DocumentKind = (cleanedBody.contains("- [ ]") || cleanedBody.contains("- [x]"))
+            ? .checklist
+            : (cleanedBody.contains("```") ? .code : .note)
+        let extracted = Self.extractTaskFromReply(cleanedBody, channelName: activeChannelDisplayName)
+        let title = extracted.title.count <= 22 ? extracted.title : String(extracted.title.prefix(22))
+        let draft = DocumentStreamSplitter.ExtractedDocDraft(
+            title: title,
+            kind: kind,
+            content: cleanedBody,
+            isComplete: true
+        )
+        promoteAssistantLineToDocument(line, draft: draft, openImmediately: true)
+    }
+
+    private func promoteAssistantLineToDocument(
+        _ line: Line,
+        draft: DocumentStreamSplitter.ExtractedDocDraft,
+        openImmediately: Bool
+    ) {
+        let stableID = UltronMessageMemo.stableMessageID(sessionID: activeSessionID, text: line.text)
+        let doc = documentStore.upsertFromMessage(
+            title: draft.title,
+            kind: draft.kind,
+            content: draft.content,
+            channelID: activeSessionID,
+            channelName: activeChannelDisplayName,
+            sourceMessageID: stableID
+        )
+        dismissedCandidateLineIDs.insert(line.id)
+        Haptics.success()
+        if openImmediately {
+            openDocumentSheet(doc)
+        } else {
+            showToast("已收进协作文档")
+        }
+    }
+
+    private func ingestCompletedDocuments(
+        from line: Line,
+        sessionID: String?,
+        channelName: String?
+    ) {
+        guard !line.mine else { return }
+        let split = UltronMessageMemo.assistantPayload(
+            for: line.id,
+            text: line.text,
+            isStreaming: false
+        ).split
+        guard !split.completedDocs.isEmpty else { return }
+        let stableID = UltronMessageMemo.stableMessageID(sessionID: sessionID, text: line.text)
+
+        for (idx, draft) in split.completedDocs.enumerated() {
+            _ = documentStore.ingestFromMessage(
+                title: draft.title,
+                kind: draft.kind,
+                content: draft.content,
+                channelID: sessionID,
+                channelName: channelName,
+                sourceMessageID: stableID,
+                sourceIndex: idx
+            )
+        }
+    }
+
+    private func scheduleDocumentIngestion(
+        for snapshotLines: [Line],
+        sessionID: String?,
+        channelName: String?
+    ) {
+        guard !isPreviewMode, !snapshotLines.isEmpty else { return }
+        let capturedNamespace = resolvedCloudSyncNamespace(authenticated: live)
+        let inputs = snapshotLines.map {
+            UltronMessageMemo.HistoryIngestionInput(id: $0.id, mine: $0.mine, text: $0.text)
+        }
+        Task { @MainActor in
+            let parsedItems = await Task.detached(priority: .utility) {
+                UltronMessageMemo.extractHistoryDocuments(lines: inputs, sessionID: sessionID)
+            }.value
+            guard !Task.isCancelled, !parsedItems.isEmpty else { return }
+            await documentStore.ensureLoaded()
+            guard !Task.isCancelled,
+                  live,
+                  resolvedCloudSyncNamespace(authenticated: true) == capturedNamespace else { return }
+
+            for item in parsedItems {
+                if let revTitle = item.revisionRequestTitle {
+                    if let existing = findMatchingDocument(title: revTitle, channelID: sessionID)
+                        ?? item.completedDocs.first.flatMap({ findMatchingDocument(title: $0.title, channelID: sessionID) }) {
+                        revisionDocIDByLineID[item.lineID] = existing.id
+                    }
+                    // Revision replies must never recreate or duplicate a deleted/renamed document from history.
+                    continue
+                }
+
+                for (docIdx, draft) in item.completedDocs.enumerated() {
+                    _ = documentStore.ingestFromMessage(
+                        title: draft.title,
+                        kind: draft.kind,
+                        content: draft.content,
+                        channelID: sessionID,
+                        channelName: channelName,
+                        sourceMessageID: item.stableID,
+                        sourceIndex: docIdx
+                    )
+                }
+            }
+        }
+    }
+
+    private func ownedDocumentsForAssistantLine(_ line: Line, expectedCount: Int = 1) -> [UltronDocument] {
+        guard !documentStore.documents.isEmpty else { return [] }
+        let stableID = UltronMessageMemo.stableMessageID(sessionID: activeSessionID, text: line.text)
+        if expectedCount > 0 {
+            var matchedByKey: [UltronDocument] = []
+            matchedByKey.reserveCapacity(expectedCount)
+            for idx in 0..<expectedCount {
+                if let doc = documentStore.document(forSourceKey: "\(stableID)#\(idx)") {
+                    matchedByKey.append(doc)
+                }
+            }
+            if !matchedByKey.isEmpty {
+                return matchedByKey
+            }
+        }
+        let byStable = documentStore.documents(forMessageID: stableID)
+        if !byStable.isEmpty { return byStable }
+        return documentStore.documents(forMessageID: line.id.uuidString)
+    }
+
+    private func linkedTasksForDocuments(_ docs: [UltronDocument]) -> [UltronTask] {
+        guard !docs.isEmpty else { return [] }
+        var seen = Set<UUID>()
+        var matched: [UltronTask] = []
+        for doc in docs {
+            guard let taskID = doc.linkedTaskID, seen.insert(taskID).inserted else { continue }
+            if let task = taskStore.tasks.first(where: { $0.id == taskID }) {
+                matched.append(task)
+            }
+        }
+        return matched
+    }
+
+    private func findMatchingDocument(title: String, channelID: String?) -> UltronDocument? {
+        let key = Self.normalizeLookupKey(title)
+        guard !key.isEmpty else { return nil }
+        if let channelID, !channelID.isEmpty,
+           let channelMatch = documentStore.documents(forChannelID: channelID).first(where: {
+               Self.normalizeLookupKey($0.title) == key
+           }) {
+            return channelMatch
+        }
+        return documentStore.documents.first(where: { Self.normalizeLookupKey($0.title) == key })
+    }
+
+    private func resolveRevisionThreadHeader(
+        for line: Line,
+        request: UltronMessageMemo.ParsedRevisionRequest?,
+        isStreaming: Bool
+    ) -> RevisionThreadHeaderInfo? {
+        if let mappedDocID = revisionDocIDByLineID[line.id],
+           let doc = documentStore.document(id: mappedDocID) {
+            let suffix = isStreaming ? "正在修订…" : "已更新至 v\(doc.version)"
+            return RevisionThreadHeaderInfo(title: doc.title, statusSuffix: suffix, document: doc)
+        }
+        guard let request else { return nil }
+        let matched = findMatchingDocument(title: request.title, channelID: activeSessionID)
+        let title = matched?.title ?? request.title
+        let suffix: String
+        if isStreaming {
+            suffix = "正在修订…"
+        } else if let matched {
+            suffix = "已更新至 v\(matched.version)"
+        } else {
+            suffix = "已更新至 v\(request.fromVersion + 1)"
+        }
+        return RevisionThreadHeaderInfo(title: title, statusSuffix: suffix, document: matched)
+    }
+
+    private func resolveTaskThreadHeader(
+        request: UltronMessageMemo.ParsedTaskDispatch?
+    ) -> TaskThreadHeaderInfo? {
+        guard let request else { return nil }
+        let key = Self.normalizeLookupKey(request.title)
+        let channelMatch = taskStore.tasks.first(where: {
+            $0.channelID == activeSessionID && Self.normalizeLookupKey($0.trimmedTitle) == key
+        })
+        let globalMatch = channelMatch ?? taskStore.tasks.first(where: {
+            Self.normalizeLookupKey($0.trimmedTitle) == key
+        })
+        return TaskThreadHeaderInfo(title: globalMatch?.trimmedTitle ?? request.title, task: globalMatch)
+    }
+
+    private func formattedCopyText(
+        for line: Line,
+        split: DocumentStreamSplitter.SplitResult
+    ) -> String {
+        guard split.hasAnyDocumentMarkup else { return line.text }
+        var parts: [String] = []
+        let cleanProse = split.prose.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanProse.isEmpty {
+            parts.append(cleanProse)
+        }
+        for draft in split.completedDocs {
+            parts.append("# \(draft.title)\n\n\(draft.content)")
+        }
+        return parts.isEmpty ? line.text : parts.joined(separator: "\n\n")
+    }
+
+    private static func normalizeLookupKey(_ raw: String) -> String {
+        raw.lowercased()
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined()
+    }
+
     // MARK: - Authentik & Account Settings Operations
 
     private func performLogin() {
@@ -9393,6 +11157,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
         Task {
             defer { authBusy = false }
+            let previousNamespace = resolvedCloudSyncNamespace(authenticated: live)
             do {
                 try await gateway.login()
                 gateway.close()
@@ -9411,10 +11176,29 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 confirmedEmpty = false
                 draft = ""
                 draftsBySession.removeAll()
+                let nextNamespace = resolvedCloudSyncNamespace(authenticated: true)
+                if previousNamespace != nextNamespace {
+                    history = []
+                    trashHistory = []
+                    lastSeenSessionUpdatedAt.removeAll()
+                    lastSeenSessionCount.removeAll()
+                    channels.clearAllUnread()
+                    snapshotCache.purgeAll()
+                }
                 live = true
-                cloudSync.configureNamespace(resolvedCloudSyncNamespace(authenticated: true))
+                documentStore.switchNamespace(nextNamespace)
+                cloudSync.configureNamespace(nextNamespace)
                 settings = false
                 showHistory = false
+                presentedDocument = nil
+                presentedHubDocument = nil
+                clearActiveRevision()
+                rejectedRevision = nil
+                showChannelHub = false
+                presentedLinkedTask = nil
+                pendingSheetHandoff = nil
+                revisionDocIDByLineID.removeAll()
+                dismissedCandidateLineIDs.removeAll()
                 drawerMotion.reset()
                 timestampReveal.reset()
                 rowFrameRegistry.clear()
@@ -9499,6 +11283,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             lastSeenSessionCount.removeAll()
             channels.clearAllUnread()
             snapshotCache.purgeAll()
+            documentStore.resetForLogout()
             cloudSync.reset()
             needsSync = false
             pendingSync = false
@@ -9548,6 +11333,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             selectedTab = .chat
             dockCollapsedByScroll = false
             showHistory = false
+            presentedDocument = nil
+            presentedHubDocument = nil
+            clearActiveRevision()
+            rejectedRevision = nil
+            showChannelHub = false
+            presentedLinkedTask = nil
+            pendingSheetHandoff = nil
+            revisionDocIDByLineID.removeAll()
+            dismissedCandidateLineIDs.removeAll()
+            UserDefaults.standard.removeObject(forKey: Self.deletedDocMessageIDsKey)
             drawerMotion.reset()
             timestampReveal.reset()
             resetScrollIndicators()
@@ -10464,7 +12259,7 @@ private struct ConversationHorizontalPanGesture: UIGestureRecognizerRepresentabl
 }
 #endif
 
-// MARK: - Duet Quote Elbow Connector ┐
+// MARK: - Duet Quote Elbow Connector ┐ & Thread Connector ╭
 
 private struct QuoteElbowConnector: Shape {
     func path(in rect: CGRect) -> Path {
@@ -10477,6 +12272,230 @@ private struct QuoteElbowConnector: Shape {
         path.addQuadCurve(to: CGPoint(x: corner.x, y: corner.y + 5), control: corner)
         path.addLine(to: end)
         return path
+    }
+}
+
+private struct ThreadElbowConnector: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let bottom = CGPoint(x: rect.minX + 3, y: rect.maxY)
+        let corner = CGPoint(x: rect.minX + 3, y: rect.minY + 6)
+        let right = CGPoint(x: rect.maxX, y: rect.minY + 6)
+        path.move(to: bottom)
+        path.addLine(to: CGPoint(x: corner.x, y: corner.y + 5))
+        path.addQuadCurve(to: CGPoint(x: corner.x + 5, y: corner.y), control: corner)
+        path.addLine(to: right)
+        return path
+    }
+}
+
+// MARK: - Lightweight Linked Task Sheet (Opened from Chat Chips, Document Sheet & Channel Hub)
+
+private struct TaskLinkDetailSheet: View {
+    let taskID: UUID
+    @ObservedObject var taskStore: TaskStore
+    @ObservedObject var documentStore: DocumentStore
+    let palette: UltronPalette
+    let onToggleComplete: (UltronTask) -> Void
+    let onDispatchToUltron: (UltronTask) -> Void
+    let onOpenDocument: (UltronDocument) -> Void
+    let onOpenTasksTab: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    private var task: UltronTask? {
+        taskStore.tasks.first(where: { $0.id == taskID })
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let task {
+                    let isResolved = (task.status == .resolved)
+                    let linkedDocs = documentStore.documents(forTaskID: task.id)
+
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 18) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 8) {
+                                    statusBadge(for: task.status)
+                                    if let channelName = task.channelName, !channelName.isEmpty {
+                                        Text("# \(channelName)")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(palette.secondaryInk)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 3.5)
+                                            .background(palette.surfaceSoft, in: Capsule())
+                                    }
+                                    if let due = task.dueLabel, !due.isEmpty {
+                                        Text(due)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(Color.amberWarm)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 3.5)
+                                            .background(palette.amberWash, in: Capsule())
+                                    }
+                                }
+
+                                Text(verbatim: task.trimmedTitle)
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(palette.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                if let note = task.trimmedNote {
+                                    Text(verbatim: note)
+                                        .font(.subheadline)
+                                        .foregroundStyle(palette.secondaryInk)
+                                        .lineSpacing(4)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                            .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .stroke(palette.hairline, lineWidth: 0.7)
+                            )
+
+                            if !linkedDocs.isEmpty {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text("关联协作文档")
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(palette.secondaryInk)
+                                        .padding(.horizontal, 4)
+
+                                    ForEach(linkedDocs) { doc in
+                                        InlineDocumentPreviewCard(
+                                            document: doc,
+                                            palette: palette,
+                                            showBranchLine: false
+                                        ) {
+                                            onOpenDocument(doc)
+                                        }
+                                    }
+                                }
+                            }
+
+                            VStack(spacing: 10) {
+                                Button {
+                                    onToggleComplete(task)
+                                    dismiss()
+                                } label: {
+                                    HStack(spacing: 7) {
+                                        Image(systemName: isResolved ? "arrow.uturn.backward.circle.fill" : "checkmark.circle.fill")
+                                            .font(.system(size: 16, weight: .semibold))
+                                        Text(isResolved ? "重新打开任务" : "确认完成")
+                                            .font(.subheadline.weight(.semibold))
+                                    }
+                                    .foregroundStyle(isResolved ? palette.composerActionForeground : Color.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 13)
+                                    .background(
+                                        isResolved ? palette.composerActionFill : Color.jade,
+                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    )
+                                }
+                                .buttonStyle(PressScaleStyle(scale: 0.97))
+
+                                HStack(spacing: 10) {
+                                    if !isResolved {
+                                        Button {
+                                            onDispatchToUltron(task)
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: "sparkles")
+                                                    .font(.system(size: 12.5, weight: .semibold))
+                                                Text("交给 Ultron 推进")
+                                                    .font(.footnote.weight(.medium))
+                                            }
+                                            .foregroundStyle(palette.ink)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 11)
+                                            .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        }
+                                        .buttonStyle(PressScaleStyle(scale: 0.97))
+                                    }
+
+                                    Button {
+                                        onOpenTasksTab()
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "checklist")
+                                                .font(.system(size: 12.5, weight: .semibold))
+                                            Text("在任务页查看")
+                                                .font(.footnote.weight(.medium))
+                                        }
+                                        .foregroundStyle(palette.ink)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 11)
+                                        .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    }
+                                    .buttonStyle(PressScaleStyle(scale: 0.97))
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.top, 12)
+                        .padding(.bottom, 28)
+                    }
+                    .background(palette.paper.ignoresSafeArea())
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "checkmark.circle")
+                            .font(.title2)
+                            .foregroundStyle(palette.tertiaryInk)
+                        Text("该任务已移除")
+                            .font(.subheadline)
+                            .foregroundStyle(palette.secondaryInk)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.paper.ignoresSafeArea())
+                }
+            }
+            .navigationTitle("任务详情")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(palette.ink)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .modifier(UltronSheetCornerModifier())
+    }
+
+    private func statusBadge(for status: UltronTaskStatus) -> some View {
+        let label: String
+        let fg: Color
+        let bg: Color
+        switch status {
+        case .active:
+            label = "进行中"
+            fg = .vermilion
+            bg = palette.vermilionWash
+        case .awaitingReview:
+            label = "待审阅"
+            fg = .amberWarm
+            bg = palette.amberWash
+        case .resolved:
+            label = "已完成"
+            fg = .jade
+            bg = palette.jadeWash
+        }
+        return Text(label)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(fg)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3.5)
+            .background(bg, in: Capsule())
     }
 }
 
