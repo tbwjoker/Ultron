@@ -1236,7 +1236,7 @@ struct TaskThreadSheetView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9.5)
                     .background(
-                        palette.userBubble,
+                        channelTint.userBubbleBackground(for: palette.scheme),
                         in: RoundedRectangle(cornerRadius: 18, style: .continuous)
                     )
                     .overlay {
