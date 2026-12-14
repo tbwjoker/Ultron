@@ -50,6 +50,8 @@ enum PreviewScene: String {
     case v220DuetDocSheet = "v220-duet-doc-sheet"
     case v220DuetNotes = "v220-duet-notes"
     case v220DuetWorkspace = "v220-duet-workspace"
+    case approvalCard = "approval-card"
+    case clarifyCard = "clarify-card"
 
     static var current: PreviewScene? {
         let args = ProcessInfo.processInfo.arguments
@@ -501,6 +503,49 @@ enum PreviewScene: String {
             kind: .approval,
             title: "确认写入服务端发布归档",
             detail: "Hermes 请求将 Ultron v1.0.0 发布说明写入 releases/v1.0.0.md",
+            timestamp: Date()
+        )
+    }
+
+    static var sampleApprovalRequest: ApprovalRequest {
+        ApprovalRequest(
+            id: "srq-preview-approval-01",
+            sessionID: primarySessionID,
+            requestID: "req-preview-01",
+            kind: .command,
+            command: "git status --short && ./Scripts/check-sessions.sh\n# 验证发布归档前的所有本地改动与会话测试",
+            description: "执行会话回归检查并核对工作区状态",
+            choices: [.once, .session, .always, .deny],
+            risk: "medium",
+            toolName: "terminal",
+            timestamp: Date()
+        )
+    }
+
+    static var sampleClarifyRequest: ClarifyRequest {
+        ClarifyRequest(
+            id: "srq-preview-clarify-01",
+            sessionID: primarySessionID,
+            questions: [
+                ClarifyQuestion(
+                    qid: "slot",
+                    question: "明天评审会更希望安排在哪个时段？",
+                    choices: ["上午 10:00", "下午 14:30", "改到周三"],
+                    multiSelect: false
+                ),
+                ClarifyQuestion(
+                    qid: "topics",
+                    question: "需要同步哪几项议题？",
+                    choices: ["移动端审批交互", "iOS / macOS 打包检查", "云同步回归"],
+                    multiSelect: true
+                ),
+                ClarifyQuestion(
+                    qid: "note",
+                    question: "还有什么要补充给参会人的吗？",
+                    choices: nil,
+                    multiSelect: false
+                )
+            ],
             timestamp: Date()
         )
     }

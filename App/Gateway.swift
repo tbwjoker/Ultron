@@ -394,6 +394,16 @@ import CryptoKit
     }
     private var streaming=false
     private var grace:Task<Void,Never>?
+    private struct PendingServerRequest {
+        let id: String
+        let sessionID: String
+        let requestID: String?
+        let method: String
+        var receivedAcked: Bool = false
+    }
+    private var pendingServerRequests: [String: PendingServerRequest] = [:]
+    private static let turnTimeoutSeconds = 120
+    var hasPendingServerRequests: Bool { !pendingServerRequests.isEmpty }
     func networkChangedDuringOperation() {
         if streaming {
             directChannel?.detachForNetworkChange()
@@ -404,10 +414,10 @@ import CryptoKit
         } else {
             resetDirectChannel()
         }
-        guard streaming, grace == nil else {return}
+        guard streaming, !hasPendingServerRequests, grace == nil else {return}
         grace=Task { [weak self] in
             do {try await Task.sleep(for:.seconds(5))} catch {return}
-            guard !Task.isCancelled,let self,self.streaming else {return}
+            guard !Task.isCancelled,let self,self.streaming,!self.hasPendingServerRequests else {return}
             self.close()
         }
     }
@@ -417,7 +427,7 @@ import CryptoKit
     }
     // Only called when no other operation owns the WebSocket reader.
     func stillConnected() async -> Bool {
-        guard !streaming,!running,sessionID != nil,let ws=socket,ws.running else {return false}
+        guard !streaming,!running,!hasPendingServerRequests,sessionID != nil,let ws=socket,ws.running else {return false}
         #if !SESSION_TEST
         guard let v=loadStoredCredentials(),v.expires_at > Date().timeIntervalSince1970+60 else {return false}
         #endif
@@ -440,6 +450,8 @@ import CryptoKit
     func close() {
         clearGrace()
         deadline?.cancel()
+        deadline = nil
+        pendingServerRequests.removeAll()
         socket?.close()
         socket = nil
         sessionID = nil
@@ -448,6 +460,15 @@ import CryptoKit
     }
     typealias Object = [String:Any]
     private func read(_ ws:ChatSocket) async throws -> Object {
+        #if SESSION_TEST
+        if case .test(let f) = ws {
+            while f.queue.isEmpty && f.waitForQueue {
+                try Task.checkCancellation()
+                if !f.isAlive { throw GateError.unavailable }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        #endif
         let data = try await ws.read()
         guard let frame = try JSONSerialization.jsonObject(with:data) as? Object else { throw GateError.invalid }
         lastSocketActivity = ContinuousClock().now
@@ -461,6 +482,18 @@ import CryptoKit
         try await ws.send(String(decoding:bytes,as:UTF8.self))
         lastSocketActivity = ContinuousClock().now
         return id
+    }
+    private func sendServerReply(_ ws: ChatSocket, id: String, result: Object) async throws {
+        let body: Object = ["jsonrpc": "2.0", "id": id, "result": result]
+        let bytes = try JSONSerialization.data(withJSONObject: body)
+        try await ws.send(String(decoding: bytes, as: UTF8.self))
+        lastSocketActivity = ContinuousClock().now
+    }
+    private func sendServerError(_ ws: ChatSocket, id: String, code: Int, message: String) async throws {
+        let body: Object = ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]
+        let bytes = try JSONSerialization.data(withJSONObject: body)
+        try await ws.send(String(decoding: bytes, as: UTF8.self))
+        lastSocketActivity = ContinuousClock().now
     }
     private func dial() async throws -> ChatSocket {
         #if SESSION_TEST
@@ -761,6 +794,19 @@ import CryptoKit
             }
         } catch {close();throw error}
     }
+    private func negotiateCapabilities(_ ws: ChatSocket) async throws {
+        let id = try await rpc(ws, "client.capabilities", ["server_requests": true])
+        while true {
+            let f = try await read(ws)
+            guard f["id"] as? Int == id else { continue }
+            if f["error"] != nil {
+                recordDiagnostic("capabilities.unsupported")
+            } else {
+                recordDiagnostic("capabilities.ok")
+            }
+            return
+        }
+    }
     private func open() async throws -> ChatSocket {
         if let socket {
             if socket.running { return socket }
@@ -775,6 +821,7 @@ import CryptoKit
             break
         }
         lastSocketActivity = ContinuousClock().now
+        try await negotiateCapabilities(ws)
         return ws
     }
     private func request(_ ws:ChatSocket,_ method:String,_ params:Object) async throws -> Object {
@@ -786,7 +833,28 @@ import CryptoKit
             return result
         }
     }
+    private func registerPendingServerRequest(_ request: ServerRequest) {
+        switch request {
+        case .approval(let approval):
+            pendingServerRequests[approval.id] = PendingServerRequest(
+                id: approval.id,
+                sessionID: approval.sessionID,
+                requestID: approval.requestID,
+                method: "approval",
+                receivedAcked: false
+            )
+        case .clarify(let clarify):
+            pendingServerRequests[clarify.id] = PendingServerRequest(
+                id: clarify.id,
+                sessionID: clarify.sessionID,
+                requestID: nil,
+                method: "clarify",
+                receivedAcked: false
+            )
+        }
+    }
     private func attach(_ ws:ChatSocket,stored:String?) async throws -> Transcript {
+        pendingServerRequests.removeAll()
         var params:Object=authority ? ["source":"gui"] : ["cols":96,"source":"desktop"]
         if let stored {
             params["session_id"]=stored
@@ -803,7 +871,7 @@ import CryptoKit
             filled["messages_omitted"]=false
             snapshot=try Transcript(filled,requested:stored)
         }
-        guard let snapshot else {throw GateError.invalid}
+        guard var snapshot else {throw GateError.invalid}
         if stored != nil && !snapshot.running && snapshot.lines.isEmpty && (data["message_count"] as? Int ?? 0)>0 {throw GateError.invalid}
         if snapshot.stored != selected { try select(snapshot.stored) }
         if let opening=Conversation.clean(snapshot.lines.first(where:{$0.mine})?.text) {
@@ -811,7 +879,31 @@ import CryptoKit
         }
         sessionID=snapshot.runtime
         running=snapshot.running
+        if let rawOpenRequests = data["open_requests"] as? [Object], !rawOpenRequests.isEmpty {
+            var parsedOpen: [ServerRequest] = []
+            for item in rawOpenRequests {
+                guard let reqID = item["id"] as? String, !reqID.isEmpty,
+                      let method = item["method"] as? String else { continue }
+                let reqParams = item["params"] as? Object
+                if let parsed = Self.parseServerRequest(
+                    id: reqID,
+                    method: method,
+                    params: reqParams,
+                    defaultSessionID: snapshot.runtime
+                ) {
+                    parsedOpen.append(parsed)
+                    registerPendingServerRequest(parsed)
+                } else {
+                    try? await sendServerError(ws, id: reqID, code: -32601, message: "unsupported")
+                }
+            }
+            snapshot.openRequests = parsedOpen
+        }
         return snapshot
+    }
+    private func pauseTurnDeadline() {
+        deadline?.cancel()
+        deadline = nil
     }
     private func timeout(_ seconds:Int) {
         deadline?.cancel()
@@ -821,6 +913,7 @@ import CryptoKit
         }
     }
     private func isSocketIdle(now: ContinuousClock.Instant = ContinuousClock().now) -> Bool {
+        if hasPendingServerRequests { return false }
         guard let last = lastSocketActivity else { return true }
         return last.duration(to: now) > idleProbeThreshold
     }
@@ -937,15 +1030,108 @@ import CryptoKit
         }
         return ws
     }
+    /// Notifies Hermes that an approval card has appeared on screen so the server can start its timeout clock.
+    func notifyApprovalReceived(_ request: ApprovalRequest) async {
+        guard let ws = socket, ws.running,
+              var entry = pendingServerRequests[request.id],
+              !entry.receivedAcked else { return }
+        entry.receivedAcked = true
+        pendingServerRequests[request.id] = entry
+        let sid = request.sessionID.isEmpty ? (sessionID ?? "") : request.sessionID
+        guard !sid.isEmpty, !request.requestID.isEmpty else { return }
+        _ = try? await rpc(ws, "approval.received", [
+            "session_id": sid,
+            "request_id": request.requestID
+        ])
+    }
+
+    /// Sends the JSON-RPC reply frame for an approval request on the active WebSocket.
+    /// Never sends command text back to the server.
+    func respondToApproval(
+        _ request: ApprovalRequest,
+        choice: ApprovalChoice,
+        reason: String? = nil
+    ) async throws {
+        guard let ws = socket, ws.running else {
+            pendingServerRequests.removeValue(forKey: request.id)
+            throw GateError.unavailable
+        }
+        guard pendingServerRequests.removeValue(forKey: request.id) != nil else {
+            return
+        }
+        var result: Object = ["choice": choice.rawValue]
+        if choice == .deny, request.supportsDenyReason,
+           let trimmedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedReason.isEmpty {
+            result["reason"] = trimmedReason
+        }
+        do {
+            try await sendServerReply(ws, id: request.id, result: result)
+            if pendingServerRequests.isEmpty && streaming {
+                timeout(Self.turnTimeoutSeconds)
+            }
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    /// Sends the JSON-RPC reply frame for a clarify request on the active WebSocket.
+    /// Passing `nil` for `answers` sends `{}` (omitting `"answers"`), indicating full cancellation.
+    func respondToClarify(
+        _ request: ClarifyRequest,
+        answers: [String: String?]?
+    ) async throws {
+        guard let ws = socket, ws.running else {
+            pendingServerRequests.removeValue(forKey: request.id)
+            throw GateError.unavailable
+        }
+        guard pendingServerRequests.removeValue(forKey: request.id) != nil else {
+            return
+        }
+        var result: Object = [:]
+        if let answers {
+            var encoded: Object = [:]
+            for question in request.questions {
+                if let raw = answers[question.qid] ?? nil {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    encoded[question.qid] = trimmed.isEmpty ? NSNull() : trimmed
+                } else {
+                    encoded[question.qid] = NSNull()
+                }
+            }
+            for (qid, value) in answers where encoded[qid] == nil {
+                if let raw = value {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    encoded[qid] = trimmed.isEmpty ? NSNull() : trimmed
+                } else {
+                    encoded[qid] = NSNull()
+                }
+            }
+            result["answers"] = encoded
+        }
+        do {
+            try await sendServerReply(ws, id: request.id, result: result)
+            if pendingServerRequests.isEmpty && streaming {
+                timeout(Self.turnTimeoutSeconds)
+            }
+        } catch {
+            close()
+            throw error
+        }
+    }
+
     func turn(
         _ text: String,
         update: (String) -> Void,
         onActivity: ((ActivityStep) -> Void)? = nil,
-        onApproval: ((ApprovalNotice) -> Void)? = nil
+        onApproval: ((ApprovalNotice) -> Void)? = nil,
+        onServerRequest: ((ServerRequest) -> Void)? = nil,
+        onServerRequestCancel: ((ServerRequestCancel) -> Void)? = nil
     ) async throws {
         deltaCount = 0
-        timeout(120)
-        defer {deadline?.cancel()}
+        timeout(Self.turnTimeoutSeconds)
+        defer { pauseTurnDeadline() }
         do {
             let ws = try await prepareSocketForTurn()
             guard !running else {throw GateError.unavailable}
@@ -953,54 +1139,187 @@ import CryptoKit
             var params:Object = ["session_id":sid,"text":text]
             if authority { params["submission_id"] = UUID().uuidString.lowercased() }
             if let key=selected,openings[key]==nil,let summary=Conversation.clean(text) {openings[key]=summary}
+            pendingServerRequests.removeAll()
             streaming=true
-            defer {clearGrace();streaming=false}
+            defer {
+                clearGrace()
+                streaming=false
+                pendingServerRequests.removeAll()
+            }
             // Point of no return: never retry after prompt.submit has been written.
             let id = try await rpc(ws,"prompt.submit",params)
-            var answer = ""
-            var tracker = ActivityTracker()
-            while true {
-                let f = try await read(ws)
-                if f["id"] as? Int == id && f["error"] != nil { throw GateError.invalid }
-                guard f["method"] as? String == "event",let e = f["params"] as? Object,e["session_id"] as? String == sid else { continue }
-                let payload = e["payload"] as? Object
-                let fragment = payload?["text"] as? String ?? ""
-                let eventType = e["type"] as? String ?? ""
-                switch eventType {
-                case "message.delta":
-                    guard !fragment.isEmpty else { continue }
-                    clearGrace()
-                    deltaCount += 1
-                    answer += fragment
-                    update(answer)
-                    await Task.yield()
-                case "message.complete":
-                    guard payload?["error"] == nil || payload?["error"] is NSNull else { throw GateError.invalid }
-                    guard !fragment.isEmpty || !answer.isEmpty else { throw GateError.invalid }
-                    update(fragment.isEmpty ? answer : fragment)
-                    recordDiagnostic("turn.ok")
-                    return
-                case "approval.request", "clarify.request":
-                    if let onApproval {
-                        let kind: ApprovalNotice.Kind = (eventType == "clarify.request") ? .clarify : .approval
-                        onApproval(Self.parseApprovalNotice(kind: kind, payload: payload))
-                    }
-                    throw GateError.cancelled
-                case "error": throw GateError.invalid
-                default:
-                    if let step = tracker.consume(type: eventType, event: e, payload: payload) {
-                        clearGrace()
-                        if let onActivity {
-                            onActivity(step)
-                            await Task.yield()
-                        }
-                    }
+            try await withTaskCancellationHandler {
+                try await runEventLoop(
+                    ws: ws,
+                    sid: sid,
+                    submitRPCID: id,
+                    update: update,
+                    onActivity: onActivity,
+                    onApproval: onApproval,
+                    onServerRequest: onServerRequest,
+                    onServerRequestCancel: onServerRequestCancel
+                )
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.close()
                 }
             }
         } catch {
             recordDiagnostic("turn.\(Self.errorCode(error))")
             close()
             throw error
+        }
+    }
+
+    /// Continues listening to an already-attached running session (e.g. after `session.resume` returns `open_requests`).
+    func continueTurn(
+        update: (String) -> Void,
+        onActivity: ((ActivityStep) -> Void)? = nil,
+        onApproval: ((ApprovalNotice) -> Void)? = nil,
+        onServerRequest: ((ServerRequest) -> Void)? = nil,
+        onServerRequestCancel: ((ServerRequestCancel) -> Void)? = nil
+    ) async throws {
+        guard let ws = socket, ws.running, let sid = sessionID else {
+            throw GateError.unavailable
+        }
+        deltaCount = 0
+        if hasPendingServerRequests {
+            pauseTurnDeadline()
+        } else {
+            timeout(Self.turnTimeoutSeconds)
+        }
+        defer { pauseTurnDeadline() }
+        streaming = true
+        defer {
+            clearGrace()
+            streaming = false
+            pendingServerRequests.removeAll()
+        }
+        do {
+            try await withTaskCancellationHandler {
+                try await runEventLoop(
+                    ws: ws,
+                    sid: sid,
+                    submitRPCID: nil,
+                    update: update,
+                    onActivity: onActivity,
+                    onApproval: onApproval,
+                    onServerRequest: onServerRequest,
+                    onServerRequestCancel: onServerRequestCancel
+                )
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.close()
+                }
+            }
+        } catch {
+            recordDiagnostic("turn.\(Self.errorCode(error))")
+            close()
+            throw error
+        }
+    }
+
+    private func runEventLoop(
+        ws: ChatSocket,
+        sid: String,
+        submitRPCID: Int?,
+        update: (String) -> Void,
+        onActivity: ((ActivityStep) -> Void)?,
+        onApproval: ((ApprovalNotice) -> Void)?,
+        onServerRequest: ((ServerRequest) -> Void)?,
+        onServerRequestCancel: ((ServerRequestCancel) -> Void)?
+    ) async throws {
+        var answer = ""
+        var tracker = ActivityTracker()
+        while true {
+            try Task.checkCancellation()
+            let f = try await read(ws)
+            if let submitRPCID, f["id"] as? Int == submitRPCID && f["error"] != nil {
+                throw GateError.invalid
+            }
+            if let cancel = Self.parseServerRequestCancel(
+                frame: f,
+                sessionID: sid,
+                storedSessionID: selected,
+                knownRequestIDs: Set(pendingServerRequests.keys)
+            ) {
+                pendingServerRequests.removeValue(forKey: cancel.id)
+                if pendingServerRequests.isEmpty && streaming {
+                    timeout(Self.turnTimeoutSeconds)
+                }
+                onServerRequestCancel?(cancel)
+                await Task.yield()
+                continue
+            }
+            if let reqID = f["id"] as? String, !reqID.isEmpty,
+               let reqMethod = f["method"] as? String,
+               reqMethod != "event" {
+                let reqParams = f["params"] as? Object
+                if reqMethod == "approval" || reqMethod == "clarify" {
+                    let reqSession = (reqParams?["session_id"] as? String)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let reqSession, !reqSession.isEmpty, reqSession != sid, reqSession != selected {
+                        continue
+                    }
+                    if let parsed = Self.parseServerRequest(
+                        id: reqID,
+                        method: reqMethod,
+                        params: reqParams,
+                        defaultSessionID: sid
+                    ) {
+                        registerPendingServerRequest(parsed)
+                        pauseTurnDeadline()
+                        clearGrace()
+                        onServerRequest?(parsed)
+                        await Task.yield()
+                        continue
+                    }
+                }
+                try await sendServerError(ws, id: reqID, code: -32601, message: "unsupported")
+                recordDiagnostic("srq.unsupported")
+                continue
+            }
+            guard f["method"] as? String == "event",
+                  let e = f["params"] as? Object,
+                  e["session_id"] as? String == sid else { continue }
+            let payload = e["payload"] as? Object
+            let fragment = payload?["text"] as? String ?? ""
+            let eventType = e["type"] as? String ?? ""
+            switch eventType {
+            case "message.delta":
+                guard !fragment.isEmpty else { continue }
+                clearGrace()
+                deltaCount += 1
+                answer += fragment
+                update(answer)
+                await Task.yield()
+            case "message.complete":
+                guard payload?["error"] == nil || payload?["error"] is NSNull else { throw GateError.invalid }
+                if submitRPCID != nil {
+                    guard !fragment.isEmpty || !answer.isEmpty else { throw GateError.invalid }
+                }
+                if !fragment.isEmpty || !answer.isEmpty {
+                    update(fragment.isEmpty ? answer : fragment)
+                }
+                running = false
+                recordDiagnostic("turn.ok")
+                return
+            case "approval.request", "clarify.request":
+                if let onApproval {
+                    let kind: ApprovalNotice.Kind = (eventType == "clarify.request") ? .clarify : .approval
+                    onApproval(Self.parseApprovalNotice(kind: kind, payload: payload))
+                }
+                throw GateError.cancelled
+            case "error": throw GateError.invalid
+            default:
+                if let step = tracker.consume(type: eventType, event: e, payload: payload) {
+                    clearGrace()
+                    if let onActivity {
+                        onActivity(step)
+                        await Task.yield()
+                    }
+                }
+            }
         }
     }
 
@@ -1013,20 +1332,220 @@ import CryptoKit
         #"(?i)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|password|passwd|authorization|cookie)\s*[:=]\s*\S+"#
     ].compactMap { try? NSRegularExpression(pattern: $0) }
 
-    private static func sanitizeDisplayText(_ value: Any?, limit: Int) -> String? {
-        guard let raw = value as? String, limit > 0 else { return nil }
-        var text = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        guard !text.isEmpty else { return nil }
+    private static func redactSecrets(in input: String) -> String {
+        var text = input
         for regex in redactionPatterns {
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "[已隐藏]")
         }
+        return text
+    }
+
+    private static func sanitizeDisplayText(_ value: Any?, limit: Int) -> String? {
+        guard let raw = value as? String, limit > 0 else { return nil }
+        var text = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !text.isEmpty else { return nil }
+        text = redactSecrets(in: text)
         text = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         guard !text.isEmpty, text != "[已隐藏]" else { return nil }
         if text.count > limit {
             return limit > 1 ? String(text.prefix(limit - 1)) + "…" : String(text.prefix(limit))
         }
         return text
+    }
+
+    private static func sanitizeMultilineDisplayText(_ value: Any?, limit: Int) -> String? {
+        guard let raw = value as? String, limit > 0 else { return nil }
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+        let redacted = redactSecrets(in: normalized).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !redacted.isEmpty else { return nil }
+        if redacted.count > limit {
+            return limit > 1 ? String(redacted.prefix(limit - 1)) + "…" : String(redacted.prefix(limit))
+        }
+        return redacted
+    }
+
+    private static func parseServerRequest(
+        id: String,
+        method: String,
+        params: Object?,
+        defaultSessionID: String
+    ) -> ServerRequest? {
+        switch method {
+        case "approval":
+            return .approval(parseApprovalRequest(id: id, params: params, defaultSessionID: defaultSessionID))
+        case "clarify":
+            return .clarify(parseClarifyRequest(id: id, params: params, defaultSessionID: defaultSessionID))
+        default:
+            return nil
+        }
+    }
+
+    private static func parseApprovalRequest(
+        id: String,
+        params: Object?,
+        defaultSessionID: String
+    ) -> ApprovalRequest {
+        let rawSession = (params?["session_id"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSession = (rawSession?.isEmpty == false) ? rawSession! : defaultSessionID
+
+        let rawRequestID = (params?["request_id"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedRequestID = (rawRequestID?.isEmpty == false) ? rawRequestID! : id
+
+        let command = sanitizeMultilineDisplayText(params?["command"], limit: 2000)
+        let description = sanitizeDisplayText(params?["description"], limit: 240)
+            ?? sanitizeDisplayText(params?["title"], limit: 240)
+            ?? sanitizeDisplayText(params?["summary"], limit: 240)
+        let risk = sanitizeDisplayText(params?["risk"], limit: 120)
+        let toolName = sanitizeDisplayText(params?["tool_name"], limit: 80)
+            ?? extractNestedLabel(params?["tool"], limit: 80)
+
+        var parsedChoices: [ApprovalChoice] = []
+        if let rawChoices = params?["choices"] as? [String] {
+            for item in rawChoices {
+                let normalized = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if let choice = ApprovalChoice(rawValue: normalized), !parsedChoices.contains(choice) {
+                    parsedChoices.append(choice)
+                }
+            }
+        }
+        if parsedChoices.isEmpty {
+            parsedChoices = [.once, .deny]
+        }
+
+        let rawKind = (params?["kind"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? "command"
+        let kind: ApprovalRequest.Kind
+        switch rawKind {
+        case "access":
+            let path = sanitizeDisplayText(params?["path"], limit: 500)
+            let rawAccess = (params?["access"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let accessMode = rawAccess.flatMap(ApprovalRequest.AccessMode.init(rawValue:))
+            kind = .access(path: path, access: accessMode)
+        case "network":
+            let host = sanitizeDisplayText(params?["host"], limit: 240)
+            let label = sanitizeDisplayText(params?["label"], limit: 240)
+            kind = .network(host: host, label: label)
+        default:
+            kind = .command
+        }
+
+        return ApprovalRequest(
+            id: id,
+            sessionID: resolvedSession,
+            requestID: resolvedRequestID,
+            kind: kind,
+            command: command,
+            description: description,
+            choices: parsedChoices,
+            risk: risk,
+            toolName: toolName,
+            timestamp: Date()
+        )
+    }
+
+    private static func parseClarifyRequest(
+        id: String,
+        params: Object?,
+        defaultSessionID: String
+    ) -> ClarifyRequest {
+        let rawSession = (params?["session_id"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSession = (rawSession?.isEmpty == false) ? rawSession! : defaultSessionID
+
+        var questions: [ClarifyQuestion] = []
+        if let rawQuestions = params?["questions"] as? [Object] {
+            for (index, item) in rawQuestions.enumerated() {
+                let rawQid = (item["qid"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let qid = (rawQid?.isEmpty == false) ? rawQid! : "q\(index + 1)"
+                let questionText = sanitizeDisplayText(item["question"], limit: 400)
+                    ?? sanitizeDisplayText(item["prompt"], limit: 400)
+                    ?? "请补充说明"
+                let choices: [String]? = (item["choices"] as? [String]).flatMap { list in
+                    let sanitized = list.compactMap { sanitizeDisplayText($0, limit: 160) }
+                    return sanitized.isEmpty ? nil : sanitized
+                }
+                let multiSelect: Bool = {
+                    if let num = item["multi_select"] as? NSNumber,
+                       CFGetTypeID(num) == CFBooleanGetTypeID() {
+                        return num.boolValue
+                    }
+                    return false
+                }()
+                questions.append(
+                    ClarifyQuestion(
+                        qid: qid,
+                        question: questionText,
+                        choices: choices,
+                        multiSelect: multiSelect
+                    )
+                )
+            }
+        } else if let fallbackQuestion = sanitizeDisplayText(params?["question"], limit: 400)
+            ?? sanitizeDisplayText(params?["prompt"], limit: 400) {
+            questions.append(ClarifyQuestion(qid: "q1", question: fallbackQuestion))
+        }
+
+        return ClarifyRequest(
+            id: id,
+            sessionID: resolvedSession,
+            questions: questions,
+            timestamp: Date()
+        )
+    }
+
+    private static func parseServerRequestCancel(
+        frame: Object,
+        sessionID: String,
+        storedSessionID: String?,
+        knownRequestIDs: Set<String>
+    ) -> ServerRequestCancel? {
+        let method = frame["method"] as? String
+        let fields: Object
+        let frameSession: String?
+
+        if method == "request.cancel" {
+            let params = frame["params"] as? Object
+            fields = (params?["payload"] as? Object) ?? params ?? frame
+            frameSession = (params?["session_id"] as? String) ?? (fields["session_id"] as? String)
+        } else if method == "event",
+                  let e = frame["params"] as? Object,
+                  e["type"] as? String == "request.cancel" {
+            fields = (e["payload"] as? Object) ?? e
+            frameSession = (e["session_id"] as? String) ?? (fields["session_id"] as? String)
+        } else {
+            return nil
+        }
+
+        guard let rawID = fields["id"] as? String else { return nil }
+        let cancelID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cancelID.isEmpty else { return nil }
+
+        if !knownRequestIDs.contains(cancelID),
+           let s = frameSession?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !s.isEmpty,
+           s != sessionID,
+           s != storedSessionID {
+            return nil
+        }
+
+        let cancelMethod = (fields["method"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = sanitizeDisplayText(fields["reason"], limit: 160)
+        return ServerRequestCancel(
+            id: cancelID,
+            method: (cancelMethod?.isEmpty == false) ? cancelMethod : nil,
+            reason: reason
+        )
     }
 
     private static func extractNestedLabel(_ value: Any?, limit: Int) -> String? {

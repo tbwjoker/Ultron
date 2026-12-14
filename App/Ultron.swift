@@ -788,6 +788,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var expandedLineageLineIDs: Set<UUID> = []
     @State private var expandedContextLineIDs: Set<UUID> = []
     @State private var activeApprovalNotice: ApprovalNotice?
+    @State private var pendingServerRequests: [ServerRequest] = []
+    @State private var isSubmittingServerRequestID: String?
+    @State private var activeTurnTask: Task<Void, Never>?
+    @State private var activeTurnGeneration = 0
     @State private var activeReplyQuote: ReplyQuoteContext?
     @State private var queuedPrompts: [String] = []
     @State private var queueDrainTask: Task<Void, Never>?
@@ -1140,7 +1144,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var canSendNow: Bool {
-        !trimmed.isEmpty && !isSending && !probing && !syncState.isForegroundSyncing && !requiresExplicitSyncBeforeSend
+        !trimmed.isEmpty && !isSending && !probing && !syncState.isForegroundSyncing && !requiresExplicitSyncBeforeSend && pendingServerRequests.isEmpty
     }
 
     private var composerActionState: ComposerActionState {
@@ -1156,6 +1160,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var assistantActivityStatus: String? {
+        if let activeRequest = pendingServerRequests.first {
+            switch activeRequest {
+            case .approval: return "等待您确认"
+            case .clarify: return "等待您补充"
+            }
+        }
         if isSending {
             if let last = lines.last, !last.mine {
                 if !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1687,7 +1697,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             queueDrainTask?.cancel()
             cancelSilentHistoryPrewarm()
             needsSync = activeSessionID != nil
-            if !isSending { gateway.close() }
+            if !isSending {
+                clearPendingServerRequests()
+                gateway.close()
+            } else if !pendingServerRequests.isEmpty {
+                cancelActiveTurnIfNeeded(closeGateway: true)
+            }
             Task {
                 await cloudSync.flush(
                     gateway: gateway,
@@ -4739,7 +4754,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         showDropletInset: Bool
     ) -> some View {
         VStack(spacing: 8) {
-            if let notice = activeApprovalNotice {
+            if let request = pendingServerRequests.first {
+                serverRequestCard(request)
+                    .id(request.id)
+                    .padding(.horizontal, 16)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                    )
+            } else if let notice = activeApprovalNotice {
                 approvalNoticeCard(notice)
                     .padding(.horizontal, 16)
                     .transition(
@@ -5529,6 +5553,341 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         .shadow(color: palette.shadow, radius: 14, x: 0, y: 6)
     }
 
+    @ViewBuilder
+    private func serverRequestCard(_ request: ServerRequest) -> some View {
+        switch request {
+        case .approval(let approval):
+            ApprovalRequestCard(
+                request: approval,
+                palette: palette,
+                isSubmitting: isSubmittingServerRequestID == approval.id,
+                onAppearAck: {
+                    handleApprovalCardAppeared(approval)
+                },
+                onDecision: { choice, reason in
+                    handleApprovalDecision(approval, choice: choice, reason: reason)
+                }
+            )
+        case .clarify(let clarify):
+            ClarifyRequestCard(
+                request: clarify,
+                palette: palette,
+                isSubmitting: isSubmittingServerRequestID == clarify.id,
+                onSubmit: { answers in
+                    handleClarifySubmit(clarify, answers: answers)
+                },
+                onCancel: {
+                    handleClarifyCancel(clarify)
+                }
+            )
+        }
+    }
+
+    private func clearPendingServerRequests() {
+        if !pendingServerRequests.isEmpty || isSubmittingServerRequestID != nil {
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                pendingServerRequests.removeAll()
+                isSubmittingServerRequestID = nil
+            }
+        }
+    }
+
+    private func cancelActiveTurnIfNeeded(closeGateway: Bool = true) {
+        let hadActive = (activeTurnTask != nil || isSending || !pendingServerRequests.isEmpty)
+        activeTurnGeneration += 1
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
+        clearPendingServerRequests()
+        if isSending {
+            UltronMotion.perform(UltronMotion.crossfade, reduceMotion: reduceMotion) {
+                isSending = false
+            }
+        }
+        pendingUserLineID = nil
+        if closeGateway && hadActive {
+            gateway.close()
+        }
+    }
+
+    private func cancelActiveTurnFromUser() {
+        Haptics.soft()
+        #if DEBUG
+        if isPreviewMode {
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                isSending = false
+                pendingServerRequests.removeAll()
+                isSubmittingServerRequestID = nil
+                pendingUserLineID = nil
+            }
+            showToast("已取消当前回合", icon: "stop.circle", iconColor: palette.secondaryInk, duration: 1.8)
+            return
+        }
+        #endif
+        cancelActiveTurnIfNeeded(closeGateway: true)
+        needsSync = activeSessionID != nil
+        showToast("已取消当前回合", icon: "stop.circle", iconColor: palette.secondaryInk, duration: 1.8)
+    }
+
+    private func handleIncomingServerRequest(_ req: ServerRequest) {
+        typing = false
+        Haptics.warning()
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            activeApprovalNotice = nil
+            if let idx = pendingServerRequests.firstIndex(where: { $0.id == req.id }) {
+                pendingServerRequests[idx] = req
+            } else {
+                pendingServerRequests.append(req)
+            }
+        }
+    }
+
+    private func handleServerRequestCancelled(_ cancel: ServerRequestCancel) {
+        let existed = pendingServerRequests.contains(where: { $0.id == cancel.id })
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            pendingServerRequests.removeAll { $0.id == cancel.id }
+            if isSubmittingServerRequestID == cancel.id {
+                isSubmittingServerRequestID = nil
+            }
+        }
+        if existed {
+            let reasonLower = cancel.reason?.lowercased() ?? ""
+            let msg = reasonLower.contains("timeout") ? "请求已超时取消" : "请求已撤回"
+            showToast(msg, icon: "clock", iconColor: palette.secondaryInk, duration: 2.2)
+        }
+    }
+
+    private func handleApprovalCardAppeared(_ approval: ApprovalRequest) {
+        #if DEBUG
+        if isPreviewMode { return }
+        #endif
+        Task { @MainActor in
+            await gateway.notifyApprovalReceived(approval)
+        }
+    }
+
+    private func handleApprovalDecision(
+        _ approval: ApprovalRequest,
+        choice: ApprovalChoice,
+        reason: String?
+    ) {
+        guard isSubmittingServerRequestID == nil else { return }
+        #if DEBUG
+        if isPreviewMode {
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                pendingServerRequests.removeAll { $0.id == approval.id }
+            }
+            showToast("预览模式：已选择「\(choice.label)」")
+            return
+        }
+        #endif
+        isSubmittingServerRequestID = approval.id
+        Task { @MainActor in
+            defer {
+                if isSubmittingServerRequestID == approval.id {
+                    isSubmittingServerRequestID = nil
+                }
+            }
+            do {
+                try await gateway.respondToApproval(approval, choice: choice, reason: reason)
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    pendingServerRequests.removeAll { $0.id == approval.id }
+                }
+                if !isSending && pendingServerRequests.isEmpty && syncState == .serverRunning {
+                    scheduleSync(1)
+                }
+            } catch {
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    pendingServerRequests.removeAll { $0.id == approval.id }
+                }
+                showToast("连接已断开，未能发送确认", icon: "wifi.slash", iconColor: .amberWarm, duration: 2.8)
+            }
+        }
+    }
+
+    private func handleClarifySubmit(_ clarify: ClarifyRequest, answers: [String: String?]) {
+        guard isSubmittingServerRequestID == nil else { return }
+        #if DEBUG
+        if isPreviewMode {
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                pendingServerRequests.removeAll { $0.id == clarify.id }
+            }
+            showToast("预览模式：已提交补充说明")
+            return
+        }
+        #endif
+        isSubmittingServerRequestID = clarify.id
+        Task { @MainActor in
+            defer {
+                if isSubmittingServerRequestID == clarify.id {
+                    isSubmittingServerRequestID = nil
+                }
+            }
+            do {
+                try await gateway.respondToClarify(clarify, answers: answers)
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    pendingServerRequests.removeAll { $0.id == clarify.id }
+                }
+                if !isSending && pendingServerRequests.isEmpty && syncState == .serverRunning {
+                    scheduleSync(1)
+                }
+            } catch {
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    pendingServerRequests.removeAll { $0.id == clarify.id }
+                }
+                showToast("连接已断开，未能提交回答", icon: "wifi.slash", iconColor: .amberWarm, duration: 2.8)
+            }
+        }
+    }
+
+    private func handleClarifyCancel(_ clarify: ClarifyRequest) {
+        guard isSubmittingServerRequestID == nil else { return }
+        #if DEBUG
+        if isPreviewMode {
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                pendingServerRequests.removeAll { $0.id == clarify.id }
+            }
+            showToast("预览模式：已取消补充说明")
+            return
+        }
+        #endif
+        isSubmittingServerRequestID = clarify.id
+        Task { @MainActor in
+            defer {
+                if isSubmittingServerRequestID == clarify.id {
+                    isSubmittingServerRequestID = nil
+                }
+            }
+            do {
+                try await gateway.respondToClarify(clarify, answers: nil)
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    pendingServerRequests.removeAll { $0.id == clarify.id }
+                }
+                if !isSending && pendingServerRequests.isEmpty && syncState == .serverRunning {
+                    scheduleSync(1)
+                }
+            } catch {
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    pendingServerRequests.removeAll { $0.id == clarify.id }
+                }
+                showToast("连接已断开，未能取消追问", icon: "wifi.slash", iconColor: .amberWarm, duration: 2.8)
+            }
+        }
+    }
+
+    private func attachResumedOpenRequestsIfNeeded(snapshot: Transcript) {
+        guard !snapshot.openRequests.isEmpty else { return }
+        typing = false
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            activeApprovalNotice = nil
+            pendingServerRequests = snapshot.openRequests
+            isSubmittingServerRequestID = nil
+        }
+        if snapshot.running {
+            startContinuingResumedTurn(sessionID: snapshot.stored)
+        }
+    }
+
+    private func startContinuingResumedTurn(sessionID targetSessionID: String) {
+        poll?.cancel()
+        activeTurnGeneration += 1
+        let turnGen = activeTurnGeneration
+        activeTurnTask?.cancel()
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            isSending = true
+            syncState = .idle
+        }
+        activeTurnTask = Task {
+            let replyIndex = lines.count
+            defer {
+                if turnGen == activeTurnGeneration {
+                    activeTurnTask = nil
+                    clearPendingServerRequests()
+                    finishSendOrSync()
+                }
+            }
+            do {
+                try await gateway.continueTurn(
+                    update: { text in
+                        guard turnGen == activeTurnGeneration else { return }
+                        if lines.count == replyIndex {
+                            let replyLine = Line(mine: false, text: text)
+                            lineTimestamps[replyLine.id] = Date()
+                            UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
+                                lines.append(replyLine)
+                            }
+                        } else if lines.indices.contains(replyIndex) {
+                            lines[replyIndex].text = text
+                        }
+                    },
+                    onActivity: { step in
+                        guard turnGen == activeTurnGeneration else { return }
+                        if lines.count == replyIndex {
+                            let replyLine = Line(mine: false, text: "", steps: [step])
+                            lineTimestamps[replyLine.id] = Date()
+                            UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
+                                lines.append(replyLine)
+                            }
+                        } else if lines.indices.contains(replyIndex) {
+                            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                if let existingIdx = lines[replyIndex].steps.firstIndex(where: { $0.id == step.id }) {
+                                    lines[replyIndex].steps[existingIdx] = step
+                                } else {
+                                    lines[replyIndex].steps.append(step)
+                                }
+                            }
+                        }
+                    },
+                    onApproval: { notice in
+                        guard turnGen == activeTurnGeneration else { return }
+                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            activeApprovalNotice = notice
+                        }
+                    },
+                    onServerRequest: { req in
+                        guard turnGen == activeTurnGeneration else { return }
+                        handleIncomingServerRequest(req)
+                    },
+                    onServerRequestCancel: { cancel in
+                        guard turnGen == activeTurnGeneration else { return }
+                        handleServerRequestCancelled(cancel)
+                    }
+                )
+                guard turnGen == activeTurnGeneration else { return }
+                if lines.indices.contains(replyIndex), !lines[replyIndex].steps.isEmpty {
+                    for idx in lines[replyIndex].steps.indices where lines[replyIndex].steps[idx].state == .running {
+                        lines[replyIndex].steps[idx].state = .done
+                    }
+                }
+                if gateway.selected == targetSessionID {
+                    snapshotCache.saveLines(lines, for: targetSessionID)
+                }
+                needsSync = false
+                syncState = .idle
+                backfillLineTimestamps()
+                refreshCachedFollowUpSuggestions(allowWhileSending: true)
+            } catch is CancellationError {
+                return
+            } catch GateError.cancelled {
+                guard turnGen == activeTurnGeneration else { return }
+                if activeApprovalNotice == nil {
+                    activeApprovalNotice = ApprovalNotice(
+                        kind: .approval,
+                        title: "需要确认操作",
+                        detail: nil
+                    )
+                }
+                syncState = .failed(.approvalUnsupported)
+            } catch {
+                guard turnGen == activeTurnGeneration else { return }
+                needsSync = activeSessionID != nil
+                syncState = .failed(.network("请求中断"))
+                if needsSync && !pendingSync {
+                    scheduleSync(1)
+                }
+            }
+        }
+    }
+
     private func dismissApprovalNoticeWithUndo(_ notice: ApprovalNotice) {
         Haptics.soft()
         let hadApprovalFailure = (syncState == .failed(.approvalUnsupported))
@@ -6048,7 +6407,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private var primaryComposerAccessibilityLabel: String {
         switch composerActionState {
-        case .sending: return "正在回应"
+        case .sending: return "取消当前回合"
         case .queueReady: return "加入发送队列"
         case .needsSync: return "先同步当前对话"
         case .ready: return isEveningUnloadMode ? "发送晚间卸载" : "发送"
@@ -6185,8 +6544,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 Button(action: handlePrimaryComposerAction) {
                     ZStack {
                         if composerActionState == .sending {
-                            PulseDot(color: .white, size: 6.5, active: true)
-                                .transition(.scale(scale: 0.55).combined(with: .opacity))
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(Color.white)
+                                .transition(.scale(scale: 0.6).combined(with: .opacity))
                         } else {
                             Image(systemName: primaryComposerSymbolName)
                                 .font(.system(size: composerActionState == .needsSync ? 15 : 16, weight: .semibold))
@@ -6203,7 +6564,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .scaleEffect(sendPopScale)
                 }
                 .buttonStyle(PressScaleStyle(scale: 0.90))
-                .disabled(composerActionState == .empty || composerActionState == .sending)
+                .disabled(composerActionState == .empty)
                 .accessibilityLabel(primaryComposerAccessibilityLabel)
                 .animation(UltronMotion.resolve(UltronMotion.pop, reduceMotion: reduceMotion), value: composerActionState)
                 .onChange(of: composerActionState) { oldState, newState in
@@ -6766,6 +7127,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func handleTransportConfigChanged() {
         guard !isPreviewMode else { return }
+        cancelActiveTurnIfNeeded(closeGateway: false)
         directLatencyMs = nil
         transportConfigRevision += 1
         gateway.reloadTransport()
@@ -6915,6 +7277,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             pendingMemoryCandidate = nil
             pendingMemoryCandidateSourceSnippet = nil
             activeApprovalNotice = nil
+            pendingServerRequests = []
+            isSubmittingServerRequestID = nil
             activeReplyQuote = nil
             queuedPrompts = []
             toastNotice = nil
@@ -7626,6 +7990,23 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 currentSessionDate = Date()
                 syncState = .idle
                 presentedWorkspace = PresentedWorkspaceItem()
+            case .approvalCard:
+                let lineageLines = PreviewScene.sampleLineageLines
+                previewSessionID = PreviewScene.primarySessionID
+                lines = lineageLines
+                pendingServerRequests = [.approval(PreviewScene.sampleApprovalRequest)]
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                isSending = true
+                syncState = .idle
+            case .clarifyCard:
+                previewSessionID = PreviewScene.primarySessionID
+                lines = Array(PreviewScene.sampleLongLines.prefix(2))
+                pendingServerRequests = [.clarify(PreviewScene.sampleClarifyRequest)]
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                isSending = true
+                syncState = .idle
             }
             backfillLineTimestamps()
             if cachedFollowUpChips.isEmpty {
@@ -8022,6 +8403,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
                 currentSessionDate = history.first(where: { $0.id == targetID })?.date ?? Date()
                 activeApprovalNotice = nil
+                pendingServerRequests.removeAll()
+                isSubmittingServerRequestID = nil
                 pendingMemoryCandidate = nil
                 pendingMemoryCandidateSourceSnippet = nil
                 sessionToneOverride = nil
@@ -8126,8 +8509,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 backfillLineTimestamps()
                 refreshCachedFollowUpSuggestions()
                 scheduleDocumentIngestion(for: merged, sessionID: resumed.stored, channelName: currentTitle)
-                needsSync = resumed.running
-                if resumed.running {
+                needsSync = resumed.running || !resumed.openRequests.isEmpty
+                if !resumed.openRequests.isEmpty {
+                    syncState = resumed.running ? .serverRunning : .idle
+                    if let revisionContext {
+                        restoreRejectedRevision(revisionContext, toastMessage: "目标频道有待处理的确认请求，已保留修订指令")
+                    } else {
+                        showToast("当前频道有待处理的确认请求")
+                    }
+                    attachResumedOpenRequestsIfNeeded(snapshot: resumed)
+                } else if resumed.running {
                     syncState = .serverRunning
                     if let revisionContext {
                         restoreRejectedRevision(revisionContext, toastMessage: "目标频道仍在生成回复，已保留修订指令")
@@ -8917,6 +9308,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
         #if DEBUG
         if isPreviewMode {
+            cancelActiveTurnIfNeeded(closeGateway: false)
             UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
                 previewSessionID = nil
                 pendingChannel = pending
@@ -8941,6 +9333,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         #endif
 
         do {
+            cancelActiveTurnIfNeeded(closeGateway: false)
             syncGeneration += 1
             syncTask?.cancel()
             syncTask = nil
@@ -9043,6 +9436,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         guard item.id != activeSessionID else { return }
 
+        cancelActiveTurnIfNeeded(closeGateway: !isPreviewMode)
         isComposingInUnboundPrimaryChannel = false
         let wasUnread = channels.isUnread(item.id)
         channels.clearUnread(item.id)
@@ -9073,6 +9467,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 pendingUserLineID = nil
                 acknowledgedUserLineID = nil
                 activeApprovalNotice = nil
+                pendingServerRequests.removeAll()
+                isSubmittingServerRequestID = nil
                 pendingMemoryCandidate = nil
                 isEveningUnloadMode = false
                 expandedLineageLineIDs.removeAll()
@@ -9137,6 +9533,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func enterEmptyPrimaryChannel() {
+        cancelActiveTurnIfNeeded(closeGateway: !isPreviewMode)
         replySpeaker.stop()
         queueDrainTask?.cancel()
         queuedPrompts.removeAll()
@@ -9259,6 +9656,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func compose() {
         Haptics.tap()
+        cancelActiveTurnIfNeeded(closeGateway: !isPreviewMode)
         replySpeaker.stop()
         queueDrainTask?.cancel()
         queuedPrompts.removeAll()
@@ -9374,7 +9772,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             send()
         case .queueReady:
             enqueueCurrentDraft()
-        case .empty, .sending:
+        case .sending:
+            cancelActiveTurnFromUser()
+        case .empty:
             break
         }
     }
@@ -9406,6 +9806,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func drainNextQueuedPromptIfReady() {
         guard !queuedPrompts.isEmpty,
               !isSending,
+              pendingServerRequests.isEmpty,
               !probing,
               !syncState.isForegroundSyncing,
               syncState == .idle,
@@ -9464,7 +9865,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     ) -> Bool {
         let preservesDraft = (revisionContext != nil)
         let raw = (overrideText ?? trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty && !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else {
+        guard !raw.isEmpty && !isSending && pendingServerRequests.isEmpty && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else {
             if let revisionContext {
                 clearRevisionIfMatching(token: revisionContext.token)
             }
@@ -9747,13 +10148,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         deltas = nil
         let predecessor = cleanupHistoryTask
+        activeTurnGeneration += 1
+        let turnGen = activeTurnGeneration
+        activeTurnTask?.cancel()
 
-        Task {
+        activeTurnTask = Task {
             var replyIndex = lines.count
             var pendingStreamText: String? = nil
             var lastStreamPublish: ContinuousClock.Instant? = nil
             var streamFlushTask: Task<Void, Never>? = nil
             var didStartTurn = false
+            var handedOffOpenRequests = false
             var didBindPendingChannel = (stagedChannel == nil)
             var didBindUnboundPrimary = !shouldBindUnboundPrimary
 
@@ -9862,25 +10267,43 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
 
             defer {
-                flushPendingStreamText()
-                if let rev = revisionContext {
+                streamFlushTask?.cancel()
+                streamFlushTask = nil
+                if turnGen == activeTurnGeneration {
+                    flushPendingStreamText()
+                    if let rev = revisionContext {
+                        clearRevisionIfMatching(token: rev.token)
+                    }
+                    activeTurnTask = nil
+                    if !handedOffOpenRequests {
+                        clearPendingServerRequests()
+                    }
+                    finishSendOrSync()
+                } else if let rev = revisionContext {
                     clearRevisionIfMatching(token: rev.token)
                 }
-                finishSendOrSync()
             }
             await awaitCleanupPredecessor(predecessor)
+            guard !Task.isCancelled && turnGen == activeTurnGeneration else { return }
             var didTriggerFirstDeltaHaptic = false
             do {
                 // Guarantee the gateway is attached to the displayed target session before submitting any prompt.
                 if let targetSessionID {
                     if let inFlightRestoreTask {
                         await inFlightRestoreTask.value
-                        if syncState == .serverRunning {
+                        if !pendingServerRequests.isEmpty || syncState == .serverRunning {
+                            let hasOpenRequests = !pendingServerRequests.isEmpty
+                            handedOffOpenRequests = hasOpenRequests
                             rollbackUnsentUserLine()
                             if let rev = revisionContext {
-                                restoreRejectedRevision(rev, toastMessage: "当前频道仍在生成回复，已保留修订指令")
+                                restoreRejectedRevision(
+                                    rev,
+                                    toastMessage: hasOpenRequests
+                                        ? "当前频道有待处理的确认请求，已保留修订指令"
+                                        : "当前频道仍在生成回复，已保留修订指令"
+                                )
                             } else {
-                                showToast("当前频道仍在生成回复，稍后再试")
+                                showToast(hasOpenRequests ? "当前频道有待处理的确认请求" : "当前频道仍在生成回复，稍后再试")
                             }
                             return
                         }
@@ -9907,7 +10330,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         snapshotCache.saveLines(resumed.lines, for: resumed.stored)
 
                         let existingWithoutPending = lines.filter { $0.id != userLine.id }
-                        if resumed.running {
+                        if !resumed.openRequests.isEmpty || resumed.running {
                             let merged = mergeSyncedLines(existing: existingWithoutPending, incoming: resumed.lines)
                             lines = merged
                             confirmedEmpty = false
@@ -9919,13 +10342,25 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 draft = raw
                             }
                             needsSync = true
-                            syncState = .serverRunning
+                            syncState = resumed.running ? .serverRunning : .idle
                             if let rev = revisionContext {
-                                restoreRejectedRevision(rev, toastMessage: "当前频道仍在生成回复，已保留修订指令")
+                                restoreRejectedRevision(
+                                    rev,
+                                    toastMessage: resumed.openRequests.isEmpty
+                                        ? "当前频道仍在生成回复，已保留修订指令"
+                                        : "当前频道有待处理的确认请求，已保留修订指令"
+                                )
+                            } else if !resumed.openRequests.isEmpty {
+                                showToast("当前频道有待处理的确认请求")
                             } else {
                                 showToast("当前频道仍在生成回复，稍后再试")
                             }
-                            scheduleSync(1)
+                            if !resumed.openRequests.isEmpty {
+                                handedOffOpenRequests = true
+                                attachResumedOpenRequestsIfNeeded(snapshot: resumed)
+                            } else {
+                                scheduleSync(1)
+                            }
                             return
                         } else {
                             var merged = mergeSyncedLines(existing: existingWithoutPending, incoming: resumed.lines)
@@ -9954,6 +10389,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 try await gateway.turn(
                     s,
                     update: { text in
+                        guard turnGen == activeTurnGeneration else { return }
                         if !didBindPendingChannel || !didBindUnboundPrimary {
                             bindSessionIdentityOnceIfNeeded(replyPreview: text)
                         }
@@ -9964,6 +10400,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         scheduleThrottledStreamText(text)
                     },
                     onActivity: { step in
+                        guard turnGen == activeTurnGeneration else { return }
                         if !didBindPendingChannel || !didBindUnboundPrimary {
                             bindSessionIdentityOnceIfNeeded()
                         }
@@ -9986,6 +10423,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         }
                     },
                     onApproval: { notice in
+                        guard turnGen == activeTurnGeneration else { return }
                         let sessionID = targetSessionID ?? gateway.selected ?? activeSessionID
                         let channelLabel = activeChannelDisplayName
                         taskStore.addTask(
@@ -9999,8 +10437,20 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                             activeApprovalNotice = notice
                         }
+                    },
+                    onServerRequest: { req in
+                        guard turnGen == activeTurnGeneration else { return }
+                        if !didBindPendingChannel || !didBindUnboundPrimary {
+                            bindSessionIdentityOnceIfNeeded()
+                        }
+                        handleIncomingServerRequest(req)
+                    },
+                    onServerRequestCancel: { cancel in
+                        guard turnGen == activeTurnGeneration else { return }
+                        handleServerRequestCancelled(cancel)
                     }
                 )
+                guard turnGen == activeTurnGeneration else { return }
                 flushPendingStreamText()
                 if lines.indices.contains(replyIndex), !lines[replyIndex].steps.isEmpty {
                     for idx in lines[replyIndex].steps.indices where lines[replyIndex].steps[idx].state == .running {
@@ -10095,7 +10545,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         }
                     }
                 }
+            } catch is CancellationError {
+                return
             } catch GateError.denied {
+                guard turnGen == activeTurnGeneration else { return }
                 if !didStartTurn {
                     rollbackUnsentUserLine()
                     if let targetSessionID { pendingRestoreSessionID = targetSessionID }
@@ -10109,6 +10562,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     restoreRejectedRevision(rev, toastMessage: "登录已过期，已保留修订指令")
                 }
             } catch GateError.mtlsNotConfigured {
+                guard turnGen == activeTurnGeneration else { return }
                 if !didStartTurn {
                     rollbackUnsentUserLine()
                     if let targetSessionID { pendingRestoreSessionID = targetSessionID }
@@ -10122,6 +10576,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     restoreRejectedRevision(rev, toastMessage: "连接配置未就绪，已保留修订指令")
                 }
             } catch GateError.invalid {
+                guard turnGen == activeTurnGeneration else { return }
                 if !didStartTurn {
                     rollbackUnsentUserLine()
                     if let targetSessionID { pendingRestoreSessionID = targetSessionID }
@@ -10137,6 +10592,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     restoreRejectedRevision(rev, toastMessage: "服务返回异常，已保留修订指令")
                 }
             } catch GateError.cancelled {
+                guard turnGen == activeTurnGeneration else { return }
                 if !didStartTurn {
                     rollbackUnsentUserLine()
                     if let targetSessionID { pendingRestoreSessionID = targetSessionID }
@@ -10156,6 +10612,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     restoreRejectedRevision(rev, toastMessage: "修订未能自动完成，已保留指令")
                 }
             } catch {
+                guard !Task.isCancelled && turnGen == activeTurnGeneration else { return }
                 if !didStartTurn {
                     rollbackUnsentUserLine()
                     if let targetSessionID {
@@ -10242,6 +10699,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 pendingUserLineID = nil
                 acknowledgedUserLineID = nil
                 activeApprovalNotice = nil
+                pendingServerRequests.removeAll()
+                isSubmittingServerRequestID = nil
                 pendingMemoryCandidate = nil
                 isEveningUnloadMode = false
                 expandedLineageLineIDs.removeAll()
@@ -10324,6 +10783,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     pendingUserLineID = nil
                     acknowledgedUserLineID = nil
                     activeApprovalNotice = nil
+                    if snapshot.openRequests.isEmpty {
+                        pendingServerRequests.removeAll()
+                        isSubmittingServerRequestID = nil
+                    }
                 }
                 let baseLines = pendingLine == nil ? lines : lines.filter { $0.id != pendingLine?.id }
                 var merged = mergeSyncedLines(existing: baseLines, incoming: snapshot.lines)
@@ -10359,8 +10822,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
                 }
                 lastSeenSessionCount[snapshot.stored] = merged.count
-                needsSync = snapshot.running
-                if snapshot.running {
+                needsSync = snapshot.running || !snapshot.openRequests.isEmpty
+                if !snapshot.openRequests.isEmpty {
+                    syncState = snapshot.running ? .serverRunning : .idle
+                    attachResumedOpenRequestsIfNeeded(snapshot: snapshot)
+                } else if snapshot.running {
                     syncState = .serverRunning
                     if attempt < 6 { scheduleSync(attempt + 1) }
                 } else {
@@ -10434,7 +10900,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         poll?.cancel()
         poll = Task {
             do { try await Task.sleep(for: .seconds(min(attempt * 2, 10))) } catch { return }
-            if phase == .active && !isSending && !showHistory && !settings {
+            if phase == .active && !isSending && pendingServerRequests.isEmpty && !showHistory && !settings {
                 restore(attempt: attempt)
             }
         }
@@ -10616,6 +11082,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     pendingUserLineID = nil
                     acknowledgedUserLineID = nil
                     activeApprovalNotice = nil
+                    pendingServerRequests.removeAll()
+                    isSubmittingServerRequestID = nil
                     activeReplyQuote = nil
                     queuedPrompts.removeAll()
                     expandedLineageLineIDs.removeAll()
@@ -10683,6 +11151,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     pendingUserLineID = nil
                     acknowledgedUserLineID = nil
                     activeApprovalNotice = nil
+                    pendingServerRequests.removeAll()
+                    isSubmittingServerRequestID = nil
                     activeReplyQuote = nil
                     queuedPrompts.removeAll()
                     expandedLineageLineIDs.removeAll()
@@ -11648,6 +12118,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             let previousNamespace = resolvedCloudSyncNamespace(authenticated: live)
             do {
                 try await gateway.login()
+                cancelActiveTurnIfNeeded(closeGateway: false)
                 gateway.close()
                 replySpeaker.stop()
                 queueDrainTask?.cancel()
@@ -11751,6 +12222,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func performForget() {
+        cancelActiveTurnIfNeeded(closeGateway: false)
         if gateway.forget() {
             syncGeneration += 1
             poll?.cancel()
@@ -11797,6 +12269,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             pendingUserLineID = nil
             acknowledgedUserLineID = nil
             activeApprovalNotice = nil
+            pendingServerRequests = []
+            isSubmittingServerRequestID = nil
             activeReplyQuote = nil
             queuedPrompts.removeAll()
             expandedLineageLineIDs.removeAll()

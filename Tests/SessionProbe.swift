@@ -2,7 +2,12 @@ import Foundation
 
 final class Fixture {
     typealias Object=[String:Any]
-    var queue=[Object]()
+    private let lock = NSLock()
+    private var _queue=[Object]()
+    var queue:[Object] {
+        get { lock.withLock { _queue } }
+        set { lock.withLock { _queue = newValue } }
+    }
     var sent=[String]()
     var drop=false
     var broken=false
@@ -18,9 +23,22 @@ final class Fixture {
     var onlyLive=false
     var overlap=false
     var archived=false
+    var waitForQueue=false
+    var rejectCapabilities=false
+    var capabilityCalls=0
+    private var _approvalReceivedParams=[Object]()
+    var approvalReceivedParams:[Object] { lock.withLock { _approvalReceivedParams } }
+    private var _clientReplies=[Object]()
+    var clientReplies:[Object] { lock.withLock { _clientReplies } }
     var scriptedEvents:[(String,Object)]?=nil
+    var scriptedFrames:[Object]?=nil
+    var openRequestsOnResume:[Object]?=nil
+    var onClientReply:((Object)->Void)?=nil
     let canonical:Bool
     init(_ canonical:Bool){self.canonical=canonical}
+    func enqueue(_ frame:Object) {
+        lock.withLock { _queue.append(frame) }
+    }
     func open()->ChatSocket {
         opens+=1
         isAlive=true
@@ -33,12 +51,28 @@ final class Fixture {
     }
     func send(_ body:String) throws {
         let frame=try JSONSerialization.jsonObject(with:Data(body.utf8)) as! Object
+        if frame["method"] == nil, frame["id"] is String {
+            lock.withLock { _clientReplies.append(frame) }
+            onClientReply?(frame)
+            return
+        }
         let params=frame["params"] as! Object
         let method=frame["method"] as! String
         sent.append(method)
         let id=frame["id"] as! Int
         var result:Object=[:]
         switch method {
+        case "client.capabilities":
+            capabilityCalls+=1
+            precondition(params["server_requests"] as? Bool == true)
+            if rejectCapabilities {
+                enqueue(["id":id,"error":["code":-32601,"message":"method not found"]])
+                return
+            }
+            result=["ok":true]
+        case "approval.received":
+            lock.withLock { _approvalReceivedParams.append(params) }
+            result=["ok":true]
         case "session.list":
             if failListOnce {failListOnce=false;onFailListOnce?();onFailListOnce=nil;throw GateError.unavailable}
             if broken {throw GateError.unavailable}
@@ -64,10 +98,11 @@ final class Fixture {
             result=["session_id":"live1","stored_session_id":"stored1","messages":[]]
         case "session.resume":
             if failAttachOnce {failAttachOnce=false;throw GateError.unavailable}
-            if params["session_id"] as? String != "stored1" {queue.append(["id":id,"error":["code":404]]);return}
+            if params["session_id"] as? String != "stored1" {enqueue(["id":id,"error":["code":404]]);return}
             precondition(canonical ? params["display_projection"] as? Bool==true : params["inline_images"] as? Bool==false)
             result=["session_id":"live2","stored_session_id":"stored1","messages":[["role":"user","text":"你好"],["role":"tool","text":"不可见"],["role":"assistant","content":[["type":"text","text":"收到"],["type":"thinking","text":"内部"]]]]]
             if runningOnResume {result["running"]=true}
+            if let openReqs = openRequestsOnResume {result["open_requests"]=openReqs}
             if canonical {result["display_messages"]=result["messages"];result["messages"]=[]}
             if emptyProjection {result["display_messages"]=[];result["message_count"]=1}
         case "session.archive","session.mutate":
@@ -82,24 +117,37 @@ final class Fixture {
             precondition(sid==(sent.contains("session.resume") ? "live2":"live1"))
             precondition(!canonical || params["submission_id"] != nil)
             if drop {throw GateError.unavailable}
+            if let frames=scriptedFrames {
+                for rawFrame in frames {
+                    var patched=rawFrame
+                    if var p=patched["params"] as? Object, p["session_id"] as? String=="$SID" {
+                        p["session_id"]=sid
+                        patched["params"]=p
+                    }
+                    enqueue(patched)
+                }
+                scriptedFrames=nil
+                return
+            }
             if let events=scriptedEvents {
                 for (kind,payload) in events {
-                    queue.append(["method":"event","params":["session_id":sid,"type":kind,"payload":payload]])
+                    enqueue(["method":"event","params":["session_id":sid,"type":kind,"payload":payload]])
                 }
                 scriptedEvents=nil
                 return
             }
             for (kind,text) in [("delta","收"),("delta","到"),("complete","收到")] {
-                queue.append(["method":"event","params":["session_id":sid,"type":"message."+kind,"payload":["text":text]]])
+                enqueue(["method":"event","params":["session_id":sid,"type":"message."+kind,"payload":["text":text]]])
             }
             return
         default: fatalError("unexpected method")
         }
-        queue.append(["id":id,"result":result])
+        enqueue(["id":id,"result":result])
     }
     func read() throws -> Data {
-        guard !queue.isEmpty else {throw GateError.invalid}
-        return try JSONSerialization.data(withJSONObject:queue.removeFirst())
+        let next:Object?=lock.withLock { _queue.isEmpty ? nil : _queue.removeFirst() }
+        guard let next else {throw GateError.invalid}
+        return try JSONSerialization.data(withJSONObject:next)
     }
 }
 @main struct SessionProbe {
@@ -300,6 +348,279 @@ final class Fixture {
             precondition(!notice.title.isEmpty && notice.title.count <= 240 && notice.detail==nil)
         }
         print("PASS approval.request and clarify.request structured notice + GateError.cancelled contract")
+
+        // 4a. Old backend returning error on client.capabilities is ignored and capabilities sent once per connection
+        let legacyCapGW = Gateway()
+        let legacyCapFix = Fixture(true)
+        legacyCapFix.rejectCapabilities = true
+        legacyCapGW.fixture = legacyCapFix.open
+        var legacyOut = ""
+        try await legacyCapGW.turn("老后端握手") { legacyOut = $0 }
+        precondition(legacyOut == "收到" && legacyCapFix.capabilityCalls == 1)
+        try await legacyCapGW.turn("同连接第二回合") { legacyOut = $0 }
+        precondition(legacyOut == "收到" && legacyCapFix.capabilityCalls == 1)
+
+        // 4b. Interactive srq approval -> approval.received -> reply frame format (no redacted command echoed) -> turn completes
+        let srqGW = Gateway()
+        let srqFix = Fixture(true)
+        srqFix.waitForQueue = true
+        srqGW.fixture = srqFix.open
+        srqFix.scriptedFrames = [
+            [
+                "jsonrpc": "2.0",
+                "id": "srq-appr-0001",
+                "method": "approval",
+                "params": [
+                    "session_id": "$SID",
+                    "request_id": "req-appr-1",
+                    "command": "curl -H 'Authorization: Bearer secret_approval_token_888' https://example.com",
+                    "description": "检查远端服务状态",
+                    "choices": ["once", "session", "always", "deny"],
+                    "kind": "command",
+                    "risk": "high",
+                    "tool_name": "terminal"
+                ]
+            ]
+        ]
+        srqFix.onClientReply = { reply in
+            if reply["id"] as? String == "srq-appr-0001" {
+                srqFix.enqueue(["method": "event", "params": ["session_id": "live1", "type": "message.delta", "payload": ["text": "命令执行"]]])
+                srqFix.enqueue(["method": "event", "params": ["session_id": "live1", "type": "message.complete", "payload": ["text": "命令执行完成"]]])
+            }
+        }
+        var srqOutput = ""
+        var receivedApprovalReq: ApprovalRequest? = nil
+        try await srqGW.turn(
+            "帮我检查远端状态",
+            update: { srqOutput = $0 },
+            onServerRequest: { req in
+                guard case .approval(let approval) = req else { fatalError("expected approval request") }
+                receivedApprovalReq = approval
+                precondition(srqGW.hasPendingServerRequests)
+                Task { @MainActor in
+                    await srqGW.notifyApprovalReceived(approval)
+                    try? await srqGW.respondToApproval(approval, choice: .once)
+                }
+            }
+        )
+        guard let approvedReq = receivedApprovalReq else { fatalError("expected srq approval callback") }
+        precondition(approvedReq.id == "srq-appr-0001" && approvedReq.requestID == "req-appr-1")
+        precondition(approvedReq.choices == [.once, .session, .always, .deny])
+        precondition(approvedReq.risk == "high" && approvedReq.toolName == "terminal")
+        precondition((approvedReq.command ?? "").contains("[已隐藏]") && !(approvedReq.command ?? "").contains("secret_approval_token_888"))
+        precondition(srqOutput == "命令执行完成" && !srqGW.hasPendingServerRequests && srqFix.capabilityCalls == 1)
+        precondition(srqFix.approvalReceivedParams.count == 1)
+        precondition(srqFix.approvalReceivedParams[0]["session_id"] as? String == "live1")
+        precondition(srqFix.approvalReceivedParams[0]["request_id"] as? String == "req-appr-1")
+        precondition(srqFix.clientReplies.count == 1)
+        let apprReply = srqFix.clientReplies[0]
+        precondition(apprReply["jsonrpc"] as? String == "2.0" && apprReply["id"] as? String == "srq-appr-0001")
+        let apprResult = apprReply["result"] as? [String: Any]
+        precondition(apprResult?["choice"] as? String == "once" && apprResult?["command"] == nil && apprResult?["reason"] == nil)
+
+        // 4c. Access denial with reason + Clarify submit (with null for skipped qid) & cancel (without answers key)
+        srqFix.scriptedFrames = [
+            [
+                "jsonrpc": "2.0",
+                "id": "srq-access-0002",
+                "method": "approval",
+                "params": [
+                    "session_id": "$SID",
+                    "request_id": "req-access-2",
+                    "kind": "access",
+                    "path": "/etc/shadow",
+                    "access": "read",
+                    "description": "读取系统文件",
+                    "choices": ["once", "deny"],
+                    "risk": "high"
+                ]
+            ]
+        ]
+        srqFix.onClientReply = { reply in
+            switch reply["id"] as? String {
+            case "srq-access-0002":
+                srqFix.enqueue([
+                    "jsonrpc": "2.0",
+                    "id": "srq-clarify-0003",
+                    "method": "clarify",
+                    "params": [
+                        "session_id": "live1",
+                        "questions": [
+                            ["qid": "q1", "question": "选择时段", "choices": ["上午", "下午"], "multi_select": false],
+                            ["qid": "q2", "question": "补充备注"]
+                        ]
+                    ]
+                ])
+            case "srq-clarify-0003":
+                srqFix.enqueue([
+                    "jsonrpc": "2.0",
+                    "id": "srq-clarify-0004",
+                    "method": "clarify",
+                    "params": [
+                        "session_id": "live1",
+                        "questions": [
+                            ["qid": "q3", "question": "是否取消"]
+                        ]
+                    ]
+                ])
+            case "srq-clarify-0004":
+                srqFix.enqueue(["method": "event", "params": ["session_id": "live1", "type": "message.complete", "payload": ["text": "全部处理完毕"]]])
+            default:
+                break
+            }
+        }
+        var clarifyOutput = ""
+        try await srqGW.turn(
+            "多步审批与追问",
+            update: { clarifyOutput = $0 },
+            onServerRequest: { req in
+                switch req {
+                case .approval(let approval):
+                    if case .access(let path, let mode) = approval.kind {
+                        precondition(path == "/etc/shadow" && mode == .read)
+                    } else {
+                        fatalError("expected .access approval kind")
+                    }
+                    Task { @MainActor in
+                        try? await srqGW.respondToApproval(approval, choice: .deny, reason: "路径受限")
+                    }
+                case .clarify(let clarify):
+                    if clarify.id == "srq-clarify-0003" {
+                        precondition(clarify.questions.count == 2 && clarify.questions[0].choices == ["上午", "下午"])
+                        Task { @MainActor in
+                            try? await srqGW.respondToClarify(clarify, answers: ["q1": "上午", "q2": nil])
+                        }
+                    } else if clarify.id == "srq-clarify-0004" {
+                        Task { @MainActor in
+                            try? await srqGW.respondToClarify(clarify, answers: nil)
+                        }
+                    }
+                }
+            }
+        )
+        precondition(clarifyOutput == "全部处理完毕")
+        precondition(srqFix.clientReplies.count == 4)
+        let accessRes = srqFix.clientReplies[1]["result"] as? [String: Any]
+        precondition(srqFix.clientReplies[1]["id"] as? String == "srq-access-0002")
+        precondition(accessRes?["choice"] as? String == "deny" && accessRes?["reason"] as? String == "路径受限")
+        let clarifyRes = srqFix.clientReplies[2]["result"] as? [String: Any]
+        let clarifyAnswers = clarifyRes?["answers"] as? [String: Any]
+        precondition(srqFix.clientReplies[2]["id"] as? String == "srq-clarify-0003")
+        precondition(clarifyAnswers?["q1"] as? String == "上午" && clarifyAnswers?["q2"] is NSNull)
+        let cancelClarifyRes = srqFix.clientReplies[3]["result"] as? [String: Any]
+        precondition(srqFix.clientReplies[3]["id"] as? String == "srq-clarify-0004" && cancelClarifyRes != nil && cancelClarifyRes?["answers"] == nil)
+
+        // 4d. request.cancel dismisses cards in BOTH formats (method="event" type="request.cancel" AND direct method="request.cancel")
+        let cancelGW = Gateway()
+        let cancelFix = Fixture(true)
+        cancelGW.fixture = cancelFix.open
+        cancelFix.scriptedFrames = [
+            [
+                "jsonrpc": "2.0",
+                "id": "srq-cancel-event",
+                "method": "approval",
+                "params": ["session_id": "$SID", "request_id": "req-c1", "command": "echo 1", "choices": ["once", "deny"]]
+            ],
+            [
+                "method": "event",
+                "params": ["session_id": "$SID", "type": "request.cancel", "payload": ["id": "srq-cancel-event", "method": "approval", "reason": "timeout"]]
+            ],
+            [
+                "jsonrpc": "2.0",
+                "id": "srq-cancel-direct",
+                "method": "clarify",
+                "params": ["session_id": "$SID", "questions": [["qid": "q1", "question": "确认吗"]]]
+            ],
+            [
+                "jsonrpc": "2.0",
+                "method": "request.cancel",
+                "params": ["id": "srq-cancel-direct", "method": "clarify", "reason": "cancelled"]
+            ],
+            [
+                "method": "event",
+                "params": ["session_id": "$SID", "type": "message.complete", "payload": ["text": "撤回后回合继续完成"]]
+            ]
+        ]
+        var seenReqIDs = [String]()
+        var seenCancels = [ServerRequestCancel]()
+        var cancelOut = ""
+        try await cancelGW.turn(
+            "测试撤回",
+            update: { cancelOut = $0 },
+            onServerRequest: { seenReqIDs.append($0.id) },
+            onServerRequestCancel: { seenCancels.append($0) }
+        )
+        precondition(cancelOut == "撤回后回合继续完成")
+        precondition(seenReqIDs == ["srq-cancel-event", "srq-cancel-direct"])
+        precondition(seenCancels.count == 2)
+        precondition(seenCancels[0].id == "srq-cancel-event" && seenCancels[0].reason == "timeout")
+        precondition(seenCancels[1].id == "srq-cancel-direct" && seenCancels[1].reason == "cancelled")
+        precondition(cancelFix.clientReplies.isEmpty && !cancelGW.hasPendingServerRequests)
+
+        // 4e. Unknown server request method immediately replies with JSON-RPC error -32601 and turn continues
+        let unknownGW = Gateway()
+        let unknownFix = Fixture(true)
+        unknownFix.waitForQueue = true
+        unknownGW.fixture = unknownFix.open
+        unknownFix.scriptedFrames = [
+            [
+                "jsonrpc": "2.0",
+                "id": "srq-unknown-999",
+                "method": "future.unsupported_prompt",
+                "params": ["session_id": "$SID"]
+            ]
+        ]
+        unknownFix.onClientReply = { reply in
+            if reply["id"] as? String == "srq-unknown-999" {
+                unknownFix.enqueue(["method": "event", "params": ["session_id": "live1", "type": "message.complete", "payload": ["text": "未知方法已拒绝并继续"]]])
+            }
+        }
+        var unknownOut = ""
+        var unknownUnexpectedReq = false
+        try await unknownGW.turn(
+            "测试未知方法",
+            update: { unknownOut = $0 },
+            onServerRequest: { _ in unknownUnexpectedReq = true }
+        )
+        precondition(!unknownUnexpectedReq && unknownOut == "未知方法已拒绝并继续")
+        precondition(unknownFix.clientReplies.count == 1)
+        let unknownReply = unknownFix.clientReplies[0]
+        let unknownErr = unknownReply["error"] as? [String: Any]
+        precondition(unknownReply["jsonrpc"] as? String == "2.0" && unknownReply["id"] as? String == "srq-unknown-999")
+        precondition(unknownReply["result"] == nil && unknownErr?["code"] as? Int == -32601 && unknownErr?["message"] as? String == "unsupported")
+
+        // 4f. session.resume with open_requests restores pending request, and close() clears without auto-approving
+        let resumeReqGW = Gateway()
+        let resumeReqFix = Fixture(true)
+        resumeReqFix.runningOnResume = true
+        resumeReqFix.openRequestsOnResume = [
+            [
+                "id": "srq-resume-net-1",
+                "method": "approval",
+                "params": [
+                    "session_id": "live2",
+                    "request_id": "req-net-1",
+                    "kind": "network",
+                    "host": "api.example.com",
+                    "label": "外部 API",
+                    "choices": ["once", "deny"],
+                    "risk": "medium"
+                ]
+            ]
+        ]
+        resumeReqGW.fixture = resumeReqFix.open
+        let resumedOpen = try await resumeReqGW.resume("stored1")
+        precondition(resumedOpen.openRequests.count == 1 && resumedOpen.openRequests[0].id == "srq-resume-net-1")
+        if case .approval(let netReq) = resumedOpen.openRequests[0],
+           case .network(let host, let label) = netReq.kind {
+            precondition(host == "api.example.com" && label == "外部 API")
+        } else {
+            fatalError("expected .network approval in resumed open_requests")
+        }
+        precondition(resumeReqGW.hasPendingServerRequests)
+        resumeReqGW.close()
+        precondition(!resumeReqGW.hasPendingServerRequests && resumeReqFix.clientReplies.isEmpty)
+        print("PASS srq approval/clarify replies, capabilities handshake, request.cancel (both formats), -32601 unknown method, resume open_requests")
 
         // 5. StructuredUserMessage parser (all 4 kinds, old & new orders) + Conversation.clean
         let plainMsg = StructuredUserMessage.parse("帮我看看 array[0] 和 [图片] 是什么")

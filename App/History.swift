@@ -51,6 +51,165 @@ struct ApprovalNotice: Equatable, Sendable {
     }
 }
 
+enum ApprovalChoice: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case once
+    case session
+    case always
+    case deny
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .once: return "允许一次"
+        case .session: return "本次对话允许"
+        case .always: return "一直允许"
+        case .deny: return "拒绝"
+        }
+    }
+}
+
+struct ApprovalRequest: Identifiable, Equatable, Sendable {
+    enum AccessMode: String, Equatable, Sendable {
+        case read
+        case readWrite = "read_write"
+
+        var label: String {
+            switch self {
+            case .read: return "只读"
+            case .readWrite: return "读写"
+            }
+        }
+    }
+
+    enum Kind: Equatable, Sendable {
+        case command
+        case access(path: String?, access: AccessMode?)
+        case network(host: String?, label: String?)
+    }
+
+    let id: String
+    let sessionID: String
+    let requestID: String
+    let kind: Kind
+    let command: String?
+    let description: String?
+    let choices: [ApprovalChoice]
+    let risk: String?
+    let toolName: String?
+    let timestamp: Date
+
+    init(
+        id: String,
+        sessionID: String,
+        requestID: String,
+        kind: Kind = .command,
+        command: String? = nil,
+        description: String? = nil,
+        choices: [ApprovalChoice] = [.once, .deny],
+        risk: String? = nil,
+        toolName: String? = nil,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.sessionID = sessionID
+        self.requestID = requestID
+        self.kind = kind
+        self.command = command
+        self.description = description
+        self.choices = choices
+        self.risk = risk
+        self.toolName = toolName
+        self.timestamp = timestamp
+    }
+
+    var supportsDenyReason: Bool {
+        switch kind {
+        case .access, .network: return true
+        case .command: return false
+        }
+    }
+
+    var targetDisplayText: String? {
+        switch kind {
+        case .command:
+            return command
+        case .access(let path, _):
+            return path ?? command
+        case .network(let host, let label):
+            if let host, !host.isEmpty {
+                return host
+            }
+            return label ?? command
+        }
+    }
+}
+
+struct ClarifyQuestion: Identifiable, Equatable, Sendable {
+    let qid: String
+    let question: String
+    let choices: [String]?
+    let multiSelect: Bool
+
+    var id: String { qid }
+
+    init(
+        qid: String,
+        question: String,
+        choices: [String]? = nil,
+        multiSelect: Bool = false
+    ) {
+        self.qid = qid
+        self.question = question
+        self.choices = choices
+        self.multiSelect = multiSelect
+    }
+}
+
+struct ClarifyRequest: Identifiable, Equatable, Sendable {
+    let id: String
+    let sessionID: String
+    let questions: [ClarifyQuestion]
+    let timestamp: Date
+
+    init(
+        id: String,
+        sessionID: String,
+        questions: [ClarifyQuestion],
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.sessionID = sessionID
+        self.questions = questions
+        self.timestamp = timestamp
+    }
+}
+
+enum ServerRequest: Identifiable, Equatable, Sendable {
+    case approval(ApprovalRequest)
+    case clarify(ClarifyRequest)
+
+    var id: String {
+        switch self {
+        case .approval(let req): return req.id
+        case .clarify(let req): return req.id
+        }
+    }
+
+    var sessionID: String {
+        switch self {
+        case .approval(let req): return req.sessionID
+        case .clarify(let req): return req.sessionID
+        }
+    }
+}
+
+struct ServerRequestCancel: Equatable, Sendable {
+    let id: String
+    let method: String?
+    let reason: String?
+}
+
 struct Line: Identifiable, Equatable, Sendable {
     let id = UUID()
     let mine: Bool
@@ -543,6 +702,7 @@ struct Transcript {
     let stored:String
     let lines:[Line]
     let running:Bool
+    var openRequests:[ServerRequest]=[]
     init(_ data:[String:Any], requested:String?) throws {
         guard let runtime=data["session_id"] as? String,!runtime.isEmpty,
               let stored=(data["stored_session_id"] as? String) ?? requested,!stored.isEmpty,
