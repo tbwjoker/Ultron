@@ -2524,7 +2524,7 @@ private struct TaskThreadReplyComposer: View {
             sessionIdentity: "task-thread-\(taskID.uuidString)",
             hasLeading: true,
             leadingReserveWidth: actionSize,
-            trailingTypingReserveWidth: actionSize,
+            trailingTypingReserveWidth: actionSize * 2 + 4,
             cornerRadiusSingle: UltronDockMetrics.composerCornerRadius,
             cornerRadiusStacked: UltronDockMetrics.composerExpandedCornerRadius,
             minHeight: UltronDockMetrics.composerMinHeight,
@@ -2641,19 +2641,7 @@ private struct TaskThreadReplyComposer: View {
 
     @ViewBuilder
     private func trailingActionControl(actionSize: CGFloat) -> some View {
-        if hasDraft {
-            Button(action: onSubmit) {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(palette.composerActionForeground)
-                    .frame(width: actionSize, height: actionSize)
-                    .background(palette.composerActionFill, in: Circle())
-                    .contentShape(Circle())
-            }
-            .buttonStyle(PressScaleStyle(scale: 0.90))
-            .transition(reduceMotion ? .opacity : .scale(scale: 0.72).combined(with: .opacity))
-            .accessibilityLabel("发送任务回复")
-        } else if isVoiceActive {
+        if isVoiceActive {
             Button(action: onTapVoice) {
                 Image(systemName: "checkmark")
                     .font(.system(size: 14.5, weight: .bold))
@@ -2666,18 +2654,32 @@ private struct TaskThreadReplyComposer: View {
             .transition(reduceMotion ? .opacity : .scale(scale: 0.72).combined(with: .opacity))
             .accessibilityLabel("完成语音听写")
         } else {
-            // Duet Form A task thread empty state: wireframe mic only, no black waveform circle.
-            Button(action: onTapVoice) {
-                Image(systemName: "mic")
-                    .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(isVoiceAvailable ? palette.secondaryInk : palette.tertiaryInk.opacity(0.55))
-                    .frame(width: actionSize, height: actionSize)
-                    .contentShape(Circle())
+            HStack(spacing: 4) {
+                Button(action: onTapVoice) {
+                    Image(systemName: "mic")
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle(isVoiceAvailable ? palette.secondaryInk : palette.tertiaryInk.opacity(0.55))
+                        .frame(width: actionSize, height: actionSize)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.90))
+                .disabled(!isVoiceAvailable)
+                .accessibilityLabel("语音输入回复")
+
+                if hasDraft {
+                    Button(action: onSubmit) {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(palette.composerActionForeground)
+                            .frame(width: actionSize, height: actionSize)
+                            .background(palette.composerActionFill, in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(PressScaleStyle(scale: 0.90))
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.72).combined(with: .opacity))
+                    .accessibilityLabel("发送任务回复")
+                }
             }
-            .buttonStyle(PressScaleStyle(scale: 0.90))
-            .disabled(!isVoiceAvailable)
-            .transition(.opacity)
-            .accessibilityLabel("语音输入回复")
         }
     }
 }

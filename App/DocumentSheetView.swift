@@ -523,6 +523,7 @@ struct DocumentSheetView: View {
 
     @State private var showRevisionBar: Bool
     @State private var revisionInstruction = ""
+    @State private var isRevisionVoiceActive = false
     @FocusState private var revisionFieldFocused: Bool
     @State private var revisionFocusTask: Task<Void, Never>?
 
@@ -1804,7 +1805,7 @@ struct DocumentSheetView: View {
     // MARK: - Bottom Revision Request Composer (Adaptive Multiline Capsule, Zero-Freeze Glass)
 
     private func revisionComposerBar(doc: UltronDocument) -> some View {
-        let canSend = !trimmedRevisionInstruction.isEmpty && !isRevising
+        let canSend = !trimmedRevisionInstruction.isEmpty && !isRevising && !isRevisionVoiceActive
         let actionSize = UltronDockMetrics.composerActionSize
 
         return AdaptiveComposerContainer(
@@ -1812,12 +1813,12 @@ struct DocumentSheetView: View {
             sessionIdentity: doc.id.uuidString,
             hasLeading: true,
             leadingReserveWidth: actionSize,
-            trailingTypingReserveWidth: actionSize,
+            trailingTypingReserveWidth: actionSize * 2 + 4,
             cornerRadiusSingle: UltronDockMetrics.composerCornerRadius,
             cornerRadiusStacked: UltronDockMetrics.composerExpandedCornerRadius,
             minHeight: UltronDockMetrics.composerMinHeight,
             isFocused: revisionFieldFocused,
-            isVoiceActive: false,
+            isVoiceActive: isRevisionVoiceActive,
             isVoiceCancelling: false,
             palette: palette,
             appliesGlassShell: true,
@@ -1854,6 +1855,7 @@ struct DocumentSheetView: View {
                     .foregroundStyle(palette.ink)
                     .lineLimit(1...4)
                     .focused($revisionFieldFocused)
+                    .disabled(isRevisionVoiceActive || isRevising)
                     .padding(.vertical, 2)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     #if os(iOS)
@@ -1864,32 +1866,45 @@ struct DocumentSheetView: View {
                     }
             },
             trailing: {
-                Button {
-                    submitRevision(doc: doc)
-                } label: {
-                    Group {
-                        if isRevising {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(palette.composerActionForeground)
-                        } else {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(
-                                    canSend ? palette.composerActionForeground : palette.composerActionForeground.opacity(0.65)
-                                )
-                        }
-                    }
-                    .frame(width: actionSize, height: actionSize)
-                    .background(
-                        canSend ? palette.composerActionFill : palette.composerActionFill.opacity(0.32),
-                        in: Circle()
+                HStack(spacing: 4) {
+                    DocumentRevisionMicrophone(
+                        draft: $revisionInstruction,
+                        isActive: $isRevisionVoiceActive,
+                        inMemory: documentStore.inMemory,
+                        palette: palette,
+                        actionSize: actionSize,
+                        onStart: { revisionFieldFocused = false },
+                        onError: showFeedback
                     )
-                    .contentShape(Circle())
+                    .disabled(isRevising)
+
+                    if !trimmedRevisionInstruction.isEmpty || isRevising {
+                        Button {
+                            submitRevision(doc: doc)
+                        } label: {
+                            Group {
+                                if isRevising {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .tint(palette.composerActionForeground)
+                                } else {
+                                    Image(systemName: "arrow.up")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(palette.composerActionForeground)
+                                }
+                            }
+                            .frame(width: actionSize, height: actionSize)
+                            .background(
+                                canSend ? palette.composerActionFill : palette.composerActionFill.opacity(0.32),
+                                in: Circle()
+                            )
+                            .contentShape(Circle())
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.93))
+                        .disabled(!canSend)
+                        .accessibilityLabel(isRevising ? "正在修订文档" : "发送修改请求")
+                    }
                 }
-                .buttonStyle(PressScaleStyle(scale: 0.93))
-                .disabled(!canSend)
-                .accessibilityLabel(isRevising ? "正在修订文档" : "发送修改请求")
             }
         )
     }
@@ -2068,7 +2083,7 @@ struct DocumentSheetView: View {
 
     private func submitRevision(doc: UltronDocument) {
         let instruction = trimmedRevisionInstruction
-        guard !instruction.isEmpty, !isRevising else { return }
+        guard !instruction.isEmpty, !isRevising, !isRevisionVoiceActive else { return }
         Haptics.tap()
         let accepted = onRequestRevision(doc, instruction)
         if accepted {
@@ -2345,6 +2360,96 @@ struct DocumentSheetView: View {
         case .code:
             return ["补充中文注释", "检查边界情况", "精简实现"]
         }
+    }
+}
+
+// Keep audio-level publications local to the microphone, not the document canvas.
+@MainActor
+private struct DocumentRevisionMicrophone: View {
+    @Binding var draft: String
+    @Binding var isActive: Bool
+    @StateObject private var engine: VoiceCaptureEngine
+    let palette: UltronPalette
+    let actionSize: CGFloat
+    let onStart: () -> Void
+    let onError: (String) -> Void
+
+    @State private var baseDraft = ""
+    @State private var captureTask: Task<Void, Never>?
+
+    init(
+        draft: Binding<String>,
+        isActive: Binding<Bool>,
+        inMemory: Bool,
+        palette: UltronPalette,
+        actionSize: CGFloat,
+        onStart: @escaping () -> Void,
+        onError: @escaping (String) -> Void
+    ) {
+        self._draft = draft
+        self._isActive = isActive
+        self._engine = StateObject(wrappedValue: VoiceCaptureEngine(inMemory: inMemory))
+        self.palette = palette
+        self.actionSize = actionSize
+        self.onStart = onStart
+        self.onError = onError
+    }
+
+    var body: some View {
+        Button {
+            Haptics.tap()
+            if isActive {
+                captureTask?.cancel()
+                mergeTranscript(engine.stop())
+                isActive = false
+            } else {
+                baseDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                onStart()
+                isActive = true
+                captureTask = Task { @MainActor in
+                    await engine.start()
+                    guard !Task.isCancelled else { return }
+                    if case .error(let message) = engine.state {
+                        isActive = false
+                        onError(message)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: isActive ? "checkmark" : "mic")
+                .font(.system(size: 18, weight: .regular))
+                .foregroundStyle(isActive ? Color.vermilion : palette.secondaryInk)
+                .frame(width: actionSize, height: actionSize)
+                .contentShape(Circle())
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.90))
+        .disabled(!isActive && !engine.isAvailable)
+        .accessibilityLabel(isActive ? "完成语音听写" : "语音输入修改请求")
+        .onChange(of: engine.transcript) { _, value in
+            guard isActive else { return }
+            mergeTranscript(value)
+        }
+        .onChange(of: engine.state) { _, state in
+            guard isActive else { return }
+            if state == .idle {
+                mergeTranscript(engine.transcript)
+                isActive = false
+            } else if case .error(let message) = state {
+                isActive = false
+                onError(message)
+            }
+        }
+        .onDisappear {
+            captureTask?.cancel()
+            engine.cancel()
+            isActive = false
+        }
+    }
+
+    private func mergeTranscript(_ value: String) {
+        let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        draft = baseDraft.isEmpty ? clean : baseDraft + "\n" + clean
     }
 }
 
