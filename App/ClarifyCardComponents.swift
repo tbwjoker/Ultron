@@ -494,15 +494,18 @@ struct ClarifySnoozedBar: View {
 /// 悬于提问卡片右上外侧的回底 `↓` 圆形按钮（直径锚定 `UltronDockMetrics.composerActionSize` = 34pt）
 struct ClarifyScrollToBottomButton: View {
     let hasUnreadBelowBottom: Bool
+    let unreadCount: Int
     let palette: UltronPalette
     let action: () -> Void
 
     init(
         hasUnreadBelowBottom: Bool = false,
+        unreadCount: Int = 0,
         palette: UltronPalette,
         action: @escaping () -> Void
     ) {
         self.hasUnreadBelowBottom = hasUnreadBelowBottom
+        self.unreadCount = unreadCount
         self.palette = palette
         self.action = action
     }
@@ -518,11 +521,13 @@ struct ClarifyScrollToBottomButton: View {
                 .floatingCircleSurface(palette, size: UltronDockMetrics.composerActionSize)
                 .overlay(alignment: .topTrailing) {
                     if hasUnreadBelowBottom {
-                        Circle()
-                            .fill(Color.vermilion)
-                            .frame(width: 7, height: 7)
-                            .padding(1)
-                            .background(palette.paper, in: Circle())
+                        Text(unreadCount > 0 ? "\(unreadCount)" : "")
+                            .font(.system(size: unreadCount > 9 ? 8 : 9, weight: .bold))
+                            .foregroundStyle(Color.white)
+                            .frame(minWidth: 16, minHeight: 16)
+                            .padding(.horizontal, unreadCount > 9 ? 2 : 0)
+                            .background(Color.vermilion, in: Capsule())
+                            .overlay(Capsule().stroke(palette.paper, lineWidth: 1.5))
                             .offset(x: 1, y: -1)
                             .transition(.scale.combined(with: .opacity))
                     }

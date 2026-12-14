@@ -911,6 +911,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var scrollBox = ScrollMetricsBox()
     @State private var showScrollToBottom = false
     @State private var hasUnreadBelowBottom = false
+    @State private var unreadBelowBottomCount = 0
     @State private var scrollToBottomTrigger = 0
     @State private var scrollDebounceTask: Task<Void, Never>?
     @State private var homeRevealed = false
@@ -1316,7 +1317,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var composerPlaceholder: String {
-        isReplyFocusActive ? "回复此消息" : "消息"
+        if isReplyFocusActive { return "回复此消息" }
+        if activeChannelProfile?.isPrimary == true || (activeChannelProfile == nil && pendingChannel == nil) {
+            return "给 Ultron 发消息"
+        }
+        return "消息"
     }
 
     private var hasActiveConversation: Bool {
@@ -2977,6 +2982,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                     lastLineID: lastLineID,
                                     lastUserLineID: lastUserLineID
                                 )
+                                if line.id == lastLineID {
+                                    Text("Ultron 是 AI，可能会出错。")
+                                        .font(.caption2)
+                                        .foregroundStyle(palette.tertiaryInk)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
                             .id(line.id)
                             .transition(messageRowTransition(mine: line.mine))
@@ -3047,6 +3058,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         Spacer()
                         ClarifyScrollToBottomButton(
                             hasUnreadBelowBottom: hasUnreadBelowBottom,
+                            unreadCount: unreadBelowBottomCount,
                             palette: palette,
                             action: scrollToBottomFromOverlay
                         )
@@ -3081,6 +3093,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } else if !scrollBox.metrics.isNearBottom && lines.last?.mine == false {
                     UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
                         hasUnreadBelowBottom = true
+                        unreadBelowBottomCount = max(1, unreadBelowBottomCount + 1)
                     }
                 }
             }
@@ -3091,6 +3104,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     if !hasUnreadBelowBottom {
                         UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
                             hasUnreadBelowBottom = true
+                            unreadBelowBottomCount = max(1, unreadBelowBottomCount + 1)
                         }
                     }
                 }
@@ -3126,6 +3140,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         scrollBox.pinnedToBottom = true
         scrollBox.programmaticScrollUntil = Date().addingTimeInterval(0.45)
         hasUnreadBelowBottom = false
+        unreadBelowBottomCount = 0
         setScrollToBottomVisible(false)
         if dockCollapsedByScroll {
             setDockCollapsed(false)
@@ -3148,6 +3163,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         if metrics.isNearBottom && hasUnreadBelowBottom {
             hasUnreadBelowBottom = false
+            unreadBelowBottomCount = 0
         }
 
         if selectedTab == .chat {
