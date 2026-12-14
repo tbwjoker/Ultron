@@ -240,6 +240,63 @@ struct StructuredUserMessage: Equatable, Sendable {
     let attachments: [Attachment]
     let summaryLabel: String?
     let previewTitle: String
+    let taskTitle: String?
+
+    init(
+        kind: Kind,
+        displayText: String,
+        attachments: [Attachment],
+        summaryLabel: String?,
+        previewTitle: String,
+        taskTitle: String? = nil
+    ) {
+        self.kind = kind
+        self.displayText = displayText
+        self.attachments = attachments
+        self.summaryLabel = summaryLabel
+        self.previewTitle = previewTitle
+        self.taskTitle = taskTitle
+    }
+
+    /// Builds a collapsible `[任务线程 · <title>]` context block safe for `parse(_:)`.
+    /// Flattens internal blank lines in `note` so paragraph splitting never leaks context into user prose.
+    static func formatTaskThreadContext(
+        title: String,
+        note: String? = nil,
+        dueLabel: String? = nil
+    ) -> String? {
+        let cleanTitle = title
+            .split(whereSeparator: { $0.isNewline })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !cleanTitle.isEmpty else { return nil }
+
+        var lines: [String] = ["[任务线程 · \(cleanTitle)]"]
+        if let due = dueLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !due.isEmpty {
+            let flatDue = due
+                .split(whereSeparator: { $0.isNewline })
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if !flatDue.isEmpty {
+                lines.append("- 截止时间：\(flatDue)")
+            }
+        }
+        if let note = note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            let flatNote = note
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            if !flatNote.isEmpty {
+                lines.append("- 补充背景：\(flatNote)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
 
     private enum BlockTag: Equatable {
         case panoramicContext(title: String)
@@ -250,6 +307,7 @@ struct StructuredUserMessage: Equatable, Sendable {
         case communicationTone
         case channelRules
         case channelContext(title: String)
+        case taskThreadContext(title: String)
         case eveningTranscript
         case localActionInstructions
         case reactions
@@ -264,6 +322,7 @@ struct StructuredUserMessage: Equatable, Sendable {
             case .communicationTone: return "tone"
             case .channelRules: return "channel-rules"
             case .channelContext: return "channel"
+            case .taskThreadContext: return "task-thread"
             case .eveningTranscript: return "transcript"
             case .localActionInstructions: return "local-action-instructions"
             case .reactions: return "reactions"
@@ -274,6 +333,8 @@ struct StructuredUserMessage: Equatable, Sendable {
             switch self {
             case .panoramicContext(let t), .scheduleContext(let t), .eveningContext(let t), .channelContext(let t):
                 return t
+            case .taskThreadContext(let t):
+                return t.isEmpty ? "任务线程" : "任务线程 · \(t)"
             case .preferences:
                 return "个人偏好"
             case .rules:
@@ -301,6 +362,7 @@ struct StructuredUserMessage: Equatable, Sendable {
             case .communicationTone: return "已附带沟通风格"
             case .channelRules: return "已附带频道专属规则"
             case .channelContext: return "已附带频道背景"
+            case .taskThreadContext: return "已附带任务线程"
             case .eveningTranscript: return "已附带端侧上下文"
             case .localActionInstructions, .reactions: return ""
             }
@@ -309,6 +371,7 @@ struct StructuredUserMessage: Equatable, Sendable {
         var groupNoun: String {
             switch self {
             case .channelContext: return "频道背景"
+            case .taskThreadContext: return "任务线程"
             case .panoramicContext, .scheduleContext, .eveningContext, .eveningTranscript: return "端侧上下文"
             case .preferences: return "个人偏好"
             case .rules: return "个人规则"
@@ -344,6 +407,7 @@ struct StructuredUserMessage: Equatable, Sendable {
             raw.contains("[我的晚间口述]") ||
             raw.contains("[本机操作说明]") ||
             raw.contains("[表情回应]") ||
+            raw.contains("[任务线程") ||
             raw.contains("【频道背景")
         guard maybeStructured else {
             return StructuredUserMessage(
@@ -426,6 +490,21 @@ struct StructuredUserMessage: Equatable, Sendable {
             if t.hasPrefix("[本机脱敏"), t.hasSuffix("]"), t.count > 6 {
                 return .panoramicContext(title: String(t.dropFirst().dropLast()))
             }
+            if t.hasPrefix("[任务线程"), isSingleBracketedToken(t) {
+                let inner = String(t.dropFirst().dropLast())
+                var rest = inner.dropFirst("任务线程".count)
+                guard let first = rest.first,
+                      first == " " || first == "·" || first == ":" || first == "：" || first == "-" || first == "—" else {
+                    return nil
+                }
+                while let ch = rest.first,
+                      ch == " " || ch == "·" || ch == ":" || ch == "：" || ch == "-" || ch == "—" {
+                    rest = rest.dropFirst()
+                }
+                let title = String(rest).trimmingCharacters(in: .whitespaces)
+                guard !title.isEmpty else { return nil }
+                return .taskThreadContext(title: title)
+            }
             if t.hasPrefix("【频道背景"), t.hasSuffix("】") {
                 let inner = String(t.dropFirst().dropLast())
                 var rest = inner.dropFirst("频道背景".count)
@@ -437,6 +516,29 @@ struct StructuredUserMessage: Equatable, Sendable {
             }
             return nil
         }
+    }
+
+    private static func isSingleBracketedToken(_ text: String) -> Bool {
+        guard text.first == "[", text.last == "]" else { return false }
+        var depth = 0
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if ch == "[" {
+                depth += 1
+            } else if ch == "]" {
+                depth -= 1
+                let next = text.index(after: index)
+                if depth == 0 {
+                    return next == text.endIndex
+                }
+                if depth < 0 {
+                    return false
+                }
+            }
+            index = text.index(after: index)
+        }
+        return false
     }
 
     private static func splitParagraphs(_ text: String) -> [String] {
@@ -512,7 +614,8 @@ struct StructuredUserMessage: Equatable, Sendable {
             displayText: "生成今日晨报",
             attachments: attachments,
             summaryLabel: label,
-            previewTitle: "今日晨报"
+            previewTitle: "今日晨报",
+            taskTitle: extractTaskTitle(from: entries)
         )
     }
 
@@ -559,7 +662,8 @@ struct StructuredUserMessage: Equatable, Sendable {
             displayText: display,
             attachments: attachments,
             summaryLabel: label,
-            previewTitle: preview
+            previewTitle: preview,
+            taskTitle: extractTaskTitle(from: entries)
         )
     }
 
@@ -610,8 +714,9 @@ struct StructuredUserMessage: Equatable, Sendable {
         let hasHiddenBlocks = entries.contains {
             $0.0 == .localActionInstructions || $0.0 == .reactions
         }
+        let taskTitle = extractTaskTitle(from: entries)
         let (attachments, label) = finalizeAttachments(entries)
-        guard !attachments.isEmpty || hasHiddenBlocks else {
+        guard !attachments.isEmpty || hasHiddenBlocks || taskTitle != nil else {
             return StructuredUserMessage(
                 kind: .plain,
                 displayText: raw,
@@ -628,8 +733,21 @@ struct StructuredUserMessage: Equatable, Sendable {
             displayText: display,
             attachments: attachments,
             summaryLabel: label,
-            previewTitle: makePreviewTitle(display)
+            previewTitle: makePreviewTitle(display),
+            taskTitle: taskTitle
         )
+    }
+
+    private static func extractTaskTitle(from entries: [(BlockTag, String)]) -> String? {
+        for (tag, _) in entries {
+            if case .taskThreadContext(let title) = tag {
+                let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    return clean
+                }
+            }
+        }
+        return nil
     }
 
     private static func finalizeAttachments(_ entries: [(BlockTag, String)]) -> ([Attachment], String?) {

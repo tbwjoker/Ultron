@@ -1609,6 +1609,7 @@ final class Fixture {
         try await v210AuditRegressionProbes()
         try composerStackProbes()
         try channelArchiveProbes()
+        try taskThreadProbes()
     }
 
     // MARK: - 2.0.0 Cloud Sync Probes
@@ -3840,6 +3841,161 @@ final class Fixture {
             precondition(mergedSingle.channels.count == 1 && mergedSingle.channels[0].isArchived && !mergedSingle.channels[0].isPrimary)
         }
         print("PASS ChannelStore soft-archive, legacy JSON decode, resolvedInstructionsSnippet & CloudSync archived-primary dedupe")
+    }
+
+    @MainActor static func taskThreadProbes() throws {
+        // TaskStore.updateTask & StructuredUserMessage task thread block
+        do {
+            // TaskStore.updateTask
+            let taskStore = TaskStore(inMemory: true)
+            var taskMutations = 0
+            taskStore.onDidMutate = { taskMutations += 1 }
+            guard let created = taskStore.addTask(
+                title: "整理报销",
+                note: "含机票与打车票",
+                status: .awaitingReview,
+                channelID: "ch-finance",
+                channelName: "财务",
+                sourceLinePreview: "请整理本月报销",
+                dueLabel: "周五前",
+                isStarred: true
+            ) else {
+                fatalError("expected created task")
+            }
+            let mutationsAfterCreate = taskMutations
+
+            // Missing ID & empty title return nil without mutating
+            precondition(taskStore.updateTask(id: UUID(), title: "不存在", note: nil, dueLabel: nil) == nil)
+            precondition(taskStore.updateTask(id: created.id, title: "   \n  ", note: "改不了", dueLabel: nil) == nil)
+            precondition(taskMutations == mutationsAfterCreate)
+
+            // Identical sanitized fields -> no-op, preserves updatedAt, does not fire onDidMutate
+            let noop = taskStore.updateTask(id: created.id, title: "  整理报销  ", note: "含机票与打车票", dueLabel: "周五前")
+            precondition(noop == created && noop?.updatedAt == created.updatedAt && taskMutations == mutationsAfterCreate)
+
+            // 4-arg updateTask preserves channelID/channelName/status/createdAt/isStarred/sourceLinePreview & does not re-run extractDueHint
+            guard let updated4 = taskStore.updateTask(
+                id: created.id,
+                title: "明天提交本月报销",
+                note: "   ",
+                dueLabel: nil
+            ) else {
+                fatalError("expected 4-arg updateTask to succeed")
+            }
+            precondition(taskMutations == mutationsAfterCreate + 1)
+            precondition(updated4.id == created.id && updated4.title == "明天提交本月报销" && updated4.note == nil && updated4.dueLabel == nil)
+            precondition(updated4.status == .awaitingReview && updated4.channelID == "ch-finance" && updated4.channelName == "财务")
+            precondition(updated4.sourceLinePreview == "请整理本月报销" && updated4.createdAt == created.createdAt && updated4.resolvedAt == nil && updated4.isStarred)
+            precondition(updated4.updatedAt >= created.updatedAt)
+
+            // 6-arg updateTask updates & clears channelID/channelName
+            guard let updated6 = taskStore.updateTask(
+                id: created.id,
+                title: "明天提交本月报销",
+                note: "补充电子发票",
+                dueLabel: "下周一",
+                channelID: "ch-ops",
+                channelName: "行政"
+            ) else {
+                fatalError("expected 6-arg updateTask to succeed")
+            }
+            precondition(updated6.note == "补充电子发票" && updated6.dueLabel == "下周一" && updated6.channelID == "ch-ops" && updated6.channelName == "行政")
+            guard let clearedChannel = taskStore.updateTask(
+                id: created.id,
+                title: "明天提交本月报销",
+                note: "补充电子发票",
+                dueLabel: "下周一",
+                channelID: "   ",
+                channelName: nil
+            ) else {
+                fatalError("expected channel clear updateTask to succeed")
+            }
+            precondition(clearedChannel.channelID == nil && clearedChannel.channelName == nil)
+
+            // UltronTask legacy JSON CodingKeys compatibility
+            let legacyTaskData = Data(#"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964AA","title":"旧任务","status":"active","createdAt":"2026-12-01T08:00:00Z","updatedAt":"2026-12-01T08:00:00Z","isStarred":false}"#.utf8)
+            let legacyTask = try CloudSyncPayload.makeDecoder().decode(UltronTask.self, from: legacyTaskData)
+            precondition(legacyTask.title == "旧任务" && legacyTask.status == .active && legacyTask.note == nil && legacyTask.dueLabel == nil)
+
+            // StructuredUserMessage.formatTaskThreadContext & [任务线程 · <title>] parsing
+            precondition(StructuredUserMessage.formatTaskThreadContext(title: "  \n ") == nil)
+            precondition(StructuredUserMessage.formatTaskThreadContext(title: "整理周末旅行") == "[任务线程 · 整理周末旅行]")
+            guard let richBlock = StructuredUserMessage.formatTaskThreadContext(
+                title: "准备\n产品评审",
+                note: "第一点\n\n第二点\r\n\r\n第三点",
+                dueLabel: "明晚\n20:00"
+            ) else {
+                fatalError("expected formatted task thread context")
+            }
+            precondition(richBlock.hasPrefix("[任务线程 · 准备 产品评审]\n") && !richBlock.contains("\n\n"))
+            precondition(richBlock.contains("- 截止时间：明晚 20:00") && richBlock.contains("- 补充背景：第一点\n第二点\n第三点"))
+
+            // First turn with body (user-first)
+            let firstTurnMsg = "先帮我拉个提纲\n\n\(richBlock)"
+            let parsedFirst = StructuredUserMessage.parse(firstTurnMsg)
+            precondition(parsedFirst.kind == .contextual && parsedFirst.displayText == "先帮我拉个提纲")
+            precondition(parsedFirst.previewTitle == "先帮我拉个提纲" && parsedFirst.taskTitle == "准备 产品评审")
+            precondition(parsedFirst.attachments.count == 1 && parsedFirst.attachments[0].id == "0-task-thread")
+            precondition(parsedFirst.attachments[0].title == "任务线程 · 准备 产品评审")
+            precondition(parsedFirst.attachments[0].body.contains("截止时间：明晚 20:00") && parsedFirst.attachments[0].body.contains("补充背景：第一点\n第二点\n第三点"))
+            precondition(parsedFirst.summaryLabel == "已附带任务线程")
+            precondition(Conversation.clean(firstTurnMsg) == "先帮我拉个提纲")
+
+            // Bodyless follow-up (both user-first and block-first)
+            let followUpUserFirst = "酒店优先选地铁旁\n\n[任务线程 · 整理周末旅行]"
+            let parsedFollowUserFirst = StructuredUserMessage.parse(followUpUserFirst)
+            precondition(parsedFollowUserFirst.kind == .contextual && parsedFollowUserFirst.displayText == "酒店优先选地铁旁")
+            precondition(parsedFollowUserFirst.previewTitle == "酒店优先选地铁旁" && parsedFollowUserFirst.taskTitle == "整理周末旅行")
+            precondition(parsedFollowUserFirst.attachments.isEmpty && parsedFollowUserFirst.summaryLabel == nil)
+            precondition(Conversation.clean(followUpUserFirst) == "酒店优先选地铁旁")
+
+            let followUpBlockFirst = "[任务线程 · 整理周末旅行]\n\n酒店优先选地铁旁"
+            let parsedFollowBlockFirst = StructuredUserMessage.parse(followUpBlockFirst)
+            precondition(parsedFollowBlockFirst.kind == .contextual && parsedFollowBlockFirst.displayText == "酒店优先选地铁旁")
+            precondition(parsedFollowBlockFirst.taskTitle == "整理周末旅行" && parsedFollowBlockFirst.attachments.isEmpty && parsedFollowBlockFirst.summaryLabel == nil)
+
+            // Combined with [沟通风格]: bodyless vs with-body
+            let combinedBodyless = "再压缩一版\n\n[任务线程 · 准备产品评审]\n\n[沟通风格]\n语气简洁直接"
+            let parsedCombBodyless = StructuredUserMessage.parse(combinedBodyless)
+            precondition(parsedCombBodyless.kind == .contextual && parsedCombBodyless.displayText == "再压缩一版")
+            precondition(parsedCombBodyless.taskTitle == "准备产品评审" && parsedCombBodyless.attachments.count == 1)
+            precondition(parsedCombBodyless.summaryLabel == "已附带沟通风格")
+
+            let combinedRich = "先看核心风险\n\n\(richBlock)\n\n[沟通风格]\n语气简洁直接"
+            let parsedCombRich = StructuredUserMessage.parse(combinedRich)
+            precondition(parsedCombRich.kind == .contextual && parsedCombRich.displayText == "先看核心风险")
+            precondition(parsedCombRich.taskTitle == "准备 产品评审" && parsedCombRich.attachments.count == 2)
+            precondition(parsedCombRich.summaryLabel == "已附带任务线程与沟通风格")
+
+            // Nested balanced brackets & alternate separators
+            let nestedMsg = "[任务线程 · [P0] 修复登录]\n\n帮我看下日志"
+            let parsedNested = StructuredUserMessage.parse(nestedMsg)
+            precondition(parsedNested.kind == .contextual && parsedNested.taskTitle == "[P0] 修复登录" && parsedNested.displayText == "帮我看下日志")
+            precondition(StructuredUserMessage.parse("改下结尾\n\n[任务线程：评审稿]").taskTitle == "评审稿")
+            precondition(StructuredUserMessage.parse("改下结尾\n\n[任务线程 - 评审稿]").taskTitle == "评审稿")
+
+            // False-positive rejection: inline mention, missing separator, empty title, multi-bracket line
+            for plainText in [
+                "请问 [任务线程 · 演示] 是怎么用的？",
+                "[任务线程说明]\n正文内容",
+                "[任务线程 ·   ]\n\n正文内容",
+                "[任务线程 · A] 和 [任务线程 · B]\n\n正文内容"
+            ] {
+                let p = StructuredUserMessage.parse(plainText)
+                precondition(p.kind == .plain && p.taskTitle == nil && p.attachments.isEmpty, "false positive for: \(plainText)")
+            }
+
+            // Backward-compatible 5-arg initializer defaults taskTitle == nil
+            let legacyInitMsg = StructuredUserMessage(
+                kind: .plain,
+                displayText: "兼容测试",
+                attachments: [],
+                summaryLabel: nil,
+                previewTitle: "兼容测试"
+            )
+            precondition(legacyInitMsg.taskTitle == nil)
+        }
+        print("PASS TaskStore.updateTask & StructuredUserMessage [任务线程 · ...] folding/parsing")
     }
 }
 

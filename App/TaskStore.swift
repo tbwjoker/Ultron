@@ -404,6 +404,87 @@ final class TaskStore: ObservableObject {
         didMutate()
     }
 
+    @discardableResult
+    func updateTask(
+        id: UUID,
+        title: String,
+        note: String?,
+        dueLabel: String?
+    ) -> UltronTask? {
+        updateTask(
+            id: id,
+            title: title,
+            note: note,
+            dueLabel: dueLabel,
+            channelID: nil,
+            channelName: nil,
+            updatingChannel: false
+        )
+    }
+
+    @discardableResult
+    func updateTask(
+        id: UUID,
+        title: String,
+        note: String?,
+        dueLabel: String?,
+        channelID: String?,
+        channelName: String?
+    ) -> UltronTask? {
+        updateTask(
+            id: id,
+            title: title,
+            note: note,
+            dueLabel: dueLabel,
+            channelID: channelID,
+            channelName: channelName,
+            updatingChannel: true
+        )
+    }
+
+    private func updateTask(
+        id: UUID,
+        title: String,
+        note: String?,
+        dueLabel: String?,
+        channelID: String?,
+        channelName: String?,
+        updatingChannel: Bool
+    ) -> UltronTask? {
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return nil }
+        let cleanTitle = Self.sanitize(title, limit: 160)
+        guard !cleanTitle.isEmpty else { return nil }
+
+        let cleanNote = Self.sanitizeOptional(note, limit: 400)
+        let cleanDue = Self.sanitizeOptional(dueLabel, limit: 40)
+        let existing = tasks[index]
+        let nextChannelID = updatingChannel
+            ? Self.sanitizeOptional(channelID, limit: 120)
+            : existing.channelID
+        let nextChannelName = updatingChannel
+            ? Self.sanitizeOptional(channelName, limit: 80)
+            : existing.channelName
+
+        if existing.title == cleanTitle,
+           existing.note == cleanNote,
+           existing.dueLabel == cleanDue,
+           existing.channelID == nextChannelID,
+           existing.channelName == nextChannelName {
+            return existing
+        }
+
+        var next = tasks
+        next[index].title = cleanTitle
+        next[index].note = cleanNote
+        next[index].dueLabel = cleanDue
+        next[index].channelID = nextChannelID
+        next[index].channelName = nextChannelName
+        next[index].updatedAt = Date()
+        tasks = next
+        didMutate()
+        return next[index]
+    }
+
     func remove(_ id: UUID) {
         guard tasks.contains(where: { $0.id == id }) else { return }
         tasks = tasks.filter { $0.id != id }
