@@ -270,12 +270,16 @@ enum UltronDockMetrics {
     static let dropletIconSize: CGFloat = 20
     /// Refined terracotta semantic notification dot diameter
     static let badgeDotSize: CGFloat = 6
-    /// Floating Chat & Tasks composer capsule minimum height
-    static let composerMinHeight: CGFloat = 52
-    /// Full-round corner radius for the 52pt composer capsule
-    static let composerCornerRadius: CGFloat = 26
-    /// Solid circular mic/send action button inside the floating composer
-    static let composerActionSize: CGFloat = 38
+    /// Floating Chat & Tasks composer capsule minimum height (34pt action + 7pt top/bottom padding)
+    static let composerMinHeight: CGFloat = 48
+    /// Full-round corner radius for the 48pt single-line composer capsule
+    static let composerCornerRadius: CGFloat = 24
+    /// Softened continuous corner radius when the composer expands into two-row stacked layout
+    static let composerExpandedCornerRadius: CGFloat = 20
+    /// Solid circular mic/waveform/send action button diameter inside the floating composer
+    static let composerActionSize: CGFloat = 34
+    /// Vertical gap between the full-width text row and the bottom action row in stacked mode
+    static let composerStackedRowSpacing: CGFloat = 6
 }
 
 // MARK: - Semantic Physical Motion Tokens

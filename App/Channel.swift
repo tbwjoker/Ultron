@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import Security
 import CryptoKit
 
@@ -1191,6 +1192,104 @@ enum ChatSocket {
         case .test(let f): return try f.read()
         #endif
         case .direct(let ws): return try await ws.read()
+        }
+    }
+}
+
+// MARK: - Adaptive Composer Stack Hysteresis (Pure Logic, SessionProbe Testable)
+
+/// Pure-function hysteresis state machine deciding single-line vs two-row stacked composer layout.
+/// Uses an exit deadband (`exitWidthRatio`, default 0.65) so Chinese Pinyin IME candidate commits
+/// that shorten rendered text width never flicker back to single-line mode.
+struct ComposerStackHysteresis: Equatable, Sendable {
+    /// Safety margin before the trailing action button that triggers early expansion to two rows.
+    let enterRightSafetyMargin: CGFloat
+    /// Ratio of single-line available width below which a stacked composer may collapse back.
+    let exitWidthRatio: CGFloat
+    /// Height increase over the measured single-line baseline that confirms soft wrapping.
+    let lineWrapHeightDelta: CGFloat
+    /// Tolerance above single-line baseline when verifying a stacked field has returned to one line.
+    let singleLineHeightTolerance: CGFloat
+    /// Minimum valid single-line width required before making width-based stack decisions.
+    let minimumInlineWidth: CGFloat
+
+    static let standard = ComposerStackHysteresis()
+
+    init(
+        enterRightSafetyMargin: CGFloat = 10,
+        exitWidthRatio: CGFloat = 0.65,
+        lineWrapHeightDelta: CGFloat = 6,
+        singleLineHeightTolerance: CGFloat = 4,
+        minimumInlineWidth: CGFloat = 40
+    ) {
+        self.enterRightSafetyMargin = max(0, enterRightSafetyMargin)
+        self.exitWidthRatio = min(max(exitWidthRatio, 0.1), 0.95)
+        self.lineWrapHeightDelta = max(1, lineWrapHeightDelta)
+        self.singleLineHeightTolerance = max(0, singleLineHeightTolerance)
+        self.minimumInlineWidth = max(1, minimumInlineWidth)
+    }
+
+    /// Computes the available single-line text field width while typing (single trailing action button).
+    static func inlineAvailableWidth(
+        containerWidth: CGFloat,
+        hasLeading: Bool,
+        leadingReserveWidth: CGFloat,
+        trailingTypingReserveWidth: CGFloat,
+        horizontalPadding: CGFloat = 15,
+        horizontalSpacing: CGFloat = 7,
+        fieldHorizontalInset: CGFloat = 0
+    ) -> CGFloat {
+        guard containerWidth.isFinite, containerWidth > 0 else { return 0 }
+        let safeSpacing = max(0, horizontalSpacing)
+        let safeLeading = hasLeading && leadingReserveWidth > 0
+            ? (leadingReserveWidth + safeSpacing)
+            : 0
+        let safeTrailing = trailingTypingReserveWidth > 0
+            ? (trailingTypingReserveWidth + safeSpacing)
+            : 0
+        let reserved = max(0, horizontalPadding) + safeLeading + safeTrailing + max(0, fieldHorizontalInset)
+        return max(0, containerWidth - reserved)
+    }
+
+    /// Evaluates whether the composer should be in two-row stacked mode (`true`) or single-line mode (`false`).
+    func nextStackedState(
+        currentlyStacked: Bool,
+        text: String,
+        inlineAvailableWidth: CGFloat,
+        estimatedSingleLineWidth: CGFloat,
+        measuredFieldHeight: CGFloat,
+        singleLineFieldHeight: CGFloat
+    ) -> Bool {
+        // Rule 1: Empty / whitespace-only text collapses immediately (e.g. after send or clear).
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        // Guard against unmeasured / collapsed layout width before making width-based decisions.
+        guard inlineAvailableWidth.isFinite, inlineAvailableWidth > minimumInlineWidth else {
+            return currentlyStacked
+        }
+
+        // Rule 2: Explicit newline always forces two-row stacked mode.
+        if text.contains(where: \.isNewline) {
+            return true
+        }
+
+        let safeEstimatedWidth = estimatedSingleLineWidth.isFinite ? max(0, estimatedSingleLineWidth) : 0
+        let safeMeasuredHeight = measuredFieldHeight.isFinite ? max(0, measuredFieldHeight) : 0
+        let safeSingleLineHeight = singleLineFieldHeight.isFinite ? max(0, singleLineFieldHeight) : 0
+
+        if !currentlyStacked {
+            // Rule 3: Enter stacked mode when text wrapped or approaches the trailing button.
+            let didWrap = safeSingleLineHeight > 0
+                && safeMeasuredHeight > safeSingleLineHeight + lineWrapHeightDelta
+            let nearEdge = safeEstimatedWidth >= (inlineAvailableWidth - enterRightSafetyMargin)
+            return didWrap || nearEdge
+        } else {
+            // Rule 4: Hysteresis lock — exit only when clearly shorter than exit ratio AND single-line tall.
+            let clearlyShort = safeEstimatedWidth < (inlineAvailableWidth * exitWidthRatio)
+            let isSingleLineHeight = safeSingleLineHeight <= 0
+                || safeMeasuredHeight <= safeSingleLineHeight + singleLineHeightTolerance
+            return !(clearlyShort && isSingleLineHeight)
         }
     }
 }

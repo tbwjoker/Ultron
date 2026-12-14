@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 final class Fixture {
     typealias Object=[String:Any]
@@ -1606,6 +1607,7 @@ final class Fixture {
         try perfProbes()
         try await documentProbes()
         try await v210AuditRegressionProbes()
+        try composerStackProbes()
     }
 
     // MARK: - 2.0.0 Cloud Sync Probes
@@ -3606,6 +3608,74 @@ final class Fixture {
             precondition(store2.status(forKey: oldestKey) == nil && store2.status(forKey: newestKey) == .created)
         }
         print("PASS ReminderActions extract, matchReminder, UserDefaults cap & StructuredUserMessage [本机操作说明] hiding")
+    }
+
+    @MainActor static func composerStackProbes() throws {
+        // ComposerStackHysteresis pure-logic state machine
+        do {
+            let h = ComposerStackHysteresis.standard
+            precondition(h.enterRightSafetyMargin == 10 && h.exitWidthRatio == 0.65)
+            precondition(h.lineWrapHeightDelta == 6 && h.singleLineHeightTolerance == 4 && h.minimumInlineWidth == 40)
+
+            // Available inline width calculation & non-finite guards
+            let chatWidth = ComposerStackHysteresis.inlineAvailableWidth(
+                containerWidth: 360,
+                hasLeading: true,
+                leadingReserveWidth: 34,
+                trailingTypingReserveWidth: 34
+            )
+            precondition(abs(chatWidth - 263) < 0.001, "expected 263, got \(chatWidth)")
+            let taskWidth = ComposerStackHysteresis.inlineAvailableWidth(
+                containerWidth: 360,
+                hasLeading: false,
+                leadingReserveWidth: 34,
+                trailingTypingReserveWidth: 34
+            )
+            precondition(abs(taskWidth - 304) < 0.001, "expected 304, got \(taskWidth)")
+            precondition(ComposerStackHysteresis.inlineAvailableWidth(containerWidth: 0, hasLeading: true, leadingReserveWidth: 34, trailingTypingReserveWidth: 34) == 0)
+            precondition(ComposerStackHysteresis.inlineAvailableWidth(containerWidth: .nan, hasLeading: true, leadingReserveWidth: 34, trailingTypingReserveWidth: 34) == 0)
+            precondition(ComposerStackHysteresis.inlineAvailableWidth(containerWidth: .infinity, hasLeading: true, leadingReserveWidth: 34, trailingTypingReserveWidth: 34) == 0)
+
+            // Rule 1: empty / whitespace-only collapses immediately even from stacked
+            precondition(!h.nextStackedState(currentlyStacked: true, text: "", inlineAvailableWidth: 260, estimatedSingleLineWidth: 240, measuredFieldHeight: 44, singleLineFieldHeight: 22))
+            precondition(!h.nextStackedState(currentlyStacked: true, text: "   \n\t ", inlineAvailableWidth: 260, estimatedSingleLineWidth: 240, measuredFieldHeight: 44, singleLineFieldHeight: 22))
+
+            // Narrow / non-finite available width preserves current state
+            precondition(!h.nextStackedState(currentlyStacked: false, text: "hello", inlineAvailableWidth: 40, estimatedSingleLineWidth: 200, measuredFieldHeight: 44, singleLineFieldHeight: 22))
+            precondition(h.nextStackedState(currentlyStacked: true, text: "hello", inlineAvailableWidth: 40, estimatedSingleLineWidth: 10, measuredFieldHeight: 22, singleLineFieldHeight: 22))
+            precondition(!h.nextStackedState(currentlyStacked: false, text: "hello", inlineAvailableWidth: .nan, estimatedSingleLineWidth: 200, measuredFieldHeight: 44, singleLineFieldHeight: 22))
+            precondition(h.nextStackedState(currentlyStacked: true, text: "hello", inlineAvailableWidth: .infinity, estimatedSingleLineWidth: 10, measuredFieldHeight: 22, singleLineFieldHeight: 22))
+
+            // Rule 2: explicit newline always stacks regardless of short width
+            precondition(h.nextStackedState(currentlyStacked: false, text: "第一行\n第二行", inlineAvailableWidth: 260, estimatedSingleLineWidth: 40, measuredFieldHeight: 22, singleLineFieldHeight: 22))
+            precondition(h.nextStackedState(currentlyStacked: true, text: "a\rb", inlineAvailableWidth: 260, estimatedSingleLineWidth: 20, measuredFieldHeight: 22, singleLineFieldHeight: 22))
+
+            // Rule 3: single-line stay vs near-right-edge entry vs soft-wrap height entry
+            precondition(!h.nextStackedState(currentlyStacked: false, text: "短句", inlineAvailableWidth: 260, estimatedSingleLineWidth: 100, measuredFieldHeight: 22, singleLineFieldHeight: 22))
+            precondition(!h.nextStackedState(currentlyStacked: false, text: "临界前", inlineAvailableWidth: 260, estimatedSingleLineWidth: 249, measuredFieldHeight: 22, singleLineFieldHeight: 22))
+            precondition(h.nextStackedState(currentlyStacked: false, text: "贴近右边", inlineAvailableWidth: 260, estimatedSingleLineWidth: 250, measuredFieldHeight: 22, singleLineFieldHeight: 22))
+            precondition(h.nextStackedState(currentlyStacked: false, text: "自动折行", inlineAvailableWidth: 260, estimatedSingleLineWidth: 180, measuredFieldHeight: 42, singleLineFieldHeight: 22))
+
+            // Rule 4: 0.65x exit deadband prevents Pinyin commit flicker (~25% shrink stays stacked)
+            precondition(h.nextStackedState(currentlyStacked: true, text: "中文拼音上屏缩短", inlineAvailableWidth: 260, estimatedSingleLineWidth: 185, measuredFieldHeight: 22, singleLineFieldHeight: 22))
+            precondition(h.nextStackedState(currentlyStacked: true, text: "恰好在退出边界", inlineAvailableWidth: 260, estimatedSingleLineWidth: 169, measuredFieldHeight: 22, singleLineFieldHeight: 22))
+            // Clearly short width but still wrapped height (> singleLine + 4) stays stacked
+            precondition(h.nextStackedState(currentlyStacked: true, text: "仍为两行高度", inlineAvailableWidth: 260, estimatedSingleLineWidth: 120, measuredFieldHeight: 40, singleLineFieldHeight: 22))
+            // Below 0.65x width AND single-line height collapses smoothly back to single line
+            precondition(!h.nextStackedState(currentlyStacked: true, text: "删短了", inlineAvailableWidth: 260, estimatedSingleLineWidth: 160, measuredFieldHeight: 24, singleLineFieldHeight: 22))
+
+            // Clamped initializer bounds
+            let clamped = ComposerStackHysteresis(
+                enterRightSafetyMargin: -5,
+                exitWidthRatio: 1.5,
+                lineWrapHeightDelta: 0,
+                singleLineHeightTolerance: -2,
+                minimumInlineWidth: 0
+            )
+            precondition(clamped.enterRightSafetyMargin == 0 && clamped.exitWidthRatio == 0.95)
+            precondition(clamped.lineWrapHeightDelta == 1 && clamped.singleLineHeightTolerance == 0 && clamped.minimumInlineWidth == 1)
+        }
+        print("PASS ComposerStackHysteresis inline width, entry, Pinyin deadband & collapse")
     }
 }
 
