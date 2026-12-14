@@ -1348,6 +1348,44 @@ final class Fixture {
         }
         print("PASS P0 #1 partial 409 auto-GET recovery & partial GET rejection")
 
+        // Records a newer build wrote (unknown enum values) must never be merged away or overwritten.
+        do {
+            let srv = FakeSyncServer()
+            let gw = makeGateway { path, body, bearer, _ in try srv.handle(path: path, body: body, bearer: bearer) }
+            let ch = ChannelStore(inMemory: true), tk = TaskStore(inMemory: true), mem = MemoryStore(inMemory: true), rh = LifeRhythmStore(inMemory: true)
+            let eng = CloudSyncEngine(inMemory: true)
+            tk.addTask(title: "旧任务")
+            await eng.pull(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(srv.revision == 1 && eng.revision == 1)
+
+            var tasks = srv.document["tasks"] as! [[String: Any]]
+            var future = tasks[0]
+            future["id"] = UUID().uuidString
+            future["status"] = "from-a-newer-build"
+            tasks.append(future)
+            srv.document["tasks"] = tasks
+            srv.revision = 2
+            srv.document["revision"] = 2
+
+            await eng.pull(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(eng.status == .offline && eng.revision == 1 && tk.tasks.count == 1)
+            precondition(eng.statusSummary == CloudSyncUnreadableData.notice)
+
+            tk.addTask(title: "本地新任务")
+            await eng.flush(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            eng.schedulePush(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            await eng.flush(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(srv.conflicts >= 1 && srv.puts == 1 && srv.revision == 2 && eng.hasPendingChanges)
+            precondition((srv.document["tasks"] as! [[String: Any]]).count == 2 && tk.tasks.count == 2)
+
+            // Once the snapshot is readable again, sync resumes and the notice clears.
+            tasks[1]["status"] = "active"
+            srv.document["tasks"] = tasks
+            await eng.pull(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(eng.status != .offline && eng.syncWarning == nil && tk.tasks.count == 3 && !eng.hasPendingChanges)
+        }
+        print("PASS unreadable cloud records pause sync instead of being deleted")
+
         // 11b. P0 #2: Failed first-contact migration merge & empty-server reseeding persist dirty flag before PUT.
         do {
             let (suiteName, suite) = makeIsolatedSuite()

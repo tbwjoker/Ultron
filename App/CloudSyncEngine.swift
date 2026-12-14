@@ -2,6 +2,12 @@ import Foundation
 import Combine
 import CryptoKit
 
+/// The server snapshot holds records this build cannot decode (e.g. written by a newer app).
+/// Merging it would read them as deletions and the next PUT would erase them, so sync stops instead.
+struct CloudSyncUnreadableData: Error {
+    static let notice = "云端有本版本无法识别的数据，已暂停同步，请更新 App"
+}
+
 // MARK: - Cross-Device Wire Document (`/api/ultron-sync/state`)
 
 /// Whole-state document exchanged with the private VPS.
@@ -28,6 +34,8 @@ struct CloudSyncPayload: Codable, Equatable, Sendable {
     var quietHours: SleepSchedule
     var documents: [UltronDocument]
     var deletedDocumentSourceKeys: [String]
+    /// Collection elements dropped while decoding; never encoded.
+    private(set) var unreadableElementCount = 0
 
     static let empty = CloudSyncPayload()
 
@@ -61,14 +69,20 @@ struct CloudSyncPayload: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         revision = max(0, (try? c.decodeIfPresent(Int.self, forKey: .revision)) ?? 0)
         updatedAt = try? c.decodeIfPresent(String.self, forKey: .updatedAt)
-        channels = (try? c.decodeIfPresent(LossyArray<ChannelProfile>.self, forKey: .channels))?.elements ?? []
-        tasks = (try? c.decodeIfPresent(LossyArray<UltronTask>.self, forKey: .tasks))?.elements ?? []
-        memories = (try? c.decodeIfPresent(LossyArray<MemoryEntry>.self, forKey: .memories))?.elements ?? []
+        var unreadable = 0
+        func elements<Element: Decodable>(_ key: CodingKeys) -> [Element] {
+            guard let array = try? c.decodeIfPresent(LossyArray<Element>.self, forKey: key) else { return [] }
+            unreadable += array.droppedCount
+            return array.elements
+        }
+        channels = elements(.channels)
+        tasks = elements(.tasks)
+        memories = elements(.memories)
         defaultTone = (try? c.decodeIfPresent(CommunicationTone.self, forKey: .defaultTone)) ?? .warm
         quietHours = (try? c.decodeIfPresent(SleepSchedule.self, forKey: .quietHours)) ?? SleepSchedule()
-        documents = (try? c.decodeIfPresent(LossyArray<UltronDocument>.self, forKey: .documents))?.elements ?? []
-        let rawDeleted = (try? c.decodeIfPresent(LossyArray<String>.self, forKey: .deletedDocumentSourceKeys))?.elements ?? []
-        deletedDocumentSourceKeys = DocumentStore.sanitizeDeletedSourceKeys(rawDeleted)
+        documents = elements(.documents)
+        deletedDocumentSourceKeys = DocumentStore.sanitizeDeletedSourceKeys(elements(.deletedDocumentSourceKeys))
+        unreadableElementCount = unreadable
     }
 
     /// No channels, tasks, memories or documents (tone and quiet hours alone never count as user data).
@@ -216,6 +230,7 @@ struct CloudSyncPayload: Codable, Equatable, Sendable {
     static func decodeAuthoritativeSnapshot(from data: Data) throws -> DecodedSnapshot {
         let snapshot = try decodeSnapshot(from: data)
         guard snapshot.isAuthoritative else { throw GateError.invalid }
+        guard snapshot.payload.unreadableElementCount == 0 else { throw CloudSyncUnreadableData() }
         return snapshot
     }
 
@@ -578,6 +593,7 @@ struct CloudSyncPayload: Codable, Equatable, Sendable {
 /// Decodes arrays element-by-element, skipping malformed entries instead of failing the whole document.
 private struct LossyArray<Element: Decodable>: Decodable {
     let elements: [Element]
+    let droppedCount: Int
 
     private struct AnyDecodable: Decodable {
         // Accepts any JSON value so a malformed element is always consumed (the container always advances).
@@ -587,14 +603,17 @@ private struct LossyArray<Element: Decodable>: Decodable {
     init(from decoder: Decoder) throws {
         var container = try decoder.unkeyedContainer()
         var items: [Element] = []
+        var dropped = 0
         while !container.isAtEnd {
             if let value = try? container.decode(Element.self) {
                 items.append(value)
             } else {
                 _ = try? container.decode(AnyDecodable.self)
+                dropped += 1
             }
         }
         elements = items
+        droppedCount = dropped
     }
 }
 
@@ -1253,6 +1272,7 @@ final class CloudSyncEngine: ObservableObject {
             remoteSnap = try await Self.decodeAuthoritativeSnapshotOffMain(remoteData)
         } catch {
             guard gen == syncGeneration else { return }
+            if error is CloudSyncUnreadableData { syncWarning = CloudSyncUnreadableData.notice }
             status = .offline
             return
         }
@@ -1614,6 +1634,7 @@ final class CloudSyncEngine: ObservableObject {
                     remoteSnap = try await Self.decodeAuthoritativeSnapshotOffMain(fetchedData)
                 } catch {
                     guard gen == syncGeneration else { return }
+                    if error is CloudSyncUnreadableData { syncWarning = CloudSyncUnreadableData.notice }
                     status = .offline
                     return
                 }
