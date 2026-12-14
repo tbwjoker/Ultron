@@ -375,32 +375,217 @@ struct ApprovalRequestCard: View {
     }
 }
 
-// MARK: - Interactive Clarify Card (Single Select, Multi Select & Free Input)
+// MARK: - Interactive Clarify Card (Duet Form A Docked & Form B Inline Thread)
 
 struct ClarifyRequestCard: View {
     let request: ClarifyRequest
     let palette: UltronPalette
+    let accentColor: Color
+    let presentationStyle: ClarifyCardPresentationStyle
     let isSubmitting: Bool
+    private let externalDraft: Binding<ClarifyDraftState>?
     let onSubmit: (_ answers: [String: String?]) -> Void
     let onCancel: () -> Void
+    let onDismissTemporarily: (() -> Void)?
 
-    @State private var singleSelections: [String: String] = [:]
-    @State private var multiSelections: [String: [String]] = [:]
-    @State private var customInputs: [String: String] = [:]
+    @State private var localDraft = ClarifyDraftState()
 
-    private var hasAnyAnswer: Bool {
-        for q in request.questions {
-            if resolvedAnswer(for: q) != nil {
-                return true
-            }
-        }
-        return false
+    init(
+        request: ClarifyRequest,
+        palette: UltronPalette,
+        accentColor: Color = .vermilion,
+        presentationStyle: ClarifyCardPresentationStyle = .dockedFloating,
+        isSubmitting: Bool = false,
+        draft: Binding<ClarifyDraftState>? = nil,
+        onSubmit: @escaping (_ answers: [String: String?]) -> Void,
+        onCancel: @escaping () -> Void = {},
+        onDismissTemporarily: (() -> Void)? = nil
+    ) {
+        self.request = request
+        self.palette = palette
+        self.accentColor = accentColor
+        self.presentationStyle = presentationStyle
+        self.isSubmitting = isSubmitting
+        self.externalDraft = draft
+        self.onSubmit = onSubmit
+        self.onCancel = onCancel
+        self.onDismissTemporarily = onDismissTemporarily
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        ClarifyRequestCardContent(
+            request: request,
+            palette: palette,
+            accentColor: accentColor,
+            presentationStyle: presentationStyle,
+            isSubmitting: isSubmitting,
+            draft: externalDraft ?? $localDraft,
+            onSubmit: onSubmit,
+            onCancel: onCancel,
+            onDismissTemporarily: onDismissTemporarily
+        )
+        .onChange(of: request.id) { _, _ in
+            if externalDraft == nil {
+                localDraft = ClarifyDraftState()
+            }
+        }
+    }
+}
+
+private struct ClarifyRequestCardContent: View {
+    let request: ClarifyRequest
+    let palette: UltronPalette
+    let accentColor: Color
+    let presentationStyle: ClarifyCardPresentationStyle
+    let isSubmitting: Bool
+    @Binding var draft: ClarifyDraftState
+    let onSubmit: (_ answers: [String: String?]) -> Void
+    let onCancel: () -> Void
+    let onDismissTemporarily: (() -> Void)?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var focusedQuestionID: String?
+    @State private var pendingFocusQuestionID: String?
+
+    private var isSingleQuestion: Bool {
+        request.questions.count == 1
+    }
+
+    private var singleQuestion: ClarifyQuestion? {
+        isSingleQuestion ? request.questions.first : nil
+    }
+
+    private var canSubmit: Bool {
+        request.questions.isEmpty || draft.hasAnyAnswer(for: request.questions)
+    }
+
+    private var cardCornerRadius: CGFloat {
+        presentationStyle == .inlineThread
+            ? ClarifyCardMetrics.inlineCornerRadius
+            : ClarifyCardMetrics.dockedCornerRadius
+    }
+
+    private var confirmCornerRadius: CGFloat {
+        presentationStyle == .inlineThread
+            ? ClarifyCardMetrics.inlineConfirmCornerRadius
+            : ClarifyCardMetrics.confirmButtonHeight / 2
+    }
+
+    var body: some View {
+        let cardShape = RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+
+        VStack(alignment: .leading, spacing: 13) {
             headerSection
 
+            if !request.questions.isEmpty {
+                questionsContainer
+            }
+
+            confirmButton
+        }
+        .padding(.horizontal, ClarifyCardMetrics.horizontalInnerPadding)
+        .padding(.vertical, ClarifyCardMetrics.verticalInnerPadding)
+        .background(palette.surface, in: cardShape)
+        .overlay {
+            cardShape
+                .stroke(palette.hairline.opacity(0.95), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .shadow(
+            color: presentationStyle == .inlineThread ? palette.contactShadow : palette.shadow,
+            radius: presentationStyle == .inlineThread ? 4 : 14,
+            x: 0,
+            y: presentationStyle == .inlineThread ? 2 : 6
+        )
+        .onChange(of: request.id) { _, _ in
+            focusedQuestionID = nil
+            pendingFocusQuestionID = nil
+        }
+        .onChange(of: isSubmitting) { _, submitting in
+            if submitting {
+                focusedQuestionID = nil
+                pendingFocusQuestionID = nil
+            }
+        }
+        .task(id: pendingFocusQuestionID) {
+            guard let targetQID = pendingFocusQuestionID else { return }
+            await Task.yield()
+            guard !Task.isCancelled, !isSubmitting else { return }
+            focusedQuestionID = targetQID
+            pendingFocusQuestionID = nil
+        }
+    }
+
+    // MARK: - Header
+
+    private var headerSection: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: headerTitleText)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(palette.ink)
+                    .lineSpacing(2.5)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let single = singleQuestion,
+                   single.multiSelect,
+                   !(single.choices ?? []).isEmpty {
+                    Text("可多选")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if presentationStyle == .dockedFloating {
+                dismissButton
+            }
+        }
+    }
+
+    private var headerTitleText: String {
+        if let single = singleQuestion {
+            return single.question
+        }
+        if request.questions.count > 1 {
+            return "需要补充说明 · 共 \(request.questions.count) 题"
+        }
+        return "需要补充说明"
+    }
+
+    private var dismissButton: some View {
+        Button {
+            guard !isSubmitting else { return }
+            Haptics.soft()
+            focusedQuestionID = nil
+            if let onDismissTemporarily {
+                onDismissTemporarily()
+            } else {
+                onCancel()
+            }
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.tertiaryInk)
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.88))
+        .padding(.trailing, -6)
+        .padding(.top, -5)
+        .disabled(isSubmitting)
+        .opacity(isSubmitting ? 0.35 : 1)
+        .accessibilityLabel(onDismissTemporarily != nil ? "暂时隐藏提问卡片" : "取消补充说明")
+    }
+
+    // MARK: - Questions & Choices
+
+    @ViewBuilder
+    private var questionsContainer: some View {
+        if presentationStyle == .inlineThread {
+            questionsList
+        } else {
             ViewThatFits(in: .vertical) {
                 questionsList
                 ScrollView(.vertical, showsIndicators: true) {
@@ -408,87 +593,36 @@ struct ClarifyRequestCard: View {
                         .padding(.trailing, 2)
                 }
             }
-            .frame(maxHeight: 320)
-
-            footerButtons
-        }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 14)
-        .background(
-            palette.surface,
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(palette.hairline.opacity(0.95), lineWidth: 0.75)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: palette.shadow, radius: 14, x: 0, y: 6)
-        .onChange(of: request.id) { _, _ in
-            singleSelections = [:]
-            multiSelections = [:]
-            customInputs = [:]
-        }
-    }
-
-    private var headerSection: some View {
-        HStack(alignment: .center, spacing: 10) {
-            Image(systemName: "questionmark.bubble")
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(Color.vermilion)
-                .frame(width: 28, height: 28)
-                .background(palette.vermilionWash, in: Circle())
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(request.questions.count > 1 ? "需要补充说明 · 共 \(request.questions.count) 题" : "需要补充说明")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(Color.vermilion)
-
-                Text("回答后将继续当前任务")
-                    .font(.caption)
-                    .foregroundStyle(palette.secondaryInk)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button {
-                Haptics.soft()
-                onCancel()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(palette.secondaryInk)
-                    .frame(width: 26, height: 26)
-                    .background(palette.surfaceSoft, in: Circle())
-            }
-            .buttonStyle(PressScaleStyle(scale: 0.90))
-            .disabled(isSubmitting)
-            .accessibilityLabel("取消补充说明")
+            .frame(maxHeight: ClarifyCardMetrics.dockedQuestionsMaxHeight)
         }
     }
 
     private var questionsList: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            ForEach(Array(request.questions.enumerated()), id: \.element.qid) { index, question in
-                if index > 0 {
-                    Rectangle()
-                        .fill(palette.hairline)
-                        .frame(height: 0.5)
+        VStack(alignment: .leading, spacing: 14) {
+            if let single = singleQuestion {
+                questionBody(single)
+            } else {
+                ForEach(Array(request.questions.enumerated()), id: \.element.qid) { index, question in
+                    if index > 0 {
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(height: 0.5)
+                    }
+                    multiQuestionSection(question, index: index)
                 }
-                questionSection(question, index: index, total: request.questions.count)
             }
         }
     }
 
-    private func questionSection(_ question: ClarifyQuestion, index: Int, total: Int) -> some View {
-        let promptText = total > 1 ? "\(index + 1). \(question.question)" : question.question
+    private func multiQuestionSection(_ question: ClarifyQuestion, index: Int) -> some View {
         let choices = question.choices ?? []
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(verbatim: promptText)
-                    .font(.subheadline.weight(.medium))
+                Text(verbatim: "\(index + 1). \(question.question)")
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(palette.ink)
+                    .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
 
                 if !choices.isEmpty && question.multiSelect {
@@ -499,36 +633,37 @@ struct ClarifyRequestCard: View {
                 }
             }
 
+            questionBody(question)
+        }
+    }
+
+    private func questionBody(_ question: ClarifyQuestion) -> some View {
+        let choices = question.choices ?? []
+        let showCustomInput = draft.isCustomInputVisible(for: question)
+
+        return VStack(alignment: .leading, spacing: showCustomInput ? 8 : 4) {
             if !choices.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(choices.enumerated()), id: \.offset) { _, option in
+                VStack(alignment: .leading, spacing: presentationStyle == .inlineThread ? 0 : 2) {
+                    ForEach(Array(choices.enumerated()), id: \.offset) { offset, option in
+                        if presentationStyle == .inlineThread && offset > 0 {
+                            Rectangle()
+                                .fill(palette.hairline.opacity(0.75))
+                                .frame(height: 0.5)
+                        }
                         choiceOptionRow(option, for: question)
                     }
                 }
             }
 
-            TextField(
-                choices.isEmpty
-                    ? "请输入你的回答…"
-                    : (question.multiSelect ? "其他补充（可选）…" : "或者自己输入回答…"),
-                text: customInputBinding(for: question),
-                axis: .vertical
-            )
-            .font(.footnote)
-            .foregroundStyle(palette.ink)
-            .lineLimit(1...4)
-            .textFieldStyle(.plain)
-            .disabled(isSubmitting)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8.5)
-            .background(
-                palette.surfaceSoft.opacity(palette.isDark ? 0.72 : 0.85),
-                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .stroke(palette.hairline.opacity(0.85), lineWidth: 0.65)
-                    .allowsHitTesting(false)
+            if showCustomInput {
+                customInputField(for: question, hasChoices: !choices.isEmpty)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .move(edge: .top))
+                    )
+            } else {
+                expandCustomInputTrigger(for: question)
             }
         }
     }
@@ -536,100 +671,193 @@ struct ClarifyRequestCard: View {
     private func choiceOptionRow(_ option: String, for question: ClarifyQuestion) -> some View {
         let isSelected: Bool = {
             if question.multiSelect {
-                return (multiSelections[question.qid] ?? []).contains(option)
+                return (draft.multiSelections[question.qid] ?? []).contains(option)
             }
-            return singleSelections[question.qid] == option
-        }()
-
-        let iconName: String = {
-            if question.multiSelect {
-                return isSelected ? "checkmark.square.fill" : "square"
-            }
-            return isSelected ? "checkmark.circle.fill" : "circle"
+            return draft.singleSelections[question.qid] == option
         }()
 
         return Button {
             toggleChoice(option, for: question)
         } label: {
-            HStack(alignment: .center, spacing: 9) {
-                Image(systemName: iconName)
-                    .font(.system(size: 14.5, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.vermilion : palette.tertiaryInk)
-
+            HStack(alignment: .center, spacing: 12) {
                 Text(verbatim: option)
-                    .font(.footnote.weight(isSelected ? .medium : .regular))
+                    .font(.subheadline.weight(isSelected ? .medium : .regular))
                     .foregroundStyle(palette.ink)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+
+                ClarifySelectionIndicator(
+                    isMultiSelect: question.multiSelect,
+                    isSelected: isSelected,
+                    accentColor: accentColor,
+                    palette: palette
+                )
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8.5)
-            .background(
-                isSelected ? palette.vermilionWash : palette.surfaceSoft.opacity(palette.isDark ? 0.55 : 0.70),
-                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .stroke(
-                        isSelected ? Color.vermilion.opacity(palette.isDark ? 0.42 : 0.30) : palette.hairline.opacity(0.75),
-                        lineWidth: 0.7
-                    )
-                    .allowsHitTesting(false)
-            }
+            .frame(minHeight: ClarifyCardMetrics.optionRowMinHeight)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(PressScaleStyle(scale: 0.98))
+        .buttonStyle(ClarifyOptionRowButtonStyle(palette: palette))
         .disabled(isSubmitting)
+        .opacity(isSubmitting ? 0.65 : 1)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityHint(
+            question.multiSelect
+                ? (isSelected ? "轻点取消勾选" : "轻点勾选此项")
+                : (isSelected ? "轻点取消选择" : "轻点选择此项")
+        )
     }
 
-    private var footerButtons: some View {
-        HStack(spacing: 8) {
-            Button {
-                Haptics.soft()
-                onCancel()
-            } label: {
-                Text("取消")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.secondaryInk)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9.5)
-                    .background(palette.surfaceSoft, in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .stroke(palette.hairline, lineWidth: 0.7)
-                            .allowsHitTesting(false)
-                    }
+    private func expandCustomInputTrigger(for question: ClarifyQuestion) -> some View {
+        Button {
+            guard !isSubmitting else { return }
+            Haptics.soft()
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                draft.expandedCustomInputQIDs.insert(question.qid)
             }
-            .buttonStyle(PressScaleStyle(scale: 0.96))
+            pendingFocusQuestionID = question.qid
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "plus")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(palette.tertiaryInk)
+
+                Text(question.multiSelect ? "其他补充…" : "其他回答…")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(palette.secondaryInk)
+
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isSubmitting)
+        .opacity(isSubmitting ? 0.45 : 1)
+        .accessibilityLabel(question.multiSelect ? "展开其他补充输入框" : "展开其他回答输入框")
+    }
+
+    private func customInputField(for question: ClarifyQuestion, hasChoices: Bool) -> some View {
+        let isFocused = focusedQuestionID == question.qid
+        let currentText = draft.customInputs[question.qid] ?? ""
+        let showClearOrCollapse = !isSubmitting && (hasChoices || !currentText.isEmpty)
+
+        return HStack(alignment: .center, spacing: 8) {
+            TextField(
+                hasChoices
+                    ? (question.multiSelect ? "其他补充（可选）…" : "输入其他回答…")
+                    : "请输入你的回答…",
+                text: customInputBinding(for: question),
+                axis: .vertical
+            )
+            .font(.subheadline)
+            .foregroundStyle(palette.ink)
+            .lineLimit(1...4)
+            .textFieldStyle(.plain)
+            .focused($focusedQuestionID, equals: question.qid)
             .disabled(isSubmitting)
 
-            Button {
-                Haptics.tap()
-                onSubmit(buildAnswers())
-            } label: {
-                Text("提交回答")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.isDark ? palette.paper : Color.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9.5)
-                    .background(palette.ink, in: Capsule())
+            if showClearOrCollapse {
+                Button {
+                    Haptics.soft()
+                    if hasChoices {
+                        focusedQuestionID = nil
+                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            draft.clearAndCollapseCustomInput(for: question.qid)
+                        }
+                    } else {
+                        draft.setCustomInput("", for: question)
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(palette.tertiaryInk)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(hasChoices ? "收起其他回答输入框" : "清空回答内容")
             }
-            .buttonStyle(PressScaleStyle(scale: 0.96))
-            .disabled(isSubmitting || (!request.questions.isEmpty && !hasAnyAnswer))
-            .opacity((isSubmitting || (!request.questions.isEmpty && !hasAnyAnswer)) ? 0.45 : 1)
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9.5)
+        .background(
+            palette.surfaceSoft.opacity(palette.isDark ? 0.72 : 0.82),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(
+                    isFocused
+                        ? accentColor.opacity(palette.isDark ? 0.55 : 0.45)
+                        : palette.hairline.opacity(0.85),
+                    lineWidth: isFocused ? 1.0 : 0.7
+                )
+                .allowsHitTesting(false)
+        }
+        .animation(
+            UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion),
+            value: isFocused
+        )
     }
+
+    // MARK: - Full-Width Confirm Pill
+
+    private var confirmButton: some View {
+        let isActiveStyle = isSubmitting || canSubmit
+        let shape = RoundedRectangle(cornerRadius: confirmCornerRadius, style: .continuous)
+
+        return Button {
+            guard !isSubmitting, canSubmit else { return }
+            Haptics.tap()
+            focusedQuestionID = nil
+            onSubmit(draft.buildAnswers(for: request.questions))
+        } label: {
+            ZStack {
+                if isSubmitting {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .controlSize(.small)
+                        .tint(palette.composerActionForeground)
+                        #if os(macOS)
+                        .environment(\.colorScheme, palette.isDark ? .light : .dark)
+                        #endif
+                } else {
+                    Text("确认")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isActiveStyle ? palette.composerActionForeground : palette.tertiaryInk)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: ClarifyCardMetrics.confirmButtonHeight)
+            .background(
+                isActiveStyle ? palette.composerActionFill : palette.surfaceSoft,
+                in: shape
+            )
+            .contentShape(shape)
+            .animation(
+                UltronMotion.resolve(UltronMotion.crossfade, reduceMotion: reduceMotion),
+                value: isActiveStyle
+            )
+            .animation(
+                UltronMotion.resolve(UltronMotion.crossfade, reduceMotion: reduceMotion),
+                value: isSubmitting
+            )
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.97))
+        .disabled(isSubmitting || !canSubmit)
+        .accessibilityLabel(isSubmitting ? "正在提交回答" : "确认")
+        .accessibilityHint(canSubmit ? "提交已选择的回答" : "请先选择或输入回答")
+    }
+
+    // MARK: - Draft Helpers
 
     private func customInputBinding(for question: ClarifyQuestion) -> Binding<String> {
         Binding(
-            get: { customInputs[question.qid] ?? "" },
+            get: { draft.customInputs[question.qid] ?? "" },
             set: { newValue in
-                customInputs[question.qid] = newValue
-                if !question.multiSelect,
-                   !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    singleSelections.removeValue(forKey: question.qid)
-                }
+                draft.setCustomInput(newValue, for: question)
             }
         )
     }
@@ -637,60 +865,9 @@ struct ClarifyRequestCard: View {
     private func toggleChoice(_ option: String, for question: ClarifyQuestion) {
         guard !isSubmitting else { return }
         Haptics.selection()
-        if question.multiSelect {
-            var current = multiSelections[question.qid] ?? []
-            if let idx = current.firstIndex(of: option) {
-                current.remove(at: idx)
-            } else {
-                current.append(option)
-            }
-            multiSelections[question.qid] = current
-        } else {
-            if singleSelections[question.qid] == option {
-                singleSelections.removeValue(forKey: question.qid)
-            } else {
-                singleSelections[question.qid] = option
-                customInputs[question.qid] = ""
-            }
+        focusedQuestionID = nil
+        UltronMotion.perform(UltronMotion.pop, reduceMotion: reduceMotion) {
+            draft.toggleChoice(option, for: question)
         }
-    }
-
-    private func resolvedAnswer(for question: ClarifyQuestion) -> String? {
-        let custom = customInputs[question.qid]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if question.multiSelect {
-            let selected = multiSelections[question.qid] ?? []
-            var ordered: [String] = []
-            if let choices = question.choices {
-                for c in choices where selected.contains(c) {
-                    ordered.append(c)
-                }
-            }
-            for s in selected where !ordered.contains(s) {
-                ordered.append(s)
-            }
-            if !custom.isEmpty {
-                ordered.append(custom)
-            }
-            guard !ordered.isEmpty else { return nil }
-            // 后端按 JSON 数组解析多选；拼成一串会被当作单个选项。
-            guard let encoded = try? JSONEncoder().encode(ordered) else { return nil }
-            return String(decoding: encoded, as: UTF8.self)
-        } else {
-            if !custom.isEmpty {
-                return custom
-            }
-            if let chosen = singleSelections[question.qid], !chosen.isEmpty {
-                return chosen
-            }
-            return nil
-        }
-    }
-
-    private func buildAnswers() -> [String: String?] {
-        var result: [String: String?] = [:]
-        for question in request.questions {
-            result[question.qid] = resolvedAnswer(for: question)
-        }
-        return result
     }
 }
