@@ -833,6 +833,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var activeApprovalNotice: ApprovalNotice?
     @State private var pendingServerRequests: [ServerRequest] = []
     @State private var isSubmittingServerRequestID: String?
+    @State private var snoozedServerRequestIDs: Set<String> = []
+    @State private var clarifyDrafts: [String: ClarifyDraftState] = [:]
+    @State private var recentlySnoozedClarifyID: String? = nil
+    @State private var clarifySnoozeUndoTask: Task<Void, Never>?
     @State private var activeTurnTask: Task<Void, Never>?
     @State private var activeTurnGeneration = 0
     @State private var activeReplyQuote: ReplyQuoteContext?
@@ -900,6 +904,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var scrollBox = ScrollMetricsBox()
     @State private var showScrollToBottom = false
     @State private var hasUnreadBelowBottom = false
+    @State private var scrollToBottomTrigger = 0
     @State private var scrollDebounceTask: Task<Void, Never>?
     @State private var homeRevealed = false
     @State private var sendPopScale: CGFloat = 1.0
@@ -1177,6 +1182,41 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         #else
         return false
         #endif
+    }
+
+    private var activeSnoozedClarifyRequest: ClarifyRequest? {
+        guard !isReplyFocusActive,
+              let request = pendingServerRequests.first,
+              case .clarify(let clarify) = request,
+              snoozedServerRequestIDs.contains(clarify.id) else {
+            return nil
+        }
+        return clarify
+    }
+
+    private var hasVisibleSnoozedClarifyBar: Bool {
+        activeSnoozedClarifyRequest != nil
+    }
+
+    private var hasVisibleServerRequestCard: Bool {
+        guard !isReplyFocusActive, let request = pendingServerRequests.first else {
+            return false
+        }
+        if case .clarify(let clarify) = request,
+           snoozedServerRequestIDs.contains(clarify.id) {
+            return false
+        }
+        return true
+    }
+
+    private var conversationScrollToBottomPadding: CGFloat {
+        let base = showsExpandedDockRow
+            ? ClarifyCardMetrics.scrollToBottomExpandedDockPadding
+            : ClarifyCardMetrics.scrollToBottomBasePadding
+        if hasVisibleSnoozedClarifyBar {
+            return base + ClarifyCardMetrics.snoozedBarMinHeight + ClarifyCardMetrics.composerGap + 8
+        }
+        return base
     }
 
     private var composerPlaceholder: String {
@@ -1738,6 +1778,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 .animation(UltronMotion.resolve(UltronMotion.drawer, reduceMotion: reduceMotion), value: showHistory)
                 .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: dockCollapsedByScroll)
+                .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: hasVisibleServerRequestCard)
+                .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: hasVisibleSnoozedClarifyBar)
                 .zIndex(50)
             }
             .coordinateSpace(name: "ultron-root")
@@ -3027,7 +3069,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             #endif
             .onTapGesture { typing = false }
             .overlay(alignment: .bottom) {
-                if showScrollToBottom && !lines.isEmpty {
+                if showScrollToBottom && !lines.isEmpty && !hasVisibleServerRequestCard {
                     HStack {
                         Spacer()
                         Button {
@@ -3061,7 +3103,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
                     .frame(maxWidth: 740)
                     .padding(.horizontal, 20)
-                    .padding(.bottom, showsExpandedDockRow ? 140 : 74)
+                    .padding(.bottom, conversationScrollToBottomPadding)
                     .transition(scrollButtonTransition)
                 }
             }
@@ -3108,7 +3150,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     scrollToBottom(scroll, animated: true)
                 }
             }
+            .onChange(of: scrollToBottomTrigger) { _, _ in
+                guard !lines.isEmpty else { return }
+                scrollToBottom(scroll, animated: true)
+            }
             .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: showScrollToBottom)
+            .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: hasVisibleServerRequestCard)
+            .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: hasVisibleSnoozedClarifyBar)
             .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isSending)
         }
     }
@@ -3122,6 +3170,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         } else {
             proxy.scrollTo("bottom-anchor", anchor: .bottom)
         }
+    }
+
+    private func scrollToBottomFromOverlay() {
+        scrollBox.pinnedToBottom = true
+        scrollBox.programmaticScrollUntil = Date().addingTimeInterval(0.45)
+        hasUnreadBelowBottom = false
+        setScrollToBottomVisible(false)
+        if dockCollapsedByScroll {
+            setDockCollapsed(false)
+        }
+        scrollToBottomTrigger += 1
     }
 
     private func handleModernScrollGeometry(_ metrics: ScrollBottomMetrics) {
@@ -3756,6 +3815,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let showFollowUps = isLatestLine
             && !streamingThis
             && !isSending
+            && pendingServerRequests.isEmpty
             && trimmed.isEmpty
             && !typing
             && !isVoiceActive
@@ -5244,14 +5304,55 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
             if !isReplyFocusActive {
                 if let request = pendingServerRequests.first {
-                    serverRequestCard(request)
-                        .id(request.id)
-                        .padding(.horizontal, 16)
+                    if case .clarify(let clarify) = request,
+                       snoozedServerRequestIDs.contains(clarify.id) {
+                        ClarifySnoozedBar(
+                            isUndoWindowActive: recentlySnoozedClarifyID == clarify.id,
+                            questionPreview: clarifyQuestionPreview(for: clarify),
+                            isSubmitting: isSubmittingServerRequestID == clarify.id,
+                            palette: palette,
+                            accentColor: activeChannelTint.foreground(for: theme),
+                            onRestore: {
+                                restoreSnoozedClarifyRequest(clarify)
+                            },
+                            onSkipToServer: {
+                                handleClarifyCancel(clarify)
+                            }
+                        )
+                        .id("snoozed-\(clarify.id)")
+                        .padding(.horizontal, ClarifyCardMetrics.horizontalOuterPadding)
                         .transition(
                             reduceMotion
                                 ? .opacity
                                 : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
                         )
+                    } else {
+                        VStack(alignment: .trailing, spacing: 8) {
+                            if showScrollToBottom && !lines.isEmpty {
+                                ClarifyScrollToBottomButton(
+                                    hasUnreadBelowBottom: hasUnreadBelowBottom,
+                                    palette: palette
+                                ) {
+                                    scrollToBottomFromOverlay()
+                                }
+                                .padding(.trailing, 4)
+                                .transition(scrollButtonTransition)
+                            }
+
+                            serverRequestCard(request)
+                                .id(request.id)
+                        }
+                        .padding(.horizontal, ClarifyCardMetrics.horizontalOuterPadding)
+                        .animation(
+                            UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion),
+                            value: showScrollToBottom
+                        )
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
+                        )
+                    }
                 } else if let notice = activeApprovalNotice {
                     approvalNoticeCard(notice)
                         .padding(.horizontal, 16)
@@ -6136,22 +6237,119 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             ClarifyRequestCard(
                 request: clarify,
                 palette: palette,
+                accentColor: activeChannelTint.foreground(for: theme),
+                presentationStyle: .dockedFloating,
                 isSubmitting: isSubmittingServerRequestID == clarify.id,
+                draft: clarifyDraftBinding(for: clarify.id),
                 onSubmit: { answers in
                     handleClarifySubmit(clarify, answers: answers)
                 },
                 onCancel: {
                     handleClarifyCancel(clarify)
+                },
+                onDismissTemporarily: {
+                    snoozeClarifyRequest(clarify)
                 }
             )
         }
     }
 
+    private func clarifyDraftBinding(for requestID: String) -> Binding<ClarifyDraftState> {
+        Binding(
+            get: { clarifyDrafts[requestID] ?? ClarifyDraftState() },
+            set: { newDraft in
+                if newDraft == ClarifyDraftState() {
+                    clarifyDrafts.removeValue(forKey: requestID)
+                } else {
+                    clarifyDrafts[requestID] = newDraft
+                }
+            }
+        )
+    }
+
+    private func clarifyQuestionPreview(for clarify: ClarifyRequest) -> String {
+        guard let raw = clarify.questions.first?.question else { return "" }
+        return raw
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+    }
+
+    private func clearClarifySnoozeUndoTimer() {
+        clarifySnoozeUndoTask?.cancel()
+        clarifySnoozeUndoTask = nil
+    }
+
+    private func clearAllClarifyTransientState() {
+        clearClarifySnoozeUndoTimer()
+        snoozedServerRequestIDs.removeAll()
+        clarifyDrafts.removeAll()
+        recentlySnoozedClarifyID = nil
+    }
+
+    private func clearClarifyTransientState(for requestID: String) {
+        snoozedServerRequestIDs.remove(requestID)
+        clarifyDrafts.removeValue(forKey: requestID)
+        if recentlySnoozedClarifyID == requestID {
+            clearClarifySnoozeUndoTimer()
+            recentlySnoozedClarifyID = nil
+        }
+    }
+
+    private func pruneClarifyTransientState(keeping validIDs: Set<String>) {
+        snoozedServerRequestIDs.formIntersection(validIDs)
+        clarifyDrafts = clarifyDrafts.filter { validIDs.contains($0.key) }
+        if let recentID = recentlySnoozedClarifyID, !validIDs.contains(recentID) {
+            clearClarifySnoozeUndoTimer()
+            recentlySnoozedClarifyID = nil
+        }
+    }
+
+    private func snoozeClarifyRequest(_ clarify: ClarifyRequest) {
+        guard isSubmittingServerRequestID != clarify.id else { return }
+        clearClarifySnoozeUndoTimer()
+        let requestID = clarify.id
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            snoozedServerRequestIDs.insert(requestID)
+            recentlySnoozedClarifyID = requestID
+        }
+        clarifySnoozeUndoTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(ClarifyCardMetrics.snoozeUndoWindowSeconds))
+            guard !Task.isCancelled else { return }
+            clarifySnoozeUndoTask = nil
+            if recentlySnoozedClarifyID == requestID {
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    recentlySnoozedClarifyID = nil
+                }
+            }
+        }
+    }
+
+    private func restoreSnoozedClarifyRequest(_ clarify: ClarifyRequest) {
+        guard isSubmittingServerRequestID != clarify.id else { return }
+        typing = false
+        if recentlySnoozedClarifyID == clarify.id {
+            clearClarifySnoozeUndoTimer()
+        }
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            snoozedServerRequestIDs.remove(clarify.id)
+            if recentlySnoozedClarifyID == clarify.id {
+                recentlySnoozedClarifyID = nil
+            }
+        }
+    }
+
     private func clearPendingServerRequests() {
-        if !pendingServerRequests.isEmpty || isSubmittingServerRequestID != nil {
+        // 草稿按请求 ID 保存：回合因断线结束时不清，重新下发同一请求可接着填。
+        let hasClarifyState = !snoozedServerRequestIDs.isEmpty
+            || recentlySnoozedClarifyID != nil
+            || clarifySnoozeUndoTask != nil
+        if !pendingServerRequests.isEmpty || isSubmittingServerRequestID != nil || hasClarifyState {
+            clearClarifySnoozeUndoTimer()
             UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                 pendingServerRequests.removeAll()
                 isSubmittingServerRequestID = nil
+                snoozedServerRequestIDs.removeAll()
+                recentlySnoozedClarifyID = nil
             }
         }
     }
@@ -6177,10 +6375,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         Haptics.soft()
         #if DEBUG
         if isPreviewMode {
+            clearClarifySnoozeUndoTimer()
             UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                 isSending = false
                 pendingServerRequests.removeAll()
                 isSubmittingServerRequestID = nil
+                snoozedServerRequestIDs.removeAll()
+                clarifyDrafts.removeAll()
+                recentlySnoozedClarifyID = nil
                 pendingUserLineID = nil
             }
             showToast("已取消当前回合", icon: "stop.circle", iconColor: palette.secondaryInk, duration: 1.8)
@@ -6193,13 +6395,22 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func handleIncomingServerRequest(_ req: ServerRequest) {
-        typing = false
-        Haptics.warning()
+        let existingIndex = pendingServerRequests.firstIndex(where: { $0.id == req.id })
+        let isSnoozedRedelivery = (existingIndex != nil) && snoozedServerRequestIDs.contains(req.id)
+        if !isSnoozedRedelivery {
+            typing = false
+            Haptics.warning()
+        }
         UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
             activeApprovalNotice = nil
-            if let idx = pendingServerRequests.firstIndex(where: { $0.id == req.id }) {
+            if let idx = existingIndex {
                 pendingServerRequests[idx] = req
             } else {
+                snoozedServerRequestIDs.remove(req.id)
+                if recentlySnoozedClarifyID == req.id {
+                    clearClarifySnoozeUndoTimer()
+                    recentlySnoozedClarifyID = nil
+                }
                 pendingServerRequests.append(req)
             }
         }
@@ -6212,11 +6423,23 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             if isSubmittingServerRequestID == cancel.id {
                 isSubmittingServerRequestID = nil
             }
+            clearClarifyTransientState(for: cancel.id)
         }
         if existed {
             let reasonLower = cancel.reason?.lowercased() ?? ""
-            let msg = reasonLower.contains("timeout") ? "请求已超时取消" : "请求已撤回"
-            showToast(msg, icon: "clock", iconColor: palette.secondaryInk, duration: 2.2)
+            let msg: String
+            let icon: String
+            if reasonLower.contains("timeout") {
+                msg = "请求已超时取消"
+                icon = "clock"
+            } else if reasonLower.contains("settled") {
+                msg = "请求已在服务端结案"
+                icon = "checkmark.circle"
+            } else {
+                msg = "请求已撤回"
+                icon = "clock"
+            }
+            showToast(msg, icon: icon, iconColor: palette.secondaryInk, duration: 2.2)
         }
     }
 
@@ -6274,6 +6497,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if isPreviewMode {
             UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                 pendingServerRequests.removeAll { $0.id == clarify.id }
+                clearClarifyTransientState(for: clarify.id)
             }
             showToast("预览模式：已提交补充说明")
             return
@@ -6290,15 +6514,21 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 try await gateway.respondToClarify(clarify, answers: answers)
                 UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                     pendingServerRequests.removeAll { $0.id == clarify.id }
+                    clearClarifyTransientState(for: clarify.id)
                 }
                 if !isSending && pendingServerRequests.isEmpty && syncState == .serverRunning {
                     scheduleSync(1)
                 }
             } catch {
+                // 网关发送失败后会丢弃这条请求并断开连接，留着卡片再点会被当成已提交。
+                // 收起卡片、保留草稿，重连后由服务端重新下发。
                 UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                     pendingServerRequests.removeAll { $0.id == clarify.id }
                 }
                 showToast("连接已断开，未能提交回答", icon: "wifi.slash", iconColor: .amberWarm, duration: 2.8)
+                if !isSending {
+                    scheduleSync(1)
+                }
             }
         }
     }
@@ -6309,6 +6539,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if isPreviewMode {
             UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                 pendingServerRequests.removeAll { $0.id == clarify.id }
+                clearClarifyTransientState(for: clarify.id)
             }
             showToast("预览模式：已取消补充说明")
             return
@@ -6325,26 +6556,43 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 try await gateway.respondToClarify(clarify, answers: nil)
                 UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                     pendingServerRequests.removeAll { $0.id == clarify.id }
+                    clearClarifyTransientState(for: clarify.id)
                 }
                 if !isSending && pendingServerRequests.isEmpty && syncState == .serverRunning {
                     scheduleSync(1)
                 }
             } catch {
+                // 网关发送失败后会丢弃这条请求并断开连接，留着卡片再点会被当成已提交。
+                // 收起卡片、保留草稿，重连后由服务端重新下发。
                 UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                     pendingServerRequests.removeAll { $0.id == clarify.id }
                 }
                 showToast("连接已断开，未能取消追问", icon: "wifi.slash", iconColor: .amberWarm, duration: 2.8)
+                if !isSending {
+                    scheduleSync(1)
+                }
             }
         }
     }
 
     private func attachResumedOpenRequestsIfNeeded(snapshot: Transcript) {
         guard !snapshot.openRequests.isEmpty else { return }
-        typing = false
+        let openIDs = Set(snapshot.openRequests.map(\.id))
+        let firstIsSnoozed: Bool = {
+            guard let first = snapshot.openRequests.first,
+                  case .clarify(let clarify) = first else {
+                return false
+            }
+            return snoozedServerRequestIDs.contains(clarify.id)
+        }()
+        if !firstIsSnoozed {
+            typing = false
+        }
         UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
             activeApprovalNotice = nil
             pendingServerRequests = snapshot.openRequests
             isSubmittingServerRequestID = nil
+            pruneClarifyTransientState(keeping: openIDs)
         }
         if snapshot.running {
             startContinuingResumedTurn(sessionID: snapshot.stored)
@@ -8011,6 +8259,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             activeApprovalNotice = nil
             pendingServerRequests = []
             isSubmittingServerRequestID = nil
+            clearAllClarifyTransientState()
             activeReplyQuote = nil
             longPressTarget = nil
             selectableTextItem = nil
@@ -9226,6 +9475,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if isPreviewMode {
             let resolvedPreviewID = explicitTargetID ?? previewSessionID ?? PreviewScene.primarySessionID
             if previewSessionID != resolvedPreviewID {
+                clearPendingServerRequests()
                 activeReplyQuote = nil
                 longPressTarget = nil
                 let previousDraftKey = currentDraftKey
@@ -9324,6 +9574,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 activeApprovalNotice = nil
                 pendingServerRequests.removeAll()
                 isSubmittingServerRequestID = nil
+                clearAllClarifyTransientState()
                 pendingMemoryCandidate = nil
                 pendingMemoryCandidateSourceSnippet = nil
                 sessionToneOverride = nil
@@ -10481,6 +10732,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 activeApprovalNotice = nil
                 pendingServerRequests.removeAll()
                 isSubmittingServerRequestID = nil
+                clearAllClarifyTransientState()
                 pendingMemoryCandidate = nil
                 isEveningUnloadMode = false
                 expandedLineageLineIDs.removeAll()
@@ -11762,6 +12014,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 activeApprovalNotice = nil
                 pendingServerRequests.removeAll()
                 isSubmittingServerRequestID = nil
+                clearAllClarifyTransientState()
                 pendingMemoryCandidate = nil
                 isEveningUnloadMode = false
                 expandedLineageLineIDs.removeAll()
@@ -11847,6 +12100,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     if snapshot.openRequests.isEmpty {
                         pendingServerRequests.removeAll()
                         isSubmittingServerRequestID = nil
+                        clearAllClarifyTransientState()
                     }
                 }
                 let baseLines = pendingLine == nil ? lines : lines.filter { $0.id != pendingLine?.id }
@@ -12312,6 +12566,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         activeApprovalNotice = nil
         pendingServerRequests.removeAll()
         isSubmittingServerRequestID = nil
+        clearAllClarifyTransientState()
         activeReplyQuote = nil
         longPressTarget = nil
         queuedPrompts.removeAll()
@@ -12415,6 +12670,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     activeApprovalNotice = nil
                     pendingServerRequests.removeAll()
                     isSubmittingServerRequestID = nil
+                    clearAllClarifyTransientState()
                     activeReplyQuote = nil
                     queuedPrompts.removeAll()
                     expandedLineageLineIDs.removeAll()
@@ -13738,6 +13994,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             activeApprovalNotice = nil
             pendingServerRequests = []
             isSubmittingServerRequestID = nil
+            clearAllClarifyTransientState()
             activeReplyQuote = nil
             longPressTarget = nil
             selectableTextItem = nil
