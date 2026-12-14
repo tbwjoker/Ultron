@@ -1718,6 +1718,34 @@ final class LocalContextBridge: ObservableObject {
         return ok ? .completed(digest) : .failed
     }
 
+    enum ReminderDeleteOutcome: Equatable, Sendable {
+        case deleted
+        case notFound
+        case noPermission
+        case failed
+    }
+
+    /// Re-fetches incomplete reminders, matches `title`, and removes the unique match.
+    func deleteReminder(matchingTitle title: String) async -> ReminderDeleteOutcome {
+        let candidates: [ReminderDigest]
+        if inMemory {
+            guard remindersAccess == .authorized else { return .noPermission }
+            candidates = snapshot?.pendingReminders ?? []
+        } else {
+            remindersAccess = Self.authorizationState(for: .reminder)
+            guard remindersAccess == .authorized else { return .noPermission }
+            candidates = await resolveWorker().fetchCurrentIncompleteReminders()
+        }
+        guard let matched = AssistantActions.matchReminder(title: title, in: candidates.map(ReminderActionItem.init)) else {
+            return .notFound
+        }
+        if !inMemory {
+            guard await resolveWorker().deleteReminder(id: matched.id) else { return .failed }
+        }
+        replacePendingRemindersLocally(candidates.filter { $0.id != matched.id })
+        return .deleted
+    }
+
     /// Creates a new Apple Reminder in the default reminder list (without prompting for permission).
     /// When `dueDate` is provided, sets `dueDateComponents` and attaches an `EKAlarm` at the same instant.
     func createReminder(
@@ -2060,6 +2088,16 @@ private actor EventKitBridgeWorker {
     func fetchCurrentIncompleteReminders() async -> [ReminderDigest] {
         store.reset()
         return await fetchIncompleteReminders()
+    }
+
+    func deleteReminder(id: String) -> Bool {
+        guard let reminder = store.calendarItem(withIdentifier: id) as? EKReminder else { return false }
+        do {
+            try store.remove(reminder, commit: true)
+            return true
+        } catch {
+            return false
+        }
     }
 
     func createReminder(title: String, dueDate: Date?, includeTime: Bool) -> ReminderDigest? {

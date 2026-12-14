@@ -3710,7 +3710,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             rawBlock: assistantMemo.displayText + "\n" + action.rawBlock
                         )
                         let matchedTitle: String? = {
-                            guard case .completeReminder(let title) = action.kind else { return nil }
+                            if case .createReminder = action.kind { return nil }
+                            let title = action.title
                             return AssistantActions.matchReminder(
                                 title: title,
                                 in: (contextBridge.snapshot?.pendingReminders ?? []).map(ReminderActionItem.init)
@@ -12404,6 +12405,21 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 switch await contextBridge.completeReminder(matchingTitle: title) {
                 case .completed:
                     nextStatus = .completed
+                    Haptics.success()
+                case .notFound:
+                    nextStatus = .notFound
+                    Haptics.warning()
+                case .noPermission:
+                    nextStatus = .noPermission
+                    Haptics.warning()
+                case .failed:
+                    nextStatus = .failed
+                    Haptics.warning()
+                }
+            case .deleteReminder(let title):
+                switch await contextBridge.deleteReminder(matchingTitle: title) {
+                case .deleted:
+                    nextStatus = .deleted
                     Haptics.success()
                 case .notFound:
                     nextStatus = .notFound

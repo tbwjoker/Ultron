@@ -3518,6 +3518,9 @@ final class Fixture {
             precondition(AssistantActions.matchReminder(title: "面包", in: pool)?.id == "r2")
             precondition(AssistantActions.matchReminder(title: "交", in: pool) == nil)
             precondition(AssistantActions.matchReminder(title: "交水费和网费", in: pool) == nil)
+            let deletion = AssistantActions.extract("好\n```ultron-action\n{\"type\":\"delete_reminder\",\"title\":\"交水费\"}\n```")
+            precondition(deletion.actions.map(\.kind) == [.deleteReminder(title: "交水费")])
+            precondition(AssistantActionStatus.deleted.shouldPersist)
             precondition(AssistantActions.matchReminder(title: "不存在的提醒", in: pool) == nil)
             let dupPool = [
                 ReminderActionItem(id: "d1", title: "开会"),

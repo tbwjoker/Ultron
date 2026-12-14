@@ -22,6 +22,7 @@ struct ReminderActionItem: Equatable, Sendable {
 struct AssistantAction: Identifiable, Equatable, Sendable {
     enum Kind: Equatable, Sendable {
         case completeReminder(title: String)
+        case deleteReminder(title: String)
         case createReminder(title: String, dueDate: Date?, hasDueTime: Bool)
     }
 
@@ -31,7 +32,7 @@ struct AssistantAction: Identifiable, Equatable, Sendable {
 
     var title: String {
         switch kind {
-        case .completeReminder(let title):
+        case .completeReminder(let title), .deleteReminder(let title):
             return title
         case .createReminder(let title, _, _):
             return title
@@ -42,6 +43,7 @@ struct AssistantAction: Identifiable, Equatable, Sendable {
 enum AssistantActionStatus: String, Codable, Equatable, Sendable {
     case completed
     case created
+    case deleted
     case ignored
     case notFound
     case noPermission
@@ -51,6 +53,7 @@ enum AssistantActionStatus: String, Codable, Equatable, Sendable {
         switch self {
         case .completed: return "已完成"
         case .created: return "已新建"
+        case .deleted: return "已删除"
         case .ignored: return "已忽略"
         case .notFound: return "没找到这条提醒"
         case .noPermission: return "没有提醒事项权限"
@@ -61,7 +64,7 @@ enum AssistantActionStatus: String, Codable, Equatable, Sendable {
     /// Only terminal user decisions are persisted across launches so transient permission errors can be retried later.
     var shouldPersist: Bool {
         switch self {
-        case .completed, .created, .ignored:
+        case .completed, .created, .deleted, .ignored:
             return true
         case .notFound, .noPermission, .failed:
             return false
@@ -232,14 +235,17 @@ enum AssistantActions {
         let nowISO = RoutineDateCodec.formatLocalISO8601(now, timeZone: timeZone)
         var lines: [String] = [
             instructionHeader,
-            "用户手机上的系统提醒事项可以由你请求操作；需要勾掉或新建时，在回复末尾输出如下代码块（每个代码块一个 JSON，一次回复可有多个代码块，新建时 due 可省略，使用带时区的 ISO 8601 格式；当前手机时间：\(nowISO)）：",
+            "用户手机上的系统提醒事项可以由你请求操作；需要勾掉、删除或新建时，在回复末尾输出如下代码块（每个代码块一个 JSON，一次回复可有多个代码块，新建时 due 可省略，使用带时区的 ISO 8601 格式；当前手机时间：\(nowISO)）：",
             "```ultron-action",
             #"{"type":"complete_reminder","title":"提醒的标题"}"#,
             "```",
             "```ultron-action",
+            #"{"type":"delete_reminder","title":"提醒的标题"}"#,
+            "```",
+            "```ultron-action",
             #"{"type":"create_reminder","title":"标题","due":"2026-12-15T09:00:00+08:00"}"#,
             "```",
-            "App 会先让用户确认再执行，所以不要声称已经完成或已新建。勾掉提醒时，title 请尽量与下方清单中的标题一致。"
+            "App 会先让用户确认再执行，所以不要声称已经完成、删除或新建。用户说删除就用 delete_reminder，说做完了用 complete_reminder。勾掉或删除提醒时，title 请尽量与下方清单中的标题一致。"
         ]
 
         if reminders.isEmpty {
@@ -349,6 +355,12 @@ enum AssistantActions {
                 id: id,
                 rawBlock: rawBody,
                 kind: .completeReminder(title: rawTitle)
+            )
+        case "delete_reminder":
+            return AssistantAction(
+                id: id,
+                rawBlock: rawBody,
+                kind: .deleteReminder(title: rawTitle)
             )
         case "create_reminder":
             if let dueString = (json["due"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -553,7 +565,7 @@ struct ReminderActionCardView: View {
     private var actionAccent: Color {
         if let status {
             switch status {
-            case .completed, .created:
+            case .completed, .created, .deleted:
                 return .jade
             case .ignored:
                 return palette.tertiaryInk
@@ -564,7 +576,7 @@ struct ReminderActionCardView: View {
         switch action.kind {
         case .completeReminder:
             return .jade
-        case .createReminder:
+        case .createReminder, .deleteReminder:
             return .vermilion
         }
     }
@@ -576,6 +588,8 @@ struct ReminderActionCardView: View {
                 return "checkmark.circle.fill"
             case .created:
                 return "bell.badge.fill"
+            case .deleted:
+                return "trash.fill"
             case .ignored:
                 return "minus.circle"
             case .notFound, .noPermission, .failed:
@@ -587,6 +601,8 @@ struct ReminderActionCardView: View {
             return "checkmark.circle"
         case .createReminder:
             return "bell.badge"
+        case .deleteReminder:
+            return "trash"
         }
     }
 
@@ -594,6 +610,8 @@ struct ReminderActionCardView: View {
         switch action.kind {
         case .completeReminder(let title):
             return "勾掉提醒：\(status == nil ? matchedTitle ?? title : title)"
+        case .deleteReminder(let title):
+            return "删除提醒：\(status == nil ? matchedTitle ?? title : title)"
         case .createReminder(let title, let dueDate, let hasDueTime):
             if let dueDate {
                 let dueLabel = AssistantActions.formatDueLabel(dueDate, hasTime: hasDueTime)
@@ -643,6 +661,11 @@ struct ReminderActionCardView: View {
         .shadow(color: palette.shadow, radius: 10, x: 0, y: 4)
     }
 
+    private var isDeletion: Bool {
+        if case .deleteReminder = action.kind { return true }
+        return false
+    }
+
     private var actionButtonsRow: some View {
         HStack(spacing: 8) {
             Button {
@@ -672,7 +695,7 @@ struct ReminderActionCardView: View {
                         ProgressView()
                             .controlSize(.mini)
                     }
-                    Text("确认")
+                    Text(isDeletion ? "删除" : "确认")
                         .font(.caption.weight(.semibold))
                 }
                 .foregroundStyle(palette.isDark ? palette.paper : Color.white)
@@ -690,7 +713,7 @@ struct ReminderActionCardView: View {
         let fg: Color
         let bg: Color
         switch status {
-        case .completed, .created:
+        case .completed, .created, .deleted:
             fg = .jade
             bg = palette.jadeWash
         case .ignored:
