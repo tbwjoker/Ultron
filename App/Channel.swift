@@ -634,6 +634,7 @@ final class DirectWebSocket: @unchecked Sendable {
 
         pTask?.cancel()
         rTask?.cancel()
+        task.cancel(with: .goingAway, reason: nil)
         pendingWaiter?.resume(throwing: GateError.unavailable)
         onTeardown?()
     }
@@ -673,35 +674,70 @@ final class DirectWebSocket: @unchecked Sendable {
     }
 
     func read() async throws -> Data {
-        let data: Data = try await withCheckedThrowingContinuation { continuation in
-            lock.lock()
-            if closedByClient {
+        let data: Data = try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if closedByClient {
+                    lock.unlock()
+                    continuation.resume(throwing: GateError.unavailable)
+                    return
+                }
+                if !buffer.isEmpty {
+                    let next = buffer.removeFirst()
+                    lock.unlock()
+                    continuation.resume(returning: next)
+                    return
+                }
+                if streamEnded {
+                    lock.unlock()
+                    continuation.resume(throwing: GateError.unavailable)
+                    return
+                }
+                let previous = waiter
+                waiter = continuation
                 lock.unlock()
-                continuation.resume(throwing: GateError.unavailable)
-                return
+                previous?.resume(throwing: GateError.unavailable)
             }
-            if !buffer.isEmpty {
-                let next = buffer.removeFirst()
-                lock.unlock()
-                continuation.resume(returning: next)
-                return
-            }
-            if streamEnded {
-                lock.unlock()
-                continuation.resume(throwing: GateError.unavailable)
-                return
-            }
-            let previous = waiter
-            waiter = continuation
-            lock.unlock()
-            previous?.resume(throwing: GateError.unavailable)
-        }
+        }, onCancel: {
+            cancelRead()
+        })
         guard data.count <= DirectMTLSChannel.maxBytes,
               (try? JSONSerialization.jsonObject(with: data)) != nil else {
             markDead()
             throw GateError.unavailable
         }
         return data
+    }
+
+    private func cancelRead() {
+        let pendingWaiter: CheckedContinuation<Data, Error>?
+        let rTask: Task<Void, Never>?
+        let pTask: Task<Void, Never>?
+        lock.lock()
+        pendingWaiter = waiter
+        waiter = nil
+        guard pendingWaiter != nil else {
+            lock.unlock()
+            return
+        }
+        alive = false
+        streamEnded = true
+        rTask = receiveTask
+        pTask = pingTask
+        receiveTask = nil
+        pingTask = nil
+        lock.unlock()
+
+        pTask?.cancel()
+        rTask?.cancel()
+        task.cancel(with: .goingAway, reason: nil)
+        pendingWaiter?.resume(throwing: CancellationError())
+        onTeardown?()
     }
 
     private func runReceiveLoop() async {
@@ -965,18 +1001,32 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         wsTask.maximumMessageSize = Self.maxBytes
         let taskID = wsTask.taskIdentifier
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            wsLock.lock()
-            if invalidated {
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                wsLock.lock()
+                if Task.isCancelled {
+                    wsLock.unlock()
+                    wsTask.cancel(with: .goingAway, reason: nil)
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if invalidated {
+                    wsLock.unlock()
+                    wsTask.cancel(with: .goingAway, reason: nil)
+                    continuation.resume(throwing: GateError.unavailable)
+                    return
+                }
+                pendingHandshakes[taskID] = continuation
                 wsLock.unlock()
-                wsTask.cancel(with: .goingAway, reason: nil)
-                continuation.resume(throwing: GateError.unavailable)
-                return
+                wsTask.resume()
             }
-            pendingHandshakes[taskID] = continuation
-            wsLock.unlock()
-            wsTask.resume()
-        }
+        }, onCancel: {
+            let continuation = wsLock.withLock {
+                pendingHandshakes.removeValue(forKey: taskID)
+            }
+            wsTask.cancel(with: .goingAway, reason: nil)
+            continuation?.resume(throwing: CancellationError())
+        })
 
         let socket = DirectWebSocket(task: wsTask) { [weak self] in
             self?.removeSocket(for: taskID)
