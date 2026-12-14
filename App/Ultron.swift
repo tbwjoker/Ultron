@@ -809,6 +809,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var attachPersonalMemory = false
     @State private var sessionToneOverride: CommunicationTone? = nil
     @State private var taskDraft = ""
+    @State private var taskSubmitFoundEmptyDraft = false
     @State private var capabilitiesSheet: CapabilitiesSheetTarget?
     @State private var capabilitiesShortcutsInitialExpanded = false
     @State private var contextPreviewTarget: ContextChipPreviewTarget?
@@ -5603,6 +5604,29 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         Group {
             if isTaskVoiceActive && !isHoldToTalkActive {
                 taskVoiceListeningComposer
+                    .frame(maxWidth: .infinity, minHeight: UltronDockMetrics.composerMinHeight)
+                    .ultronGlass(
+                        .regular,
+                        in: RoundedRectangle(cornerRadius: UltronDockMetrics.composerCornerRadius, style: .continuous),
+                        interactive: false,
+                        native: false,
+                        palette: palette
+                    )
+                    .overlay {
+                        VoiceWarmGlowRing(
+                            active: isTaskVoiceActive,
+                            isCancelling: holdToTalkCancelTriggered && voiceCaptureTarget == .task,
+                            isFocused: typingTask,
+                            cornerRadius: UltronDockMetrics.composerCornerRadius,
+                            palette: palette
+                        )
+                    }
+                    .shadow(
+                        color: (typingTask || isTaskVoiceActive) ? palette.focusGlow : .clear,
+                        radius: 12,
+                        x: 0,
+                        y: 2
+                    )
                     .transition(
                         reduceMotion
                             ? .opacity
@@ -5613,113 +5637,163 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .transition(.opacity)
             }
         }
-        .frame(minHeight: UltronDockMetrics.composerMinHeight)
-        .ultronGlass(
-            .regular,
-            in: RoundedRectangle(cornerRadius: UltronDockMetrics.composerCornerRadius, style: .continuous),
-            interactive: false,
-            native: false,
-            palette: palette
-        )
-        .overlay {
-            VoiceWarmGlowRing(
-                active: isTaskVoiceActive,
-                isCancelling: holdToTalkCancelTriggered && voiceCaptureTarget == .task,
-                isFocused: typingTask,
-                cornerRadius: UltronDockMetrics.composerCornerRadius,
-                palette: palette
-            )
-        }
-        .shadow(
-            color: (typingTask || isTaskVoiceActive) ? palette.focusGlow : .clear,
-            radius: 12,
-            x: 0,
-            y: 2
-        )
     }
 
     private var standardTaskQuickComposer: some View {
         let hasText = !trimmedTaskDraft.isEmpty
         let holdingTaskMic = isHoldToTalkActive && voiceCaptureTarget == .task
+        let fieldLeadingInset: CGFloat = holdingTaskMic ? 0 : 10
+        #if os(iOS)
+        let containerText = holdingTaskMic ? "" : taskDraft.trimmingCharacters(in: .newlines)
+        #else
+        let containerText = holdingTaskMic ? "" : taskDraft
+        #endif
 
-        return HStack(alignment: .center, spacing: 7) {
-            if holdingTaskMic {
-                HStack(spacing: 8) {
-                    VoiceLiveWaveformLeaf(engine: voiceEngine, palette: palette)
+        return AdaptiveComposerContainer(
+            text: containerText,
+            sessionIdentity: "tasks-quick",
+            hasLeading: false,
+            leadingReserveWidth: 0,
+            trailingTypingReserveWidth: UltronDockMetrics.composerActionSize,
+            cornerRadiusSingle: UltronDockMetrics.composerCornerRadius,
+            cornerRadiusStacked: UltronDockMetrics.composerExpandedCornerRadius,
+            minHeight: UltronDockMetrics.composerMinHeight,
+            isFocused: typingTask,
+            isVoiceActive: isTaskVoiceActive,
+            isVoiceCancelling: holdToTalkCancelTriggered && voiceCaptureTarget == .task,
+            palette: palette,
+            inlineFieldLeadingInset: fieldLeadingInset,
+            appliesGlassShell: true,
+            leading: {
+                EmptyView()
+            },
+            field: {
+                if holdingTaskMic {
+                    HStack(spacing: 8) {
+                        VoiceLiveWaveformLeaf(engine: voiceEngine, palette: palette)
 
-                    if hasText {
-                        Text(verbatim: taskDraft)
-                            .font(.subheadline)
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        ShimmerText("正在聆听任务…", font: .subheadline)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if hasText {
+                            Text(verbatim: taskDraft)
+                                .font(.subheadline)
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            ShimmerText("正在聆听任务…", font: .subheadline)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        VoiceLiveElapsedLeaf(engine: voiceEngine, palette: palette)
                     }
-
-                    VoiceLiveElapsedLeaf(engine: voiceEngine, palette: palette)
+                    .padding(.leading, 8)
+                    .padding(.vertical, 6)
+                } else {
+                    TextField("添加任务...", text: $taskDraft, axis: .vertical)
+                        .font(.body)
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1...4)
+                        .textFieldStyle(.plain)
+                        .focused($typingTask)
+                        .padding(.vertical, 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        #if os(iOS)
+                        .submitLabel(.done)
+                        .onChange(of: taskDraft) { oldValue, newValue in
+                            handleTaskDraftReturnKeyIfNeeded(oldValue: oldValue, newValue: newValue)
+                        }
+                        #endif
+                        .onSubmit {
+                            if trimmedTaskDraft.isEmpty { taskSubmitFoundEmptyDraft = true }
+                            submitQuickTask()
+                        }
                 }
-                .padding(.leading, 8)
-                .padding(.vertical, 6)
-            } else {
-                TextField("添加任务...", text: $taskDraft)
-                    .font(.body)
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                    .textFieldStyle(.plain)
-                    .focused($typingTask)
-                    .padding(.leading, 14)
-                    .padding(.vertical, 9)
-                    #if os(iOS)
-                    .submitLabel(.done)
-                    #endif
-                    .onSubmit {
-                        submitQuickTask()
+            },
+            trailing: {
+                if hasText && !holdingTaskMic {
+                    Button(action: submitQuickTask) {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(palette.composerActionForeground)
+                            .frame(
+                                width: UltronDockMetrics.composerActionSize,
+                                height: UltronDockMetrics.composerActionSize
+                            )
+                            .background(palette.composerActionFill, in: Circle())
+                            .contentTransition(.symbolEffect(.replace.downUp))
                     }
-            }
+                    .buttonStyle(PressScaleStyle(scale: 0.90))
+                    .accessibilityLabel("添加任务")
+                } else {
+                    let micCircleFill: Color = holdingTaskMic
+                        ? (holdToTalkCancelTriggered ? palette.surfaceSoft : Color.vermilion)
+                        : palette.composerActionFill
+                    let micIconColor: Color = holdingTaskMic
+                        ? (holdToTalkCancelTriggered ? Color.vermilion : Color.white)
+                        : palette.composerActionForeground
 
-            if hasText && !holdingTaskMic {
-                Button(action: submitQuickTask) {
-                    Image(systemName: "arrow.up")
+                    Image(systemName: holdToTalkCancelTriggered && holdingTaskMic ? "mic.slash.fill" : "waveform")
                         .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(palette.composerActionForeground)
+                        .foregroundStyle(micIconColor)
                         .frame(
                             width: UltronDockMetrics.composerActionSize,
                             height: UltronDockMetrics.composerActionSize
                         )
-                        .background(palette.composerActionFill, in: Circle())
-                        .contentTransition(.symbolEffect(.replace.downUp))
+                        .background(micCircleFill, in: Circle())
+                        .scaleEffect(holdingTaskMic && !reduceMotion ? 1.08 : 1.0)
+                        .contentShape(Circle())
+                        .gesture(holdOrTapVoiceGesture(target: .task))
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityLabel("语音口述任务（轻点或按住说话）")
                 }
-                .buttonStyle(PressScaleStyle(scale: 0.90))
-                .accessibilityLabel("添加任务")
-            } else {
-                let micCircleFill: Color = holdingTaskMic
-                    ? (holdToTalkCancelTriggered ? palette.surfaceSoft : Color.vermilion)
-                    : palette.composerActionFill
-                let micIconColor: Color = holdingTaskMic
-                    ? (holdToTalkCancelTriggered ? Color.vermilion : Color.white)
-                    : palette.composerActionForeground
+            }
+        )
+    }
 
-                Image(systemName: holdToTalkCancelTriggered && holdingTaskMic ? "mic.slash.fill" : "mic.fill")
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(micIconColor)
-                    .frame(
-                        width: UltronDockMetrics.composerActionSize,
-                        height: UltronDockMetrics.composerActionSize
-                    )
-                    .background(micCircleFill, in: Circle())
-                    .scaleEffect(holdingTaskMic && !reduceMotion ? 1.08 : 1.0)
-                    .contentShape(Circle())
-                    .gesture(holdOrTapVoiceGesture(target: .task))
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityLabel("语音口述任务（轻点或按住说话）")
+    #if os(iOS)
+    private func handleTaskDraftReturnKeyIfNeeded(oldValue: String, newValue: String) {
+        let submitFoundEmptyDraft = taskSubmitFoundEmptyDraft
+        taskSubmitFoundEmptyDraft = false
+        // 外接键盘上拼音还没上屏就按回车时，系统会先清掉未上屏文字再触发 onSubmit，这里把它补回来提交。
+        if submitFoundEmptyDraft, newValue.isEmpty, !oldValue.isEmpty {
+            taskDraft = oldValue
+            submitQuickTask()
+            return
+        }
+        guard typingTask, !isHoldToTalkActive else { return }
+        guard let insertedIndex = Self.singleInsertedNewlineIndex(from: oldValue, to: newValue) else {
+            return
+        }
+        var cleaned = newValue
+        cleaned.remove(at: insertedIndex)
+        taskDraft = cleaned
+        if cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            typingTask = false
+        } else {
+            submitQuickTask()
+        }
+    }
+
+    private static func singleInsertedNewlineIndex(from oldValue: String, to newValue: String) -> String.Index? {
+        guard newValue.count == oldValue.count + 1 else { return nil }
+        var oldIdx = oldValue.startIndex
+        var newIdx = newValue.startIndex
+        while oldIdx < oldValue.endIndex && newIdx < newValue.endIndex {
+            if oldValue[oldIdx] == newValue[newIdx] {
+                oldIdx = oldValue.index(after: oldIdx)
+                newIdx = newValue.index(after: newIdx)
+            } else {
+                guard newValue[newIdx].isNewline else { return nil }
+                let afterNewline = newValue.index(after: newIdx)
+                return newValue[afterNewline...] == oldValue[oldIdx...] ? newIdx : nil
             }
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 7)
+        if newIdx < newValue.endIndex && newValue[newIdx].isNewline {
+            return newIdx
+        }
+        return nil
     }
+    #endif
 
     private var taskVoiceListeningComposer: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -6910,6 +6984,24 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         Group {
             if isChatVoiceActive && !isHoldToTalkActive {
                 voiceListeningComposer
+                    .frame(maxWidth: .infinity, minHeight: UltronDockMetrics.composerMinHeight)
+                    .ultronGlass(
+                        .regular,
+                        in: RoundedRectangle(cornerRadius: UltronDockMetrics.composerCornerRadius, style: .continuous),
+                        interactive: false,
+                        native: false,
+                        palette: palette
+                    )
+                    .overlay {
+                        VoiceWarmGlowRing(
+                            active: isChatVoiceActive,
+                            isCancelling: holdToTalkCancelTriggered && voiceCaptureTarget == .chat,
+                            isFocused: typing,
+                            cornerRadius: UltronDockMetrics.composerCornerRadius,
+                            palette: palette
+                        )
+                    }
+                    .shadow(color: (typing || isChatVoiceActive) ? palette.focusGlow : .clear, radius: 12, x: 0, y: 2)
                     .transition(
                         reduceMotion
                             ? .opacity
@@ -6920,163 +7012,161 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .transition(.opacity)
             }
         }
-        .frame(minHeight: UltronDockMetrics.composerMinHeight)
-        .ultronGlass(
-            .regular,
-            in: RoundedRectangle(cornerRadius: UltronDockMetrics.composerCornerRadius, style: .continuous),
-            interactive: false,
-            native: false,
-            palette: palette
-        )
-        .overlay {
-            VoiceWarmGlowRing(
-                active: isChatVoiceActive,
-                isCancelling: holdToTalkCancelTriggered && voiceCaptureTarget == .chat,
-                isFocused: typing,
-                cornerRadius: UltronDockMetrics.composerCornerRadius,
-                palette: palette
-            )
-        }
-        .shadow(color: (typing || isChatVoiceActive) ? palette.focusGlow : .clear, radius: 12, x: 0, y: 2)
     }
 
     private var standardComposer: some View {
         let holdingChatMic = isHoldToTalkActive && voiceCaptureTarget == .chat
+        let fieldLeadingInset: CGFloat = holdingChatMic ? 0 : 2
 
-        return HStack(alignment: .bottom, spacing: 7) {
-            if holdingChatMic {
-                HStack(spacing: 8) {
-                    VoiceLiveWaveformLeaf(engine: voiceEngine, palette: palette)
-
-                    if !trimmed.isEmpty {
-                        Text(verbatim: draft)
-                            .font(.subheadline)
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        ShimmerText("正在端侧聆听，直接开口说…", font: .subheadline)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    VoiceLiveElapsedLeaf(engine: voiceEngine, palette: palette)
-                }
-                .padding(.leading, 8)
-                .padding(.vertical, 6)
-            } else {
+        return AdaptiveComposerContainer(
+            text: holdingChatMic ? "" : draft,
+            sessionIdentity: currentDraftKey,
+            hasLeading: !holdingChatMic,
+            leadingReserveWidth: 36,
+            trailingTypingReserveWidth: UltronDockMetrics.composerActionSize,
+            cornerRadiusSingle: UltronDockMetrics.composerCornerRadius,
+            cornerRadiusStacked: UltronDockMetrics.composerExpandedCornerRadius,
+            minHeight: UltronDockMetrics.composerMinHeight,
+            isFocused: typing,
+            isVoiceActive: isChatVoiceActive,
+            isVoiceCancelling: holdToTalkCancelTriggered && voiceCaptureTarget == .chat,
+            palette: palette,
+            inlineFieldLeadingInset: fieldLeadingInset,
+            appliesGlassShell: true,
+            leading: {
                 composerQuickMenu
+            },
+            field: {
+                if holdingChatMic {
+                    HStack(spacing: 8) {
+                        VoiceLiveWaveformLeaf(engine: voiceEngine, palette: palette)
 
-                TextField(
-                    isReplyFocusActive
-                        ? composerPlaceholder
-                        : (isSending ? "继续输入，将自动排队发送…" : composerPlaceholder),
-                    text: $draft,
-                    axis: .vertical
-                )
-                .font(.body)
-                .foregroundStyle(palette.ink)
-                .lineLimit(1...6)
-                .textFieldStyle(.plain)
-                .focused($typing)
-                .padding(.leading, 2)
-                .padding(.vertical, 8.5)
-                #if os(macOS)
-                .onSubmit { handlePrimaryComposerAction() }
-                #endif
-            }
+                        if !trimmed.isEmpty {
+                            Text(verbatim: draft)
+                                .font(.subheadline)
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            ShimmerText("正在端侧聆听，直接开口说…", font: .subheadline)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
 
-            if holdingChatMic {
-                let micFill: Color = holdToTalkCancelTriggered ? palette.surfaceSoft : Color.vermilion
-                let micFg: Color = holdToTalkCancelTriggered ? Color.vermilion : Color.white
-
-                Image(systemName: holdToTalkCancelTriggered ? "mic.slash.fill" : "mic.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(micFg)
-                    .contentTransition(.symbolEffect(.replace.downUp))
-                    .frame(
-                        width: UltronDockMetrics.composerActionSize,
-                        height: UltronDockMetrics.composerActionSize
-                    )
-                    .background(micFill, in: Circle())
-                    .scaleEffect(!reduceMotion ? 1.08 : 1.0)
-                    .contentShape(Circle())
-                    .gesture(holdOrTapVoiceGesture(target: .chat))
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityLabel("端侧语音速记（按住说话）")
-            } else if composerActionState == .voice {
-                HStack(spacing: 6) {
-                    Button {
-                        startVoiceCapture(eveningUnload: false, target: .chat)
-                    } label: {
-                        Image(systemName: "mic")
-                            .font(.system(size: 19, weight: .regular))
-                            .foregroundStyle(palette.ink.opacity(0.86))
-                            .frame(width: 34, height: UltronDockMetrics.composerActionSize)
-                            .contentShape(Rectangle())
+                        VoiceLiveElapsedLeaf(engine: voiceEngine, palette: palette)
                     }
-                    .buttonStyle(PressScaleStyle(scale: 0.90))
-                    .accessibilityLabel("语音听写")
+                    .padding(.leading, 8)
+                    .padding(.vertical, 6)
+                } else {
+                    TextField(
+                        isReplyFocusActive
+                            ? composerPlaceholder
+                            : (isSending ? "继续输入，将自动排队发送…" : composerPlaceholder),
+                        text: $draft,
+                        axis: .vertical
+                    )
+                    .font(.body)
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1...6)
+                    .textFieldStyle(.plain)
+                    .focused($typing)
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    #if os(macOS)
+                    .onSubmit { handlePrimaryComposerAction() }
+                    #endif
+                }
+            },
+            trailing: {
+                if holdingChatMic {
+                    let micFill: Color = holdToTalkCancelTriggered ? palette.surfaceSoft : Color.vermilion
+                    let micFg: Color = holdToTalkCancelTriggered ? Color.vermilion : Color.white
 
-                    Image(systemName: "waveform")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(palette.composerActionForeground)
+                    Image(systemName: holdToTalkCancelTriggered ? "mic.slash.fill" : "mic.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(micFg)
+                        .contentTransition(.symbolEffect(.replace.downUp))
                         .frame(
                             width: UltronDockMetrics.composerActionSize,
                             height: UltronDockMetrics.composerActionSize
                         )
-                        .background(palette.composerActionFill, in: Circle())
-                        .scaleEffect(sendPopScale)
+                        .background(micFill, in: Circle())
+                        .scaleEffect(!reduceMotion ? 1.08 : 1.0)
                         .contentShape(Circle())
                         .gesture(holdOrTapVoiceGesture(target: .chat))
                         .accessibilityElement(children: .ignore)
                         .accessibilityAddTraits(.isButton)
-                        .accessibilityLabel("端侧语音速记（轻点或按住说话）")
-                }
-            } else {
-                Button(action: handlePrimaryComposerAction) {
-                    ZStack {
-                        if composerActionState == .sending {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(Color.white)
-                                .transition(.scale(scale: 0.6).combined(with: .opacity))
-                        } else {
-                            Image(systemName: primaryComposerSymbolName)
-                                .font(.system(size: composerActionState == .needsSync ? 15 : 16, weight: .semibold))
-                                .foregroundStyle(primaryComposerIconColor)
-                                .contentTransition(.symbolEffect(.replace.downUp))
-                                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                        .accessibilityLabel("端侧语音速记（按住说话）")
+                } else if composerActionState == .voice {
+                    HStack(spacing: 6) {
+                        Button {
+                            startVoiceCapture(eveningUnload: false, target: .chat)
+                        } label: {
+                            Image(systemName: "mic")
+                                .font(.system(size: 19, weight: .regular))
+                                .foregroundStyle(palette.ink.opacity(0.86))
+                                .frame(width: 34, height: UltronDockMetrics.composerActionSize)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(PressScaleStyle(scale: 0.90))
+                        .accessibilityLabel("语音听写")
+
+                        Image(systemName: "waveform")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(palette.composerActionForeground)
+                            .frame(
+                                width: UltronDockMetrics.composerActionSize,
+                                height: UltronDockMetrics.composerActionSize
+                            )
+                            .background(palette.composerActionFill, in: Circle())
+                            .scaleEffect(sendPopScale)
+                            .contentShape(Circle())
+                            .gesture(holdOrTapVoiceGesture(target: .chat))
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityLabel("端侧语音速记（轻点或按住说话）")
                     }
-                    .frame(
-                        width: UltronDockMetrics.composerActionSize,
-                        height: UltronDockMetrics.composerActionSize
-                    )
-                    .background(sendButtonBackground, in: Circle())
-                    .scaleEffect(sendPopScale)
-                }
-                .buttonStyle(PressScaleStyle(scale: 0.90))
-                .disabled(composerActionState == .empty)
-                .accessibilityLabel(primaryComposerAccessibilityLabel)
-                .animation(UltronMotion.resolve(UltronMotion.pop, reduceMotion: reduceMotion), value: composerActionState)
-                .onChange(of: composerActionState) { oldState, newState in
-                    if (oldState == .empty || oldState == .voice || oldState == .sending)
-                        && (newState == .ready || newState == .queueReady || newState == .needsSync) {
-                        Haptics.soft()
-                        if !reduceMotion {
-                            sendPopScale = 0.86
-                            withAnimation(UltronMotion.pop) {
-                                sendPopScale = 1.0
+                } else {
+                    Button(action: handlePrimaryComposerAction) {
+                        ZStack {
+                            if composerActionState == .sending {
+                                Image(systemName: "stop.fill")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(Color.white)
+                                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+                            } else {
+                                Image(systemName: primaryComposerSymbolName)
+                                    .font(.system(size: composerActionState == .needsSync ? 15 : 16, weight: .semibold))
+                                    .foregroundStyle(primaryComposerIconColor)
+                                    .contentTransition(.symbolEffect(.replace.downUp))
+                                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+                            }
+                        }
+                        .frame(
+                            width: UltronDockMetrics.composerActionSize,
+                            height: UltronDockMetrics.composerActionSize
+                        )
+                        .background(sendButtonBackground, in: Circle())
+                        .scaleEffect(sendPopScale)
+                    }
+                    .buttonStyle(PressScaleStyle(scale: 0.90))
+                    .disabled(composerActionState == .empty)
+                    .accessibilityLabel(primaryComposerAccessibilityLabel)
+                    .animation(UltronMotion.resolve(UltronMotion.pop, reduceMotion: reduceMotion), value: composerActionState)
+                    .onChange(of: composerActionState) { oldState, newState in
+                        if (oldState == .empty || oldState == .voice || oldState == .sending)
+                            && (newState == .ready || newState == .queueReady || newState == .needsSync) {
+                            Haptics.soft()
+                            if !reduceMotion {
+                                sendPopScale = 0.86
+                                withAnimation(UltronMotion.pop) {
+                                    sendPopScale = 1.0
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        .padding(.leading, 8)
-        .padding(.trailing, 7)
-        .padding(.vertical, 7)
+        )
     }
 
     private var voiceListeningComposer: some View {
