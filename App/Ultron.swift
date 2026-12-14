@@ -657,6 +657,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 @main struct UltronApp: App {
     @AppStorage(UltronSettingsKeys.appearance) private var appearanceMode = "system"
 
+    #if os(iOS)
+    init() {
+        SafeAreaRepair.install()
+    }
+    #endif
+
     private var preferredColorSchemeOverride: ColorScheme? {
         #if DEBUG
         if PreviewScene.current != nil {
