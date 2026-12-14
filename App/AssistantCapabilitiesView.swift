@@ -2153,7 +2153,8 @@ struct TodayHubView: View {
     @State private var searchQuery = ""
     @FocusState private var searchFieldFocused: Bool
 
-    @State private var isImportantExpanded = true
+    @State private var isReviewExpanded = true
+    @State private var isActiveExpanded = true
     @State private var isResolvedExpanded = false
     @State private var showAllReminders = false
 
@@ -2524,17 +2525,11 @@ struct TodayHubView: View {
         let buckets = filteredTaskBuckets
         let appleReminders = filteredAppleReminders
         let docsByTaskID = derivedCache.documentsByTaskID(store: observedDocuments)
-        let openTasks: [UltronTask] = {
-            switch taskFilter {
-            case .all:
-                return buckets.review + buckets.important
-            case .awaitingReview:
-                return buckets.review
-            case .important:
-                return buckets.important
-            }
-        }()
-        let hasNoOpenItems = openTasks.isEmpty && appleReminders.isEmpty
+        let hasReviewItems = !buckets.review.isEmpty
+        let hasActiveItems = !buckets.important.isEmpty || !appleReminders.isEmpty
+        let hasResolvedItems = !buckets.resolved.isEmpty
+        let hasOpenItems = hasReviewItems || hasActiveItems
+        let showEmptyState = !hasOpenItems && (trimmedSearchQuery.isEmpty || !hasResolvedItems)
 
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 20) {
@@ -2550,20 +2545,51 @@ struct TodayHubView: View {
                         .transition(.opacity)
                 }
 
-                if !hasNoOpenItems {
-                    openTasksSection(
-                        title: taskFilter == .awaitingReview ? "待审阅" : "重要任务",
-                        tasks: openTasks,
+                if hasReviewItems {
+                    taskSection(
+                        title: "等你处理",
+                        tasks: buckets.review,
+                        reminders: [],
+                        docsByTaskID: docsByTaskID,
+                        isExpanded: isReviewExpanded,
+                        isEmphasized: true
+                    ) {
+                        Haptics.soft()
+                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            isReviewExpanded.toggle()
+                        }
+                    }
+
+                    if hasActiveItems || hasResolvedItems {
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(height: 0.5)
+                    }
+                }
+
+                if hasActiveItems {
+                    taskSection(
+                        title: "进行中",
+                        tasks: buckets.important,
                         reminders: appleReminders,
-                        docsByTaskID: docsByTaskID
-                    )
-                } else {
+                        docsByTaskID: docsByTaskID,
+                        isExpanded: isActiveExpanded,
+                        isEmphasized: false
+                    ) {
+                        Haptics.soft()
+                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            isActiveExpanded.toggle()
+                        }
+                    }
+                }
+
+                if showEmptyState {
                     calmEmptyStateView
                 }
 
-                if !buckets.resolved.isEmpty {
+                if hasResolvedItems {
                     resolvedTasksSection(buckets.resolved)
-                        .padding(.top, hasNoOpenItems ? 4 : 8)
+                        .padding(.top, hasOpenItems ? 8 : 4)
                 }
 
                 if let toast = localUndoToast {
@@ -2586,7 +2612,8 @@ struct TodayHubView: View {
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isSearchExpanded)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: taskFilter)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: selectedChannelID)
-        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isImportantExpanded)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isReviewExpanded)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isActiveExpanded)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isResolvedExpanded)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: observedTasks.tasks)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: observedDocuments.documents)
@@ -2775,7 +2802,7 @@ struct TodayHubView: View {
                 .accessibilityLabel(isSearchExpanded ? "关闭任务搜索" : "搜索任务")
 
                 Menu {
-                    ForEach(TaskFilterKind.allCases) { kind in
+                    ForEach(Self.filterMenuOrder) { kind in
                         Button {
                             Haptics.soft()
                             UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
@@ -2879,29 +2906,30 @@ struct TodayHubView: View {
 
     // MARK: - 2. 1:1 Duet 09:51 Frameless Flat Task List
 
-    private func openTasksSection(
+    private func taskSection(
         title: String,
         tasks: [UltronTask],
         reminders: [ReminderDigest],
-        docsByTaskID: [UUID: [UltronDocument]]
+        docsByTaskID: [UUID: [UltronDocument]],
+        isExpanded: Bool,
+        isEmphasized: Bool,
+        onToggle: @escaping () -> Void
     ) -> some View {
         let totalCount = tasks.count + reminders.count
-        let referenceDate = bridge.snapshot?.updatedAt ?? Date()
-        let visibleReminders = showAllReminders ? reminders : Array(reminders.prefix(8))
+        let visibleReminders = (showAllReminders || reminders.count <= 8)
+            ? reminders
+            : Array(reminders.prefix(8))
 
         return VStack(alignment: .leading, spacing: 14) {
             collapsibleSectionHeader(
                 title: title,
                 count: totalCount,
-                isExpanded: isImportantExpanded
-            ) {
-                Haptics.soft()
-                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                    isImportantExpanded.toggle()
-                }
-            }
+                isExpanded: isExpanded,
+                isEmphasized: isEmphasized,
+                action: onToggle
+            )
 
-            if isImportantExpanded {
+            if isExpanded {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(tasks) { task in
                         let linkedDocs = docsByTaskID[task.id] ?? []
@@ -2927,8 +2955,11 @@ struct TodayHubView: View {
                         }
                     }
 
-                    ForEach(visibleReminders) { reminder in
-                        appleReminderRow(reminder, referenceDate: referenceDate)
+                    if !visibleReminders.isEmpty {
+                        let referenceDate = bridge.snapshot?.updatedAt ?? Date()
+                        ForEach(visibleReminders) { reminder in
+                            appleReminderRow(reminder, referenceDate: referenceDate)
+                        }
                     }
 
                     if reminders.count > 8 {
@@ -3252,31 +3283,20 @@ struct TodayHubView: View {
         }
     }
 
-    // MARK: - 4. 1:1 Duet 09:51 已解决 · N > Section
+    // MARK: - 4. 1:1 Duet 历史 · N > Section
 
     private func resolvedTasksSection(_ items: [UltronTask]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button {
+            collapsibleSectionHeader(
+                title: "历史",
+                count: items.count,
+                isExpanded: isResolvedExpanded
+            ) {
                 Haptics.soft()
                 UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                     isResolvedExpanded.toggle()
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Text("已解决 · \(items.count)")
-                        .font(.system(size: 15, weight: .regular).monospacedDigit())
-                        .foregroundStyle(palette.ink.opacity(0.72))
-                        .contentTransition(.numericText(value: Double(items.count)))
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(palette.ink.opacity(0.60))
-                        .rotationEffect(.degrees(isResolvedExpanded ? 90 : 0))
-                    Spacer()
-                }
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
 
             if isResolvedExpanded {
                 LazyVStack(alignment: .leading, spacing: 14) {
@@ -3356,17 +3376,23 @@ struct TodayHubView: View {
         title: String,
         count: Int,
         isExpanded: Bool,
+        isEmphasized: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
+                if isEmphasized {
+                    Circle()
+                        .fill(duetReviewBrown)
+                        .frame(width: 6, height: 6)
+                }
                 Text("\(title) · \(count)")
-                    .font(.system(size: 14, weight: .regular).monospacedDigit())
-                    .foregroundStyle(palette.secondaryInk)
+                    .font(.system(size: 14, weight: isEmphasized ? .semibold : .regular).monospacedDigit())
+                    .foregroundStyle(isEmphasized ? duetReviewBrown : palette.secondaryInk)
                     .contentTransition(.numericText(value: Double(count)))
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(palette.secondaryInk.opacity(0.85))
+                    .font(.system(size: 10.5, weight: isEmphasized ? .semibold : .medium))
+                    .foregroundStyle(isEmphasized ? duetReviewBrown.opacity(0.85) : palette.secondaryInk.opacity(0.85))
                     .rotationEffect(.degrees(isExpanded ? 0 : -90))
                 Spacer()
             }
@@ -3694,11 +3720,13 @@ struct TodayHubView: View {
 
     // MARK: - Formatting & Time Helpers
 
+    private static let filterMenuOrder: [TaskFilterKind] = [.all, .awaitingReview, .important]
+
     private static func filterMenuTitle(for kind: TaskFilterKind) -> String {
         switch kind {
         case .all: return "全部"
-        case .important: return "重要任务"
-        case .awaitingReview: return "待审阅"
+        case .important: return "进行中"
+        case .awaitingReview: return "等你处理"
         }
     }
 
@@ -3971,8 +3999,8 @@ struct UltronTaskDetailSheet: View {
 
     private var statusBadgeText: String {
         switch task.status {
-        case .awaitingReview: return "待审阅"
-        case .active: return "重要任务"
+        case .awaitingReview: return "等你处理"
+        case .active: return "进行中"
         case .resolved: return "已解决"
         }
     }
