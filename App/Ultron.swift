@@ -2867,13 +2867,26 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             runningTaskIDs: runningTaskIDs,
             pendingInputTaskIDs: pendingInputTaskIDs
         )
-        .task(id: nextRoutineDue) {
-            // A run finishes a little after it is due; keep checking until the job moves on.
-            guard let due = nextRoutineDue, !isPreviewMode else { return }
+        .task(id: "\(nextRoutineDue?.timeIntervalSince1970 ?? -1)|\(selectedTab == .today)|\(phase == .active)") {
+            // A run finishes a little after it is due; retry a few times, then wait for the next foreground visit.
+            guard let due = nextRoutineDue,
+                  !isPreviewMode,
+                  phase == .active,
+                  selectedTab == .today else { return }
+            var retryCount = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(max(due.timeIntervalSinceNow + 45, 30)))
-                guard !Task.isCancelled, live else { return }
+                let baseDelay = max(due.timeIntervalSinceNow + 45, 30)
+                let delay = due.timeIntervalSinceNow <= 0
+                    ? min(baseDelay * Double(1 << retryCount), 300)
+                    : baseDelay
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled,
+                      live,
+                      phase == .active,
+                      selectedTab == .today else { return }
                 refreshRoutines()
+                retryCount += 1
+                guard retryCount < 3, nextRoutineDue == due else { return }
             }
         }
         .overlay(alignment: .bottom) {
