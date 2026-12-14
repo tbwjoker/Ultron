@@ -105,10 +105,11 @@ struct ReminderDigest: Identifiable, Equatable, Sendable {
         let startOfToday = calendar.startOfDay(for: referenceDate)
         let timeString = Self.formatTimeIfMeaningful(dueDate, calendar: calendar)
 
-        if calendar.isDateInToday(dueDate) {
+        if calendar.isDate(dueDate, inSameDayAs: referenceDate) {
             return timeString.map { "今日 \($0)" } ?? "今日"
         }
-        if calendar.isDateInTomorrow(dueDate) {
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: referenceDate),
+           calendar.isDate(dueDate, inSameDayAs: tomorrow) {
             return timeString.map { "明日 \($0)" } ?? "明日"
         }
         if dueDate < startOfToday {
@@ -960,7 +961,7 @@ struct TodayBriefSnapshot: Equatable, Sendable {
         for item in pendingReminders.prefix(maxItems) {
             let prefix = item.isHighPriority ? "[重要] " : ""
             let title = Self.cleanInline(item.title)
-            if let due = item.dueLabel(relativeTo: updatedAt) {
+            if let due = item.dueLabel(relativeTo: Date()) {
                 lines.append("- \(prefix)\(title)（\(due)）")
             } else {
                 lines.append("- \(prefix)\(title)")
@@ -1310,6 +1311,8 @@ final class LocalContextBridge: ObservableObject {
     @Published private(set) var locationAccess: BridgeAccessState
     @Published private(set) var snapshot: TodayBriefSnapshot?
     @Published private(set) var isRefreshing: Bool = false
+    private var needsRefresh = false
+    private var reminderRevision: UInt64 = 0
 
     let inMemory: Bool
 
@@ -1544,14 +1547,28 @@ final class LocalContextBridge: ObservableObject {
         let includeContacts = contactsAccess == .authorized
         let includeLocation = locationAccess == .authorized
 
+        guard !isRefreshing else {
+            needsRefresh = true
+            return
+        }
+
         guard includeCalendar || includeReminders || includeHealth || includeContacts || includeLocation else {
             snapshot = nil
             return
         }
-        guard !isRefreshing else { return }
 
         isRefreshing = true
-        defer { isRefreshing = false }
+        let capturedReminderRevision = reminderRevision
+        defer {
+            let shouldRefreshAgain = needsRefresh || reminderRevision != capturedReminderRevision
+            needsRefresh = false
+            isRefreshing = false
+            if shouldRefreshAgain {
+                Task { @MainActor [weak self] in
+                    await self?.refreshSnapshot()
+                }
+            }
+        }
 
         let now = Date()
 
@@ -1620,6 +1637,7 @@ final class LocalContextBridge: ObservableObject {
         contactsAccess = Self.contactsAuthorizationState()
         locationAccess = resolveLocationWorker().authorizationState
 
+        guard reminderRevision == capturedReminderRevision else { return }
         if hasAnyAuthorization {
             snapshot = TodayBriefSnapshot(
                 todayEvents: todayEvents,
@@ -1654,6 +1672,7 @@ final class LocalContextBridge: ObservableObject {
         let existedBefore = previousSnapshot?.pendingReminders.contains(where: { $0.id == item.id }) ?? false
 
         // Optimistically update in-memory snapshot for immediate 0ms UI response.
+        reminderRevision &+= 1
         applyReminderCompletionLocally(item, completed: completed)
         let optimisticSnapshot = snapshot
 
@@ -1742,6 +1761,7 @@ final class LocalContextBridge: ObservableObject {
         if !inMemory {
             guard await resolveWorker().deleteReminder(id: matched.id) else { return .failed }
         }
+        reminderRevision &+= 1
         replacePendingRemindersLocally(candidates.filter { $0.id != matched.id })
         return .deleted
     }
@@ -1785,6 +1805,7 @@ final class LocalContextBridge: ObservableObject {
             return .failed
         }
 
+        reminderRevision &+= 1
         applyReminderCompletionLocally(created, completed: false)
         return .created(created)
     }
@@ -2110,6 +2131,7 @@ private actor EventKitBridgeWorker {
         let reminder = EKReminder(eventStore: store)
         reminder.calendar = calendar
         reminder.title = title
+        var normalizedDueDate: Date? = nil
         if let dueDate {
             var gregorian = Calendar(identifier: .gregorian)
             gregorian.timeZone = .current
@@ -2120,7 +2142,10 @@ private actor EventKitBridgeWorker {
             comps.calendar = gregorian
             comps.timeZone = .current
             reminder.dueDateComponents = comps
-            reminder.addAlarm(EKAlarm(absoluteDate: dueDate))
+            if includeTime {
+                reminder.addAlarm(EKAlarm(absoluteDate: dueDate))
+            }
+            normalizedDueDate = includeTime ? dueDate : gregorian.date(from: comps)
         }
 
         do {
@@ -2128,7 +2153,7 @@ private actor EventKitBridgeWorker {
             return ReminderDigest(
                 id: reminder.calendarItemIdentifier,
                 title: Self.sanitizeTitle(reminder.title, fallback: title),
-                dueDate: dueDate,
+                dueDate: normalizedDueDate,
                 isHighPriority: false
             )
         } catch {
