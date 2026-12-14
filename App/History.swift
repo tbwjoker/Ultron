@@ -241,6 +241,7 @@ struct StructuredUserMessage: Equatable, Sendable {
     let summaryLabel: String?
     let previewTitle: String
     let taskTitle: String?
+    let taskID: UUID?
 
     init(
         kind: Kind,
@@ -248,7 +249,8 @@ struct StructuredUserMessage: Equatable, Sendable {
         attachments: [Attachment],
         summaryLabel: String?,
         previewTitle: String,
-        taskTitle: String? = nil
+        taskTitle: String? = nil,
+        taskID: UUID? = nil
     ) {
         self.kind = kind
         self.displayText = displayText
@@ -256,6 +258,7 @@ struct StructuredUserMessage: Equatable, Sendable {
         self.summaryLabel = summaryLabel
         self.previewTitle = previewTitle
         self.taskTitle = taskTitle
+        self.taskID = taskID
     }
 
     /// Builds a collapsible `[任务线程 · <title>]` context block safe for `parse(_:)`.
@@ -263,7 +266,8 @@ struct StructuredUserMessage: Equatable, Sendable {
     static func formatTaskThreadContext(
         title: String,
         note: String? = nil,
-        dueLabel: String? = nil
+        dueLabel: String? = nil,
+        taskID: UUID? = nil
     ) -> String? {
         let cleanTitle = title
             .split(whereSeparator: { $0.isNewline })
@@ -272,7 +276,8 @@ struct StructuredUserMessage: Equatable, Sendable {
             .joined(separator: " ")
         guard !cleanTitle.isEmpty else { return nil }
 
-        var lines: [String] = ["[任务线程 · \(cleanTitle)]"]
+        let idSuffix = taskID.map { " · id:\($0.uuidString)" } ?? ""
+        var lines: [String] = ["[任务线程 · \(cleanTitle)\(idSuffix)]"]
         if let due = dueLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !due.isEmpty {
             let flatDue = due
                 .split(whereSeparator: { $0.isNewline })
@@ -615,7 +620,8 @@ struct StructuredUserMessage: Equatable, Sendable {
             attachments: attachments,
             summaryLabel: label,
             previewTitle: "今日晨报",
-            taskTitle: extractTaskTitle(from: entries)
+            taskTitle: extractTaskTitle(from: entries),
+            taskID: extractTaskID(from: entries)
         )
     }
 
@@ -663,7 +669,8 @@ struct StructuredUserMessage: Equatable, Sendable {
             attachments: attachments,
             summaryLabel: label,
             previewTitle: preview,
-            taskTitle: extractTaskTitle(from: entries)
+            taskTitle: extractTaskTitle(from: entries),
+            taskID: extractTaskID(from: entries)
         )
     }
 
@@ -715,8 +722,9 @@ struct StructuredUserMessage: Equatable, Sendable {
             $0.0 == .localActionInstructions || $0.0 == .reactions
         }
         let taskTitle = extractTaskTitle(from: entries)
+        let taskID = extractTaskID(from: entries)
         let (attachments, label) = finalizeAttachments(entries)
-        guard !attachments.isEmpty || hasHiddenBlocks || taskTitle != nil else {
+        guard !attachments.isEmpty || hasHiddenBlocks || taskTitle != nil || taskID != nil else {
             return StructuredUserMessage(
                 kind: .plain,
                 displayText: raw,
@@ -734,17 +742,31 @@ struct StructuredUserMessage: Equatable, Sendable {
             attachments: attachments,
             summaryLabel: label,
             previewTitle: makePreviewTitle(display),
-            taskTitle: taskTitle
+            taskTitle: taskTitle,
+            taskID: taskID
         )
     }
 
     private static func extractTaskTitle(from entries: [(BlockTag, String)]) -> String? {
         for (tag, _) in entries {
             if case .taskThreadContext(let title) = tag {
-                let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let raw = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let clean = raw.components(separatedBy: " · id:").first?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? raw
                 if !clean.isEmpty {
                     return clean
                 }
+            }
+        }
+        return nil
+    }
+
+    private static func extractTaskID(from entries: [(BlockTag, String)]) -> UUID? {
+        for (tag, _) in entries {
+            if case .taskThreadContext(let title) = tag,
+               let rawID = title.components(separatedBy: " · id:").dropFirst().first,
+               let id = UUID(uuidString: rawID.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return id
             }
         }
         return nil

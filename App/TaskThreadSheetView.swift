@@ -170,7 +170,8 @@ enum TaskThreadSlicer {
     static func parseTaskAttributionTitle(from rawText: String) -> String? {
         let parsed = StructuredUserMessage.parse(rawText)
         if let tagged = parsed.taskTitle {
-            let clean = tagged.trimmingCharacters(in: .whitespacesAndNewlines)
+            let clean = tagged.components(separatedBy: " · id:").first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? tagged
             if !clean.isEmpty {
                 return clean
             }
@@ -196,11 +197,18 @@ enum TaskThreadSlicer {
         guard let contextBlock = StructuredUserMessage.formatTaskThreadContext(
             title: task.trimmedTitle,
             note: includeTaskMetadata ? task.trimmedNote : nil,
-            dueLabel: includeTaskMetadata ? task.dueLabel : nil
+            dueLabel: includeTaskMetadata ? task.dueLabel : nil,
+            taskID: task.id
         ) else {
             return cleanReply
         }
         return "\(cleanReply)\n\n\(contextBlock)"
+    }
+
+    /// Extracts the immutable task ID carried by new task-thread context blocks.
+    /// Older messages omit it and continue through title matching below.
+    static func parseTaskAttributionID(from rawText: String) -> UUID? {
+        StructuredUserMessage.parse(rawText).taskID
     }
 
     /// 与主工程会话文档索引一致的确定性消息指纹（便于跨重启/重载后精准挂回文档卡）。
@@ -272,6 +280,17 @@ enum TaskThreadSlicer {
             if line.mine {
                 if let mappedTaskID {
                     if mappedTaskID == task.id {
+                        parsedUserByIndex[index] = StructuredUserMessage.parse(line.text)
+                        matchedIndices.append(index)
+                        activeTurnBelongsToTask = true
+                    } else {
+                        activeTurnBelongsToTask = false
+                    }
+                    continue
+                }
+
+                if let attributedTaskID = parseTaskAttributionID(from: line.text) {
+                    if attributedTaskID == task.id {
                         parsedUserByIndex[index] = StructuredUserMessage.parse(line.text)
                         matchedIndices.append(index)
                         activeTurnBelongsToTask = true
