@@ -252,6 +252,7 @@ struct StructuredUserMessage: Equatable, Sendable {
         case channelContext(title: String)
         case eveningTranscript
         case localActionInstructions
+        case reactions
 
         var key: String {
             switch self {
@@ -265,6 +266,7 @@ struct StructuredUserMessage: Equatable, Sendable {
             case .channelContext: return "channel"
             case .eveningTranscript: return "transcript"
             case .localActionInstructions: return "local-action-instructions"
+            case .reactions: return "reactions"
             }
         }
 
@@ -284,6 +286,8 @@ struct StructuredUserMessage: Equatable, Sendable {
                 return "我的晚间口述"
             case .localActionInstructions:
                 return "本机操作说明"
+            case .reactions:
+                return "表情回应"
             }
         }
 
@@ -298,7 +302,7 @@ struct StructuredUserMessage: Equatable, Sendable {
             case .channelRules: return "已附带频道专属规则"
             case .channelContext: return "已附带频道背景"
             case .eveningTranscript: return "已附带端侧上下文"
-            case .localActionInstructions: return ""
+            case .localActionInstructions, .reactions: return ""
             }
         }
 
@@ -310,7 +314,7 @@ struct StructuredUserMessage: Equatable, Sendable {
             case .rules: return "个人规则"
             case .communicationTone: return "沟通风格"
             case .channelRules: return "频道规则"
-            case .localActionInstructions: return ""
+            case .localActionInstructions, .reactions: return ""
             }
         }
     }
@@ -339,6 +343,7 @@ struct StructuredUserMessage: Equatable, Sendable {
             raw.contains("[频道专属规则]") ||
             raw.contains("[我的晚间口述]") ||
             raw.contains("[本机操作说明]") ||
+            raw.contains("[表情回应]") ||
             raw.contains("【频道背景")
         guard maybeStructured else {
             return StructuredUserMessage(
@@ -415,6 +420,8 @@ struct StructuredUserMessage: Equatable, Sendable {
             return .eveningTranscript
         case "[本机操作说明]":
             return .localActionInstructions
+        case "[表情回应]":
+            return .reactions
         default:
             if t.hasPrefix("[本机脱敏"), t.hasSuffix("]"), t.count > 6 {
                 return .panoramicContext(title: String(t.dropFirst().dropLast()))
@@ -600,7 +607,9 @@ struct StructuredUserMessage: Equatable, Sendable {
             }
         }
 
-        let hasHiddenBlocks = entries.contains { $0.0 == .localActionInstructions }
+        let hasHiddenBlocks = entries.contains {
+            $0.0 == .localActionInstructions || $0.0 == .reactions
+        }
         let (attachments, label) = finalizeAttachments(entries)
         guard !attachments.isEmpty || hasHiddenBlocks else {
             return StructuredUserMessage(
@@ -627,7 +636,7 @@ struct StructuredUserMessage: Equatable, Sendable {
         var attachments: [Attachment] = []
         var tags: [BlockTag] = []
         for (tag, rawBody) in entries {
-            guard tag != .localActionInstructions else { continue }
+            guard tag != .localActionInstructions && tag != .reactions else { continue }
             let body = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !body.isEmpty else { continue }
             let id = "\(attachments.count)-\(tag.key)"

@@ -79,6 +79,18 @@ private struct ToastNotice: Identifiable, Equatable {
     }
 }
 
+private struct MessageLongPressTarget: Equatable {
+    let line: Line
+    let config: MessageLongPressConfig
+    let existingDoc: UltronDocument?
+    let isLatestLine: Bool
+    let reactionExcerptSource: String
+
+    static func == (lhs: MessageLongPressTarget, rhs: MessageLongPressTarget) -> Bool {
+        lhs.config == rhs.config
+    }
+}
+
 private struct InAppBrowserItem: Identifiable {
     let id = UUID()
     let url: URL
@@ -244,6 +256,10 @@ private final class MessageRowFrameRegistry {
 
     func clear() {
         frames.removeAll(keepingCapacity: true)
+    }
+
+    func frame(for id: UUID) -> CGRect? {
+        frames[id]
     }
 
     /// Only a touch that lands on a bubble counts; blank space beside it does not.
@@ -754,6 +770,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @StateObject private var lifeRhythm: LifeRhythmStore
     @StateObject private var routineStore: RoutineStore
     @StateObject private var reminderActionStates: AssistantActionStateStore
+    @StateObject private var reactionStore: MessageReactionStore
     @State private var executingReminderActionKey: String? = nil
     @State private var sendFlightLineID: UUID?
     @State private var routineTask: Task<Void, Never>?
@@ -791,6 +808,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var activeTurnTask: Task<Void, Never>?
     @State private var activeTurnGeneration = 0
     @State private var activeReplyQuote: ReplyQuoteContext?
+    @State private var longPressTarget: MessageLongPressTarget?
+    @State private var selectableTextItem: SelectableTextItem?
     @State private var queuedPrompts: [String] = []
     @State private var queueDrainTask: Task<Void, Never>?
     @State private var timestampReveal = TimestampRevealModel()
@@ -898,6 +917,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         _lifeRhythm = StateObject(wrappedValue: LifeRhythmStore(inMemory: inMemory))
         _routineStore = StateObject(wrappedValue: RoutineStore(inMemory: inMemory))
         _reminderActionStates = StateObject(wrappedValue: AssistantActionStateStore(inMemory: inMemory))
+        _reactionStore = StateObject(wrappedValue: MessageReactionStore(inMemory: inMemory))
         _voiceEngineBox = State(initialValue: VoiceEngineBox(inMemory: inMemory))
         _snapshotCache = StateObject(wrappedValue: SnapshotCache(inMemory: inMemory))
     }
@@ -1479,6 +1499,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }) { item in
                 linkedTaskSheetContent(taskID: item.id)
             }
+            .sheet(item: $selectableTextItem) { item in
+                SelectableMessageTextSheet(
+                    text: item.text,
+                    palette: palette,
+                    onCopiedAll: {
+                        showToast("消息已复制")
+                    }
+                )
+            }
             #if os(iOS)
             .sheet(item: $inAppBrowserItem) { item in
                 InAppSafariView(url: item.url)
@@ -1576,9 +1605,61 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         legacyCloseGesture: closeDrawerGesture(width: drawerWidth)
                     )
                     .zIndex(30)
+
+                    #if os(iOS)
+                    if let target = longPressTarget {
+                        MessageLongPressOverlay(
+                            config: target.config,
+                            liveFrame: rowFrameRegistry.frame(for: target.line.id),
+                            palette: palette,
+                            reduceMotion: reduceMotion,
+                            onDismiss: {
+                                longPressTarget = nil
+                            },
+                            onSelectReaction: { emoji in
+                                toggleReaction(
+                                    emoji: emoji,
+                                    for: target.line,
+                                    cleanDisplayText: target.reactionExcerptSource
+                                )
+                            },
+                            onReply: {
+                                beginReplyQuote(for: target.line)
+                            },
+                            onCopy: {
+                                MessageBody.copy(target.config.copyText)
+                                showToast("消息已复制")
+                            },
+                            onSelectText: {
+                                selectableTextItem = SelectableTextItem(text: target.config.selectText)
+                            },
+                            onCopyRaw: target.config.rawCopyText.map { raw in
+                                {
+                                    MessageBody.copy(raw)
+                                    showToast("完整原文已复制")
+                                }
+                            },
+                            onDocumentAction: target.config.isMine ? nil : {
+                                promoteOrOpenAssistantLineDocument(target.line, existingDoc: target.existingDoc)
+                            },
+                            onCondense: target.config.isMine ? nil : {
+                                condenseAssistantReply(target.line, isLatest: target.isLatestLine)
+                            },
+                            onCreateTask: target.config.isMine ? nil : {
+                                createTaskFromAssistantReply(target.line, status: .active)
+                            },
+                            onMarkAwaitingReview: target.config.isMine ? nil : {
+                                createTaskFromAssistantReply(target.line, status: .awaitingReview)
+                            }
+                        ) {
+                            standaloneBubbleView(for: target.line)
+                        }
+                        .zIndex(40)
+                    }
+                    #endif
                 }
                 .modifier(DrawerStagePanModifier(
-                    canOpen: live && !showHistory && !typing && !typingTask && !isVoiceActive && !isReplyFocusActive,
+                    canOpen: live && !showHistory && !typing && !typingTask && !isVoiceActive && !isReplyFocusActive && longPressTarget == nil,
                     isOpen: showHistory,
                     restrictToLeftEdge: shouldRestrictDrawerToLeftEdge,
                     timestampReveal: timestampReveal,
@@ -1672,6 +1753,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func handleScenePhaseChange(_ state: ScenePhase) {
         if state == .background {
             replySpeaker.stop()
+            longPressTarget = nil
             drawerMotion.reset()
             timestampReveal.reset()
             clearTabTransitionVisibility()
@@ -1852,7 +1934,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func openDrawerGesture(width: CGFloat, height: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .named("ultron-root"))
             .onChanged { value in
-                guard live && !showHistory && !typing && !timestampReveal.isDragging && !isReplyFocusActive else { return }
+                guard live && !showHistory && !typing && !timestampReveal.isDragging && !isReplyFocusActive && longPressTarget == nil else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
                 if !drawerMotion.isDragging {
@@ -2714,6 +2796,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if tab != .chat {
             typing = false
             activeReplyQuote = nil
+            longPressTarget = nil
         }
         if tab != .today {
             typingTask = false
@@ -2858,7 +2941,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .ultronScrollEdgeSoft(.top)
             .modifier(BottomSizeChangeScrollAnchorModifier())
             .modifier(ConversationHorizontalPanModifier(
-                enabled: selectedTab == .chat && !showHistory && !lines.isEmpty && !isReplyFocusActive,
+                enabled: selectedTab == .chat && !showHistory && !lines.isEmpty && !isReplyFocusActive && longPressTarget == nil,
                 reveal: timestampReveal,
                 drawerMotion: drawerMotion,
                 frameRegistry: rowFrameRegistry,
@@ -3328,6 +3411,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let bubbleBorder = palette.isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.02)
         let hasAttachments = !parsed.attachments.isEmpty
         let isContextExpanded = expandedContextLineIDs.contains(line.id)
+        let reaction = reactionStore.reaction(sessionID: activeSessionID, isMine: true, text: line.text)
+        let isLongPressed = (longPressTarget?.line.id == line.id)
 
         return VStack(alignment: .trailing, spacing: 5) {
             if let quotedText {
@@ -3343,7 +3428,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .lineSpacing(5)
                     .foregroundStyle(palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
+                    #if os(macOS)
                     .textSelection(.enabled)
+                    #endif
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10.5)
                     .modifier(SendFlightStretch(active: line.id == sendFlightLineID && !reduceMotion) {
@@ -3358,11 +3445,29 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         RoundedRectangle(cornerRadius: 22, style: .continuous)
                             .stroke(bubbleBorder, lineWidth: 0.6)
                     )
-                    #if os(iOS)
-                    .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    #else
+                    .overlay(alignment: .bottomTrailing) {
+                        if let reaction {
+                            MessageReactionBadge(emoji: reaction, palette: palette) {
+                                toggleReaction(emoji: reaction, for: line, cleanDisplayText: displayBody)
+                            }
+                            .offset(x: -8, y: 12)
+                            .transition(reduceMotion ? .opacity : .scale(scale: 0.5).combined(with: .opacity))
+                        }
+                    }
                     .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    #endif
+                    .opacity(isLongPressed ? 0 : 1)
+                    #if os(iOS)
+                    .modifier(BubbleLongPressModifier(
+                        enabled: !isReplyFocusActive && !showHistory && longPressTarget == nil,
+                        reduceMotion: reduceMotion
+                    ) {
+                        openLongPressForUserLine(
+                            line,
+                            displayBody: displayBody,
+                            hasRawCopy: hasAttachments || quotedText != nil
+                        )
+                    })
+                    #else
                     .contextMenu {
                         Button {
                             MessageBody.copy(displayBody)
@@ -3386,7 +3491,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             Label("引用回复", systemImage: "arrowshape.turn.up.left")
                         }
                     }
+                    #endif
             }
+            .padding(.bottom, reaction != nil ? 12 : 0)
 
             if hasAttachments {
                 userContextAttachmentDisclosure(
@@ -3405,6 +3512,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: receipt)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isContextExpanded)
+        .animation(UltronMotion.resolve(ChatInteractionMotion.reactionPop, reduceMotion: reduceMotion), value: reaction)
     }
 
     private func quotedReplyPreviewHeader(_ quoteText: String) -> some View {
@@ -3596,6 +3704,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             && cachedFollowUpLineID == line.id
             && !cachedFollowUpChips.isEmpty
         let followUps: [FollowUpChip] = showFollowUps ? cachedFollowUpChips : []
+        let reaction = reactionStore.reaction(sessionID: activeSessionID, isMine: false, text: line.text)
+        let isLongPressed = (longPressTarget?.line.id == line.id)
+        let reactionExcerptSource: String = cleanProse.isEmpty
+            ? (chipDocs.first?.title ?? assistantMemo.displayText)
+            : cleanProse
 
         VStack(alignment: .leading, spacing: 10) {
             if let rev = revisionHeader {
@@ -3687,11 +3800,31 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
                         .stroke(palette.aiBubbleBorder, lineWidth: 0.6)
                 )
-                #if os(iOS)
-                .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 20, style: .continuous))
-                #else
+                .overlay(alignment: .bottomLeading) {
+                    if let reaction {
+                        MessageReactionBadge(emoji: reaction, palette: palette) {
+                            toggleReaction(emoji: reaction, for: line, cleanDisplayText: reactionExcerptSource)
+                        }
+                        .offset(x: 10, y: 12)
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.5).combined(with: .opacity))
+                    }
+                }
                 .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                #endif
+                .opacity(isLongPressed ? 0 : 1)
+                #if os(iOS)
+                .modifier(BubbleLongPressModifier(
+                    enabled: !isReplyFocusActive && !showHistory && longPressTarget == nil,
+                    reduceMotion: reduceMotion
+                ) {
+                    openLongPressForAssistantLine(
+                        line,
+                        split: split,
+                        existingDoc: chipDocs.first,
+                        isLatestLine: isLatestLine,
+                        reactionExcerptSource: reactionExcerptSource
+                    )
+                })
+                #else
                 .contextMenu {
                     Button {
                         let copyable = formattedCopyText(for: line, split: split)
@@ -3737,7 +3870,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         Label("标记待审阅", systemImage: "clock.badge.questionmark")
                     }
                 }
+                #endif
                 .padding(.trailing, 12)
+                .padding(.bottom, reaction != nil ? 12 : 0)
             } else if streamingThis {
                 TypingIndicatorBubble(palette: palette)
                     .transition(
@@ -3810,6 +3945,20 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         .frame(maxWidth: .infinity, alignment: .leading)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: showFollowUps)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: heuristicCandidate != nil)
+        .animation(UltronMotion.resolve(ChatInteractionMotion.reactionPop, reduceMotion: reduceMotion), value: reaction)
+    }
+
+    private func toggleReaction(emoji: String, for line: Line, cleanDisplayText: String) {
+        Haptics.selection()
+        UltronMotion.perform(ChatInteractionMotion.reactionPop, reduceMotion: reduceMotion) {
+            _ = reactionStore.toggleReaction(
+                emoji: emoji,
+                sessionID: activeSessionID,
+                isMine: line.mine,
+                rawText: line.text,
+                cleanDisplayText: cleanDisplayText
+            )
+        }
     }
 
     #if os(iOS)
@@ -3885,6 +4034,76 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
+    private func openLongPressForUserLine(_ line: Line, displayBody: String, hasRawCopy: Bool) {
+        guard !timestampReveal.isDragging,
+              !drawerMotion.isDragging,
+              !scrollBox.userDragging,
+              !showHistory,
+              !isReplyFocusActive,
+              longPressTarget == nil else { return }
+        Haptics.tap()
+        typing = false
+        let frame = rowFrameRegistry.frame(for: line.id) ?? .zero
+        let currentReaction = reactionStore.reaction(sessionID: activeSessionID, isMine: true, text: line.text)
+        let config = MessageLongPressConfig(
+            lineID: line.id,
+            isMine: true,
+            initialFrame: frame,
+            currentReaction: currentReaction,
+            copyText: displayBody,
+            selectText: displayBody,
+            shareText: displayBody,
+            rawCopyText: hasRawCopy ? line.text : nil,
+            hasExistingDocument: false,
+            canCondense: false
+        )
+        longPressTarget = MessageLongPressTarget(
+            line: line,
+            config: config,
+            existingDoc: nil,
+            isLatestLine: false,
+            reactionExcerptSource: displayBody
+        )
+    }
+
+    private func openLongPressForAssistantLine(
+        _ line: Line,
+        split: DocumentStreamSplitter.SplitResult,
+        existingDoc: UltronDocument?,
+        isLatestLine: Bool,
+        reactionExcerptSource: String
+    ) {
+        guard !timestampReveal.isDragging,
+              !drawerMotion.isDragging,
+              !scrollBox.userDragging,
+              !showHistory,
+              !isReplyFocusActive,
+              longPressTarget == nil else { return }
+        Haptics.tap()
+        typing = false
+        let copyable = formattedCopyText(for: line, split: split)
+        let frame = rowFrameRegistry.frame(for: line.id) ?? .zero
+        let currentReaction = reactionStore.reaction(sessionID: activeSessionID, isMine: false, text: line.text)
+        let config = MessageLongPressConfig(
+            lineID: line.id,
+            isMine: false,
+            initialFrame: frame,
+            currentReaction: currentReaction,
+            copyText: copyable,
+            selectText: copyable,
+            shareText: copyable,
+            rawCopyText: nil,
+            hasExistingDocument: existingDoc != nil,
+            canCondense: !(isSending || probing || syncState.isForegroundSyncing)
+        )
+        longPressTarget = MessageLongPressTarget(
+            line: line,
+            config: config,
+            existingDoc: existingDoc,
+            isLatestLine: isLatestLine,
+            reactionExcerptSource: reactionExcerptSource
+        )
+    }
     #endif
 
     private func inlineTaskLinkChip(task: UltronTask) -> some View {
@@ -7078,6 +7297,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         guard !collapsed.isEmpty else { return }
         let preview = collapsed.count > 120 ? String(collapsed.prefix(120)) + "…" : collapsed
         Haptics.soft()
+        longPressTarget = nil
         #if os(iOS)
         let focusAnim = ChatInteractionMotion.replyFocus
         #else
@@ -7513,6 +7733,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             pendingServerRequests = []
             isSubmittingServerRequestID = nil
             activeReplyQuote = nil
+            longPressTarget = nil
+            selectableTextItem = nil
+            reactionStore.clearAll()
             queuedPrompts = []
             toastNotice = nil
             presentedDocument = nil
@@ -8080,6 +8303,92 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         fullText: targetAssistant.text
                     )
                 }
+            case .v201LongPress:
+                let chatLines = PreviewScene.sampleV220DuetChatLines
+                selectedTab = .chat
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV220History
+                trashHistory = PreviewScene.sampleTrash
+                channels.seedPreview(PreviewScene.sampleV220Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV220Tasks)
+                documentStore.seedPreviewDocuments(PreviewScene.sampleV220Documents(for: chatLines))
+                cloudSync.seedPreview(status: .synced(Date()), revision: 6)
+                previewSessionID = PreviewScene.v15MovingChannelSessionID
+                lines = chatLines
+                if let lastUser = chatLines.last(where: { $0.mine }) {
+                    acknowledgedUserLineID = lastUser.id
+                }
+                currentTitle = "搬家规划"
+                currentSessionDate = Date()
+                syncState = .idle
+                if let targetAssistant = chatLines.last(where: { !$0.mine }) {
+                    let assistantMemo = UltronMessageMemo.assistantPayload(
+                        for: targetAssistant.id,
+                        text: targetAssistant.text,
+                        isStreaming: false
+                    )
+                    let prose = assistantMemo.split.prose.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanExcerpt = prose.isEmpty ? assistantMemo.displayText : prose
+                    reactionStore.seedPreview([
+                        (
+                            sessionID: PreviewScene.v15MovingChannelSessionID,
+                            isMine: false,
+                            rawText: targetAssistant.text,
+                            cleanDisplayText: cleanExcerpt,
+                            emoji: "👍",
+                            sent: false
+                        )
+                    ])
+                    #if os(iOS)
+                    let copyable = formattedCopyText(for: targetAssistant, split: assistantMemo.split)
+                    let config = MessageLongPressConfig(
+                        lineID: targetAssistant.id,
+                        isMine: false,
+                        initialFrame: .zero,
+                        currentReaction: "👍",
+                        copyText: copyable,
+                        selectText: copyable,
+                        shareText: copyable,
+                        rawCopyText: nil,
+                        hasExistingDocument: false,
+                        canCondense: true
+                    )
+                    longPressTarget = MessageLongPressTarget(
+                        line: targetAssistant,
+                        config: config,
+                        existingDoc: nil,
+                        isLatestLine: true,
+                        reactionExcerptSource: cleanExcerpt
+                    )
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        if let liveRect = rowFrameRegistry.frame(for: targetAssistant.id),
+                           liveRect.width > 12,
+                           let current = longPressTarget,
+                           current.line.id == targetAssistant.id {
+                            let updatedConfig = MessageLongPressConfig(
+                                lineID: current.config.lineID,
+                                isMine: current.config.isMine,
+                                initialFrame: liveRect,
+                                currentReaction: current.config.currentReaction,
+                                copyText: current.config.copyText,
+                                selectText: current.config.selectText,
+                                shareText: current.config.shareText,
+                                rawCopyText: current.config.rawCopyText,
+                                hasExistingDocument: current.config.hasExistingDocument,
+                                canCondense: current.config.canCondense
+                            )
+                            longPressTarget = MessageLongPressTarget(
+                                line: current.line,
+                                config: updatedConfig,
+                                existingDoc: current.existingDoc,
+                                isLatestLine: current.isLatestLine,
+                                reactionExcerptSource: current.reactionExcerptSource
+                            )
+                        }
+                    }
+                    #endif
+                }
             case .v201Thinking:
                 let firstUser = Line(
                     mine: true,
@@ -8098,6 +8407,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 previewSessionID = PreviewScene.primarySessionID
                 lines = [firstUser, firstReply, latestPrompt]
                 pendingUserLineID = latestPrompt.id
+                reactionStore.seedPreview([
+                    (
+                        sessionID: PreviewScene.primarySessionID,
+                        isMine: false,
+                        rawText: firstReply.text,
+                        cleanDisplayText: firstReply.text,
+                        emoji: "❤️",
+                        sent: true
+                    )
+                ])
                 currentTitle = "全部"
                 currentSessionDate = Date()
                 isSending = true
@@ -8627,6 +8946,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             let resolvedPreviewID = explicitTargetID ?? previewSessionID ?? PreviewScene.primarySessionID
             if previewSessionID != resolvedPreviewID {
                 activeReplyQuote = nil
+                longPressTarget = nil
                 let previousDraftKey = currentDraftKey
                 saveCurrentDraft(for: previousDraftKey)
                 previewSessionID = resolvedPreviewID
@@ -8727,6 +9047,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 pendingMemoryCandidateSourceSnippet = nil
                 sessionToneOverride = nil
                 activeReplyQuote = nil
+                longPressTarget = nil
                 queuedPrompts.removeAll()
                 queueDrainTask?.cancel()
                 expandedLineageLineIDs.removeAll()
@@ -9613,6 +9934,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         queueDrainTask?.cancel()
         queuedPrompts.removeAll()
         activeReplyQuote = nil
+        longPressTarget = nil
         lastFailedNewChatDraft = nil
         silentRetryPending = false
         silentRetrySessionID = nil
@@ -9764,6 +10086,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         queueDrainTask?.cancel()
         queuedPrompts.removeAll()
         activeReplyQuote = nil
+        longPressTarget = nil
         lastFailedNewChatDraft = nil
         draftUsedVoiceCapture = false
         sessionToneOverride = nil
@@ -9858,6 +10181,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         queueDrainTask?.cancel()
         queuedPrompts.removeAll()
         activeReplyQuote = nil
+        longPressTarget = nil
         lastFailedNewChatDraft = nil
         silentRetryPending = false
         silentRetrySessionID = nil
@@ -9939,6 +10263,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func openHistory() {
         Haptics.tap()
         typing = false
+        longPressTarget = nil
         if isReplyFocusActive {
             activeReplyQuote = nil
         }
@@ -9984,6 +10309,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         queueDrainTask?.cancel()
         queuedPrompts.removeAll()
         activeReplyQuote = nil
+        longPressTarget = nil
         lastFailedNewChatDraft = nil
         silentRetryPending = false
         silentRetrySessionID = nil
@@ -10322,6 +10648,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             )
             composedSections.append(instruction)
         }
+        var pendingReactionKeys: [String] = []
+        if overrideText == nil,
+           let reactionPayload = reactionStore.formattedPendingBlock(forSessionID: targetSessionID) {
+            composedSections.append(reactionPayload.block)
+            pendingReactionKeys = reactionPayload.keys
+        }
         let s = composedSections.joined(separator: "\n\n")
 
         Haptics.tap()
@@ -10415,6 +10747,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 )
             }
             if let rev = revisionContext {
+                reactionStore.markSent(keys: pendingReactionKeys, composedAt: sendNow)
                 Task { @MainActor in
                     defer {
                         clearRevisionIfMatching(token: rev.token)
@@ -10451,6 +10784,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
             let demoReply = Line(mine: false, text: "已收到（预览模式演示回复）。实际使用时将经原生 HTTPS 发往你的 Hermes。")
             lineTimestamps[demoReply.id] = Date()
+            reactionStore.markSent(keys: pendingReactionKeys, composedAt: sendNow)
             UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
                 acknowledgedUserLineID = userLine.id
                 pendingUserLineID = nil
@@ -10480,6 +10814,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     : (remember ? "已暂存到本机演示记忆（退出即清空）。" : "已暂存到本机演示待办（退出即清空）。")
             )
             lineTimestamps[demoReply.id] = Date()
+            reactionStore.markSent(keys: pendingReactionKeys, composedAt: sendNow)
             UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
                 lines.append(demoReply)
             }
@@ -10795,6 +11130,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
                 )
                 guard turnGen == activeTurnGeneration else { return }
+                // 回合成功才算送达；中途失败时回应留待下次发送
+                reactionStore.markSent(keys: pendingReactionKeys, composedAt: sendNow)
                 flushPendingStreamText()
                 if lines.indices.contains(replyIndex), !lines[replyIndex].steps.isEmpty {
                     for idx in lines[replyIndex].steps.indices where lines[replyIndex].steps[idx].state == .running {
@@ -11596,6 +11933,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         pendingServerRequests.removeAll()
         isSubmittingServerRequestID = nil
         activeReplyQuote = nil
+        longPressTarget = nil
         queuedPrompts.removeAll()
         expandedLineageLineIDs.removeAll()
         expandedContextLineIDs.removeAll()
@@ -12802,6 +13140,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 acknowledgedUserLineID = nil
                 activeApprovalNotice = nil
                 activeReplyQuote = nil
+                longPressTarget = nil
+                selectableTextItem = nil
                 expandedLineageLineIDs.removeAll()
                 expandedContextLineIDs.removeAll()
                 newReplyDividerBeforeLineID = nil
@@ -12903,6 +13243,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             pendingServerRequests = []
             isSubmittingServerRequestID = nil
             activeReplyQuote = nil
+            longPressTarget = nil
+            selectableTextItem = nil
+            reactionStore.clearAll()
             queuedPrompts.removeAll()
             expandedLineageLineIDs.removeAll()
             expandedContextLineIDs.removeAll()
