@@ -1791,101 +1791,96 @@ struct DocumentSheetView: View {
         }
     }
 
-    // MARK: - Bottom Revision Request Composer (Pure Duet Capsule, Zero-Freeze Glass)
+    // MARK: - Bottom Revision Request Composer (Adaptive Multiline Capsule, Zero-Freeze Glass)
 
     private func revisionComposerBar(doc: UltronDocument) -> some View {
         let canSend = !trimmedRevisionInstruction.isEmpty && !isRevising
+        let actionSize = UltronDockMetrics.composerActionSize
 
-        return HStack(alignment: .bottom, spacing: 6) {
-            Menu {
-                ForEach(Self.quickRevisionSuggestions(for: doc.kind), id: \.self) { hint in
-                    Button {
-                        Haptics.soft()
-                        revisionInstruction = hint
-                        scheduleRevisionFocus(delayMilliseconds: 20)
-                    } label: {
-                        Text(hint)
+        return AdaptiveComposerContainer(
+            text: revisionInstruction,
+            sessionIdentity: doc.id.uuidString,
+            hasLeading: true,
+            leadingReserveWidth: actionSize,
+            trailingTypingReserveWidth: actionSize,
+            cornerRadiusSingle: UltronDockMetrics.composerCornerRadius,
+            cornerRadiusStacked: UltronDockMetrics.composerExpandedCornerRadius,
+            minHeight: UltronDockMetrics.composerMinHeight,
+            isFocused: revisionFieldFocused,
+            isVoiceActive: false,
+            isVoiceCancelling: false,
+            palette: palette,
+            appliesGlassShell: true,
+            leading: {
+                Menu {
+                    ForEach(Self.quickRevisionSuggestions(for: doc.kind), id: \.self) { hint in
+                        Button {
+                            Haptics.soft()
+                            revisionInstruction = hint
+                            scheduleRevisionFocus(delayMilliseconds: 20)
+                        } label: {
+                            Text(hint)
+                        }
                     }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 19, weight: .regular))
+                        .foregroundStyle(isRevising ? palette.tertiaryInk : palette.ink.opacity(0.86))
+                        .frame(width: actionSize, height: actionSize)
+                        .contentShape(Circle())
                 }
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 17, weight: .regular))
-                    .foregroundStyle(palette.secondaryInk)
-                    .frame(width: 34, height: 34)
-                    .contentShape(Circle())
-            }
-            #if os(macOS)
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .menuIndicator(.hidden)
-            #endif
-            .padding(.leading, 8)
-            .padding(.bottom, 7)
-            .disabled(isRevising)
-            .accessibilityLabel("插入常用修改请求")
-
-            TextField("向 Ultron 提出修改请求", text: $revisionInstruction, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(.body)
-                .foregroundStyle(palette.ink)
-                .lineLimit(1...4)
-                .focused($revisionFieldFocused)
-                .padding(.vertical, 11)
-                #if os(iOS)
-                .submitLabel(.send)
+                #if os(macOS)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
                 #endif
-                .onSubmit {
-                    submitRevision(doc: doc)
-                }
-
-            Button {
-                submitRevision(doc: doc)
-            } label: {
-                Group {
-                    if isRevising {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(palette.composerActionForeground)
-                    } else {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 14.5, weight: .bold))
-                            .foregroundStyle(
-                                canSend ? palette.composerActionForeground : palette.composerActionForeground.opacity(0.65)
-                            )
+                .disabled(isRevising)
+                .accessibilityLabel("插入常用修改请求")
+            },
+            field: {
+                TextField("向 Ultron 提出修改请求", text: $revisionInstruction, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.body)
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1...4)
+                    .focused($revisionFieldFocused)
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    #if os(iOS)
+                    .submitLabel(.send)
+                    #endif
+                    .onSubmit {
+                        submitRevision(doc: doc)
                     }
+            },
+            trailing: {
+                Button {
+                    submitRevision(doc: doc)
+                } label: {
+                    Group {
+                        if isRevising {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(palette.composerActionForeground)
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(
+                                    canSend ? palette.composerActionForeground : palette.composerActionForeground.opacity(0.65)
+                                )
+                        }
+                    }
+                    .frame(width: actionSize, height: actionSize)
+                    .background(
+                        canSend ? palette.composerActionFill : palette.composerActionFill.opacity(0.32),
+                        in: Circle()
+                    )
+                    .contentShape(Circle())
                 }
-                .frame(width: 36, height: 36)
-                .background(
-                    canSend ? palette.composerActionFill : palette.composerActionFill.opacity(0.32),
-                    in: Circle()
-                )
+                .buttonStyle(PressScaleStyle(scale: 0.93))
+                .disabled(!canSend)
+                .accessibilityLabel(isRevising ? "正在修订文档" : "发送修改请求")
             }
-            .buttonStyle(PressScaleStyle(scale: 0.93))
-            .disabled(!canSend)
-            .padding(.trailing, 7)
-            .padding(.bottom, 6)
-            .accessibilityLabel("发送修改请求")
-        }
-        .frame(minHeight: 50)
-        .ultronGlass(
-            .regular,
-            in: RoundedRectangle(cornerRadius: 25, style: .continuous),
-            interactive: false,
-            palette: palette
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 25, style: .continuous)
-                .stroke(
-                    revisionFieldFocused ? palette.focusBorder : palette.hairline,
-                    lineWidth: revisionFieldFocused ? 1.0 : 0.65
-                )
-                .allowsHitTesting(false)
-        }
-        .shadow(
-            color: revisionFieldFocused ? palette.focusGlow : palette.ambientShadow.opacity(0.45),
-            radius: 10,
-            x: 0,
-            y: 3
         )
     }
 
