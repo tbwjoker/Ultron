@@ -409,7 +409,12 @@ final class ChannelStore: ObservableObject {
         ChannelIconCatalog.accessibilityLabel(for: symbol)
     }
 
-    @Published private(set) var profiles: [String: ChannelProfile] = [:]
+    @Published private(set) var profiles: [String: ChannelProfile] = [:] {
+        didSet {
+            cachedPrimaryProfile = Self.resolvePrimaryProfile(in: profiles)
+        }
+    }
+    private var cachedPrimaryProfile: ChannelProfile?
 
     /// Lightweight in-memory unread session tracking (never persisted to disk or UserDefaults).
     @Published private(set) var unreadChannelIDs: Set<String> = []
@@ -420,6 +425,13 @@ final class ChannelStore: ObservableObject {
 
     let inMemory: Bool
     private let defaults: UserDefaults
+
+    /// Fired after every user-driven profile mutation (never for cloud applies or unread changes).
+    var onDidMutate: (() -> Void)?
+    private var isApplyingCloud = false
+
+    /// Canonical display name of the always-present primary channel.
+    static let primaryChannelName = "全部"
 
     init(inMemory: Bool = false, defaults: UserDefaults = .standard) {
         self.inMemory = inMemory
@@ -457,10 +469,22 @@ final class ChannelStore: ObservableObject {
     }
 
     func primaryProfile() -> ChannelProfile? {
-        profiles.values
-            .filter(\.isPrimary)
-            .sorted { $0.updatedAt > $1.updatedAt }
-            .first
+        cachedPrimaryProfile
+    }
+
+    private static func resolvePrimaryProfile(in map: [String: ChannelProfile]) -> ChannelProfile? {
+        var winner: ChannelProfile?
+        for profile in map.values where profile.isPrimary {
+            if let current = winner {
+                if profile.updatedAt > current.updatedAt
+                    || (profile.updatedAt == current.updatedAt && profile.id < current.id) {
+                    winner = profile
+                }
+            } else {
+                winner = profile
+            }
+        }
+        return winner
     }
 
     func displayName(for conversation: Conversation) -> String {
@@ -537,7 +561,7 @@ final class ChannelStore: ObservableObject {
         )
 
         profiles = next
-        persistIfNeeded()
+        didMutate()
     }
 
     func setPrimary(sessionID: String, fallbackTitle: String) {
@@ -570,7 +594,7 @@ final class ChannelStore: ObservableObject {
         }
 
         profiles = next
-        persistIfNeeded()
+        didMutate()
     }
 
     func remove(id: String) {
@@ -578,7 +602,105 @@ final class ChannelStore: ObservableObject {
         var next = profiles
         next.removeValue(forKey: id)
         profiles = next
+        didMutate()
+    }
+
+    /// Detaches any channel profile (including the primary channel) bound to an archived or removed session ID
+    /// so neither the drawer nor cold launch keeps a ghost reference to an archived conversation.
+    func detachSession(_ sessionID: String) {
+        let cleanedID = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedID.isEmpty else { return }
+        clearUnread(cleanedID)
+        guard profiles[cleanedID] != nil else { return }
+        var next = profiles
+        next.removeValue(forKey: cleanedID)
+        profiles = next
+        didMutate()
+    }
+
+    // MARK: - Cloud Sync Hooks
+
+    /// Snapshot of all channel profiles for cross-device sync, primary first then newest first.
+    func exportProfiles() -> [ChannelProfile] {
+        profiles.values.sorted { lhs, rhs in
+            if lhs.isPrimary != rhs.isPrimary { return lhs.isPrimary }
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+            return lhs.id < rhs.id
+        }
+    }
+
+    /// Replaces local profiles with an authoritative cloud snapshot without triggering `onDidMutate`.
+    /// Sanitizes names/rules and enforces a single primary channel.
+    func applyCloudProfiles(_ incoming: [ChannelProfile]) {
+        var next: [String: ChannelProfile] = [:]
+        for item in incoming {
+            let cleanedID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanedID.isEmpty else { continue }
+            let name = String(item.trimmedName.prefix(80))
+            let icon = item.icon.trimmingCharacters(in: .whitespacesAndNewlines)
+            next[cleanedID] = ChannelProfile(
+                id: cleanedID,
+                name: name.isEmpty ? (item.isPrimary ? Self.primaryChannelName : "未命名频道") : name,
+                icon: icon.isEmpty ? "sparkles" : icon,
+                tint: item.tint,
+                note: String(item.trimmedNote.prefix(600)),
+                isPrimary: item.isPrimary,
+                updatedAt: item.updatedAt,
+                defaultTone: item.defaultTone,
+                channelRules: ChannelProfile.sanitizeRules(item.channelRules)
+            )
+        }
+        let normalized = normalizePrimary(next)
+        guard normalized != profiles else { return }
+        isApplyingCloud = true
+        defer { isApplyingCloud = false }
+        profiles = normalized
         persistIfNeeded()
+    }
+
+    /// Guarantees the Duet primary channel (`全部`) exists so every device converges on the same main thread.
+    /// - When a primary profile already exists it is returned untouched.
+    /// - Otherwise, binds `sessionID` (when provided) as the primary channel named `全部`.
+    @discardableResult
+    func ensurePrimaryChannel(binding sessionID: String? = nil) -> ChannelProfile? {
+        if let existing = primaryProfile() {
+            return existing
+        }
+        let cleanedID = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !cleanedID.isEmpty else { return nil }
+        setPrimary(sessionID: cleanedID, fallbackTitle: Self.primaryChannelName)
+        return profiles[cleanedID]
+    }
+
+    /// Removes auto-generated placeholder profiles (non-primary, default name/icon, no note, rules or tone)
+    /// so the drawer only lists the primary channel plus genuinely customized project channels.
+    /// Returns the number of removed profiles.
+    @discardableResult
+    func clearAllNonCustomIfNeeded() -> Int {
+        let placeholderNames: Set<String> = ["", "未命名频道", "主频道", Self.primaryChannelName]
+        let removable = profiles.values.filter { profile in
+            !profile.isPrimary
+                && placeholderNames.contains(profile.trimmedName)
+                && profile.icon == "sparkles"
+                && profile.trimmedNote.isEmpty
+                && profile.channelRules.isEmpty
+                && profile.defaultTone == nil
+        }
+        let normalized = normalizePrimary(profiles)
+        guard !removable.isEmpty || normalized != profiles else { return 0 }
+        var next = normalized
+        for profile in removable {
+            next.removeValue(forKey: profile.id)
+        }
+        profiles = next
+        didMutate()
+        return removable.count
+    }
+
+    private func didMutate() {
+        persistIfNeeded()
+        guard !isApplyingCloud else { return }
+        onDidMutate?()
     }
 
     /// Populates in-memory preview profiles & optional unread IDs only. Never touches `UserDefaults`.
@@ -630,7 +752,10 @@ final class ChannelStore: ObservableObject {
     }
 
     private func normalizePrimary(_ map: [String: ChannelProfile]) -> [String: ChannelProfile] {
-        let primaries = map.values.filter(\.isPrimary).sorted { $0.updatedAt > $1.updatedAt }
+        let primaries = map.values.filter(\.isPrimary).sorted {
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.id < $1.id
+        }
         guard primaries.count > 1, let winnerID = primaries.first?.id else { return map }
         var normalized = map
         for key in normalized.keys where key != winnerID {

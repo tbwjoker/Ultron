@@ -48,8 +48,39 @@ struct MTLSConfiguration: Equatable, Codable, Sendable {
 
 enum MTLSConfigStore {
     private static let storageKey = "app.zhaoxi.ultron.mtls.config.v1"
+
+    private final class ConfigCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var loaded = false
+        private var value: MTLSConfiguration = .default
+
+        func get() -> MTLSConfiguration? {
+            lock.lock()
+            defer { lock.unlock() }
+            return loaded ? value : nil
+        }
+
+        func set(_ config: MTLSConfiguration) {
+            lock.lock()
+            loaded = true
+            value = config
+            lock.unlock()
+        }
+
+        func invalidate() {
+            lock.lock()
+            loaded = false
+            value = .default
+            lock.unlock()
+        }
+    }
+
+    private static let cache = ConfigCache()
+
     #if SESSION_TEST
-    static var defaults: UserDefaults = .standard
+    static var defaults: UserDefaults = .standard {
+        didSet { cache.invalidate() }
+    }
     #else
     private static var defaults: UserDefaults { .standard }
     #endif
@@ -104,11 +135,18 @@ enum MTLSConfigStore {
     }
 
     static func load() -> MTLSConfiguration {
-        guard let data = defaults.data(forKey: storageKey),
-              let decoded = try? JSONDecoder().decode(MTLSConfiguration.self, from: data) else {
-            return .default
+        if let cached = cache.get() {
+            return cached
         }
-        return decoded
+        let resolved: MTLSConfiguration
+        if let data = defaults.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode(MTLSConfiguration.self, from: data) {
+            resolved = decoded
+        } else {
+            resolved = .default
+        }
+        cache.set(resolved)
+        return resolved
     }
 
     static func save(_ config: MTLSConfiguration) {
@@ -126,6 +164,7 @@ enum MTLSConfigStore {
         if let data = try? JSONEncoder().encode(sanitized) {
             defaults.set(data, forKey: storageKey)
         }
+        cache.set(sanitized)
     }
 
     static var defaultEndpointHint: String? {
@@ -139,9 +178,87 @@ enum MTLSIdentityVault {
     private static let chainLabel = "app.zhaoxi.personal.mtls.chain"
     private static let summaryStorageKey = "app.zhaoxi.ultron.mtls.identity.summary.v1"
 
+    private final class IdentityCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var identityLoaded = false
+        private var cachedIdentity: (identity: SecIdentity, chain: [SecCertificate])?
+        private var summaryLoaded = false
+        private var cachedSummary: MTLSIdentitySummary?
+        private var generation: UInt64 = 0
+
+        func getIdentity() -> (hit: Bool, value: (identity: SecIdentity, chain: [SecCertificate])?) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (identityLoaded, cachedIdentity)
+        }
+
+        func setIdentity(
+            _ value: (identity: SecIdentity, chain: [SecCertificate])?,
+            summary: MTLSIdentitySummary? = nil,
+            updateSummary: Bool = false,
+            bumpGeneration: Bool = false
+        ) {
+            lock.lock()
+            identityLoaded = true
+            cachedIdentity = value
+            if updateSummary {
+                summaryLoaded = true
+                cachedSummary = summary
+            }
+            if bumpGeneration {
+                generation &+= 1
+            }
+            lock.unlock()
+        }
+
+        func getSummary() -> (hit: Bool, value: MTLSIdentitySummary?) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (summaryLoaded, cachedSummary)
+        }
+
+        func setSummary(_ value: MTLSIdentitySummary?) {
+            lock.lock()
+            summaryLoaded = true
+            cachedSummary = value
+            lock.unlock()
+        }
+
+        func invalidate() {
+            lock.lock()
+            identityLoaded = false
+            cachedIdentity = nil
+            summaryLoaded = false
+            cachedSummary = nil
+            generation &+= 1
+            lock.unlock()
+        }
+
+        var currentGeneration: UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return generation
+        }
+    }
+
+    private static let cache = IdentityCache()
+
+    /// Monotonically incremented whenever the installed mTLS identity is imported, removed, or invalidated.
+    static var identityGeneration: UInt64 {
+        cache.currentGeneration
+    }
+
+    static func invalidateCache() {
+        cache.invalidate()
+    }
+
     #if SESSION_TEST
-    static var defaults: UserDefaults = .standard
-    static var testIdentityProvider: (() -> (identity: SecIdentity, chain: [SecCertificate])?)? = nil
+    static var defaults: UserDefaults = .standard {
+        didSet { cache.invalidate() }
+    }
+    static var testIdentityProvider: (() -> (identity: SecIdentity, chain: [SecCertificate])?)? = nil {
+        didSet { cache.invalidate() }
+    }
     #else
     private static var defaults: UserDefaults { .standard }
     #endif
@@ -231,22 +348,19 @@ enum MTLSIdentityVault {
             }
         }
 
-        guard loadIdentity() != nil else {
+        let verified = loadIdentityFromKeychain()
+        guard verified.status == errSecSuccess, let loaded = verified.value else {
             _ = remove()
             throw GateError.unavailable
         }
 
         let summary = buildSummary(from: leaf, installedAt: Date())
         saveSummary(summary)
+        cache.setIdentity(loaded, summary: summary, updateSummary: true, bumpGeneration: true)
         return summary
     }
 
-    static func loadIdentity() -> (identity: SecIdentity, chain: [SecCertificate])? {
-        #if SESSION_TEST
-        if let provider = testIdentityProvider {
-            return provider()
-        }
-        #endif
+    private static func loadIdentityFromKeychain() -> (status: OSStatus, value: (identity: SecIdentity, chain: [SecCertificate])?) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassIdentity,
             kSecAttrLabel as String: service,
@@ -255,9 +369,9 @@ enum MTLSIdentityVault {
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let result else {
-            return nil
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let result else {
+            return (status, nil)
         }
         let identity = result as! SecIdentity
 
@@ -276,7 +390,24 @@ enum MTLSIdentityVault {
         } else {
             chain = []
         }
-        return (identity, chain)
+        return (errSecSuccess, (identity, chain))
+    }
+
+    static func loadIdentity() -> (identity: SecIdentity, chain: [SecCertificate])? {
+        #if SESSION_TEST
+        if let provider = testIdentityProvider {
+            return provider()
+        }
+        #endif
+        let cached = cache.getIdentity()
+        if cached.hit {
+            return cached.value
+        }
+        let fetched = loadIdentityFromKeychain()
+        if fetched.status == errSecSuccess || fetched.status == errSecItemNotFound {
+            cache.setIdentity(fetched.value, bumpGeneration: false)
+        }
+        return fetched.value
     }
 
     static func hasIdentity() -> Bool {
@@ -284,10 +415,36 @@ enum MTLSIdentityVault {
     }
 
     static func summary() -> MTLSIdentitySummary? {
-        guard let loaded = loadIdentity() else { return nil }
+        #if SESSION_TEST
+        if testIdentityProvider != nil {
+            guard let loaded = loadIdentity() else { return nil }
+            if let data = defaults.data(forKey: summaryStorageKey),
+               let cached = try? JSONDecoder().decode(MTLSIdentitySummary.self, from: data) {
+                return cached
+            }
+            var leafRef: SecCertificate?
+            guard SecIdentityCopyCertificate(loaded.identity, &leafRef) == errSecSuccess, let leaf = leafRef else {
+                return nil
+            }
+            let rebuilt = buildSummary(from: leaf, installedAt: Date())
+            saveSummary(rebuilt)
+            return rebuilt
+        }
+        #endif
+        let cachedSummary = cache.getSummary()
+        if cachedSummary.hit {
+            return cachedSummary.value
+        }
+        guard let loaded = loadIdentity() else {
+            if cache.getIdentity().hit {
+                cache.setSummary(nil)
+            }
+            return nil
+        }
         if let data = defaults.data(forKey: summaryStorageKey),
-           let cached = try? JSONDecoder().decode(MTLSIdentitySummary.self, from: data) {
-            return cached
+           let decoded = try? JSONDecoder().decode(MTLSIdentitySummary.self, from: data) {
+            cache.setSummary(decoded)
+            return decoded
         }
         var leafRef: SecCertificate?
         guard SecIdentityCopyCertificate(loaded.identity, &leafRef) == errSecSuccess, let leaf = leafRef else {
@@ -295,6 +452,7 @@ enum MTLSIdentityVault {
         }
         let rebuilt = buildSummary(from: leaf, installedAt: Date())
         saveSummary(rebuilt)
+        cache.setSummary(rebuilt)
         return rebuilt
     }
 
@@ -334,6 +492,7 @@ enum MTLSIdentityVault {
                 allOK = false
             }
         }
+        cache.setIdentity(nil, summary: nil, updateSummary: true, bumpGeneration: true)
         return allOK
     }
 
@@ -674,6 +833,9 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         self.session = URLSession(configuration: sessionConfig, delegate: self, delegateQueue: nil)
     }
 
+    /// Cross-device Ultron state document (`GET` to read, `PUT` with a non-empty JSON body to write).
+    static let cloudSyncStatePath = "/api/ultron-sync/state"
+
     static func allowedMethod(for path: String, body: String = "", bearer: String = "") -> String? {
         switch path {
         case "/auth/native/token", "/auth/native/refresh", "/api/auth/ws-ticket":
@@ -684,6 +846,9 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         case "/api/ultron-trash":
             guard !bearer.isEmpty, body.isEmpty else { return nil }
             return "GET"
+        case cloudSyncStatePath:
+            guard !bearer.isEmpty else { return nil }
+            return body.isEmpty ? "GET" : "PUT"
         default:
             guard !bearer.isEmpty, body.isEmpty else { return nil }
             let range = NSRange(path.startIndex..<path.endIndex, in: path)
@@ -704,10 +869,40 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         return MTLSIdentityVault.sha256Hex(for: der) == expectedLowerHex
     }
 
+    /// Strict whitelist for an explicit HTTP method override.
+    /// `/api/ultron-sync/state` accepts `GET` (empty body) and `PUT` (non-empty body), both requiring a bearer.
+    /// Every other path only accepts the single method returned by `allowedMethod(for:body:bearer:)`.
+    static func isAllowed(method rawMethod: String, path: String, body: String = "", bearer: String = "") -> Bool {
+        let method = rawMethod.uppercased()
+        if path == cloudSyncStatePath {
+            guard !bearer.isEmpty else { return false }
+            switch method {
+            case "GET": return body.isEmpty
+            case "PUT": return !body.isEmpty
+            default: return false
+            }
+        }
+        return allowedMethod(for: path, body: body, bearer: bearer) == method
+    }
+
     func call(_ path: String, body: String = "", bearer: String = "") async throws -> Data {
         guard let method = Self.allowedMethod(for: path, body: body, bearer: bearer) else {
             throw GateError.unavailable
         }
+        return try await perform(method: method, path: path, body: body, bearer: bearer)
+    }
+
+    /// Same transport guarantees as `call` (full mTLS, zero redirects, 401 -> `GateError.denied`,
+    /// 200 + valid JSON <= 4 MB) with an explicit, whitelisted HTTP method.
+    /// A `409` on `PUT /api/ultron-sync/state` throws `CloudSyncTransportError.conflict` carrying the server's current state.
+    func callMethod(_ method: String, path: String, body: String = "", bearer: String = "") async throws -> Data {
+        guard Self.isAllowed(method: method, path: path, body: body, bearer: bearer) else {
+            throw GateError.unavailable
+        }
+        return try await perform(method: method.uppercased(), path: path, body: body, bearer: bearer)
+    }
+
+    private func perform(method: String, path: String, body: String, bearer: String) async throws -> Data {
         guard let url = URL(string: baseURL.absoluteString + path) else {
             throw GateError.unavailable
         }
@@ -718,7 +913,7 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         if !bearer.isEmpty {
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         }
-        if method == "POST" {
+        if method == "POST" || method == "PUT" {
             request.httpBody = Data(body.utf8)
         }
         let data: Data
@@ -733,6 +928,10 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         }
         if http.statusCode == 401 {
             throw GateError.denied
+        }
+        if http.statusCode == 409, method == "PUT", path == Self.cloudSyncStatePath {
+            let valid = data.count <= Self.maxBytes && (try? JSONSerialization.jsonObject(with: data)) != nil
+            throw CloudSyncTransportError.conflict(valid ? data : Data())
         }
         guard http.statusCode == 200,
               data.count <= Self.maxBytes,
@@ -949,6 +1148,12 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         }
         socket?.markDead()
     }
+}
+
+/// Transport-level outcome for optimistic-concurrency writes to `/api/ultron-sync/state`.
+enum CloudSyncTransportError: Error, Equatable {
+    /// Server rejected the write because its revision moved on; carries the server's current state JSON (may be empty).
+    case conflict(Data)
 }
 
 enum ChatSocket {

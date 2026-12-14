@@ -167,14 +167,62 @@ final class MemoryStore: ObservableObject {
     @Published var defaultTone: CommunicationTone {
         didSet {
             guard !isSuppressingPersistence, defaultTone != oldValue else { return }
-            guard !inMemory else { return }
-            defaults.set(defaultTone.rawValue, forKey: Self.defaultToneStorageKey)
+            if !inMemory {
+                defaults.set(defaultTone.rawValue, forKey: Self.defaultToneStorageKey)
+            }
+            if !isApplyingCloud {
+                onDidMutate?()
+            }
         }
     }
 
     let inMemory: Bool
     private let defaults: UserDefaults
     private var isSuppressingPersistence = false
+
+    /// Fired after every user-driven memory/rule or default-tone mutation (never for cloud applies).
+    var onDidMutate: (() -> Void)?
+    private var isApplyingCloud = false
+
+    // MARK: - Cloud Sync Hooks
+
+    /// Snapshot of all memory entries and rules for cross-device sync.
+    func exportEntries() -> [MemoryEntry] {
+        entries
+    }
+
+    /// Replaces local entries and default tone with an authoritative cloud snapshot without triggering `onDidMutate`.
+    func applyCloudState(entries incoming: [MemoryEntry], defaultTone incomingTone: CommunicationTone) {
+        var seen = Set<UUID>()
+        let cleaned: [MemoryEntry] = incoming.compactMap { item in
+            guard seen.insert(item.id).inserted else { return nil }
+            let text = Self.sanitize(item.text)
+            guard !text.isEmpty else { return nil }
+            return MemoryEntry(
+                id: item.id,
+                category: item.category,
+                text: text,
+                enabled: item.enabled,
+                updatedAt: item.updatedAt,
+                provenance: Self.sanitizeProvenance(item.provenance)
+            )
+        }
+        isApplyingCloud = true
+        defer { isApplyingCloud = false }
+        if cleaned != entries {
+            entries = cleaned
+            persistIfNeeded()
+        }
+        if incomingTone != defaultTone {
+            defaultTone = incomingTone
+        }
+    }
+
+    private func didMutate() {
+        persistIfNeeded()
+        guard !isApplyingCloud else { return }
+        onDidMutate?()
+    }
 
     init(inMemory: Bool = false, defaults: UserDefaults = .standard) {
         self.inMemory = inMemory
@@ -246,7 +294,7 @@ final class MemoryStore: ObservableObject {
                 next[existingIndex].enabled = true
                 next[existingIndex].updatedAt = Date()
                 entries = next
-                persistIfNeeded()
+                didMutate()
             }
             return entries[existingIndex]
         }
@@ -272,7 +320,7 @@ final class MemoryStore: ObservableObject {
         var next = entries
         next.insert(entry, at: 0)
         entries = next
-        persistIfNeeded()
+        didMutate()
         return entry
     }
 
@@ -315,7 +363,7 @@ final class MemoryStore: ObservableObject {
             provenance: Self.sanitizeProvenance(entry.provenance)
         )
         entries = next
-        persistIfNeeded()
+        didMutate()
     }
 
     func toggle(id: UUID) {
@@ -324,13 +372,13 @@ final class MemoryStore: ObservableObject {
         next[index].enabled.toggle()
         next[index].updatedAt = Date()
         entries = next
-        persistIfNeeded()
+        didMutate()
     }
 
     func remove(id: UUID) {
         guard entries.contains(where: { $0.id == id }) else { return }
         entries = entries.filter { $0.id != id }
-        persistIfNeeded()
+        didMutate()
     }
 
     /// Assembles enabled preferences and rules into a clear, transparent Chinese context block.
@@ -479,10 +527,46 @@ final class MemoryStore: ObservableObject {
 
     // MARK: - Persistence
 
+    private final class DateCodec: @unchecked Sendable {
+        static let shared = DateCodec()
+        private let lock = NSLock()
+        private let fractional: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter
+        }()
+        private let plain: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime]
+            return formatter
+        }()
+
+        func string(from date: Date) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return fractional.string(from: date)
+        }
+
+        func date(from raw: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            return fractional.date(from: raw) ?? plain.date(from: raw)
+        }
+    }
+
     private func load() {
         guard let data = defaults.data(forKey: Self.storageKey) else { return }
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { dec in
+            let container = try dec.singleValueContainer()
+            if let raw = try? container.decode(String.self), let date = DateCodec.shared.date(from: raw) {
+                return date
+            }
+            if let seconds = try? container.decode(Double.self) {
+                return Date(timeIntervalSince1970: seconds)
+            }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported memory date")
+        }
         if let decoded = try? decoder.decode([MemoryEntry].self, from: data) {
             entries = decoded.filter { !$0.trimmedText.isEmpty }
         }
@@ -491,7 +575,10 @@ final class MemoryStore: ObservableObject {
     private func persistIfNeeded() {
         guard !inMemory else { return }
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .custom { date, enc in
+            var container = enc.singleValueContainer()
+            try container.encode(DateCodec.shared.string(from: date))
+        }
         if let encoded = try? encoder.encode(entries) {
             defaults.set(encoded, forKey: Self.storageKey)
         }

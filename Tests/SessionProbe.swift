@@ -9,6 +9,7 @@ final class Fixture {
     var isAlive=true
     var closes=0
     var failListOnce=false
+    var onFailListOnce:(()->Void)?=nil
     var failAttachOnce=false
     var runningOnResume=false
     var opens=0
@@ -39,7 +40,7 @@ final class Fixture {
         var result:Object=[:]
         switch method {
         case "session.list":
-            if failListOnce {failListOnce=false;throw GateError.unavailable}
+            if failListOnce {failListOnce=false;onFailListOnce?();onFailListOnce=nil;throw GateError.unavailable}
             if broken {throw GateError.unavailable}
             if canonical && params["scope"] as? String=="live" {
                 precondition(params["picker"] as? Bool==true && params["limit"] as? Int==100)
@@ -1039,5 +1040,890 @@ final class Fixture {
         mtlsGW.reloadTransport()
         precondition(mtlsGW.lastDiagnosticNote?.contains("transport.direct_mtls") == true)
         print("PASS HTTPS+mTLS config/legacy decode, requireClientCertificate true/false, effectiveAuthRoot, path allowlist, X.509 expiry parse, and fail-closed isolation")
+
+        try await cloudSyncProbes()
+        try perfProbes()
+    }
+
+    // MARK: - 2.0.0 Cloud Sync Probes
+
+    @MainActor static func cloudSyncProbes() async throws {
+        let syncPath = DirectMTLSChannel.cloudSyncStatePath
+        precondition(syncPath == "/api/ultron-sync/state")
+
+        // 10a. Whitelist: GET (empty body) / PUT (non-empty body), bearer mandatory, nothing else.
+        precondition(DirectMTLSChannel.allowedMethod(for: syncPath, body: "", bearer: "tok") == "GET")
+        precondition(DirectMTLSChannel.allowedMethod(for: syncPath, body: "{}", bearer: "tok") == "PUT")
+        precondition(DirectMTLSChannel.allowedMethod(for: syncPath, body: "", bearer: "") == nil)
+        precondition(DirectMTLSChannel.allowedMethod(for: syncPath, body: "{}", bearer: "") == nil)
+        precondition(DirectMTLSChannel.isAllowed(method: "GET", path: syncPath, body: "", bearer: "tok"))
+        precondition(DirectMTLSChannel.isAllowed(method: "put", path: syncPath, body: "{}", bearer: "tok"))
+        for blocked in [
+            ("GET", syncPath, "{}", "tok"),
+            ("PUT", syncPath, "", "tok"),
+            ("PUT", syncPath, "{}", ""),
+            ("GET", syncPath, "", ""),
+            ("POST", syncPath, "{}", "tok"),
+            ("DELETE", syncPath, "", "tok"),
+            ("PATCH", syncPath, "{}", "tok"),
+            ("GET", syncPath + "?all=1", "", "tok"),
+            ("GET", "/api/ultron-sync", "", "tok"),
+            ("PUT", "/api/ultron-sync/state/../x", "{}", "tok"),
+            ("PUT", "/api/ultron-trash", "{}", "tok"),
+            ("PUT", "/api/status", "{}", "tok"),
+            ("GET", "/auth/native/token", "", "")
+        ] {
+            precondition(
+                !DirectMTLSChannel.isAllowed(method: blocked.0, path: blocked.1, body: blocked.2, bearer: blocked.3),
+                "should block \(blocked.0) \(blocked.1)"
+            )
+        }
+        precondition(DirectMTLSChannel.allowedMethod(for: syncPath + "?all=1", body: "", bearer: "tok") == nil)
+        precondition(DirectMTLSChannel.isAllowed(method: "POST", path: "/auth/native/token", body: "{}", bearer: ""))
+        precondition(DirectMTLSChannel.isAllowed(method: "GET", path: "/api/ultron-trash", body: "", bearer: "tok"))
+        print("PASS /api/ultron-sync/state GET/PUT whitelist, bearer required, method override strict")
+
+        // 10b. Gateway fetch/push: one silent 401 refresh, empty body rejected, 409 surfaced as conflict.
+        let authGW = Gateway()
+        authGW.fixtureCredentials = Credentials(
+            access_token: "tok-old", refresh_token: "ref-1", provider: "self-hosted",
+            expires_at: Date().timeIntervalSince1970 + 3600
+        )
+        var syncCalls: [String] = []
+        var refreshCalls = 0
+        authGW.fixtureHTTP = { path, body, bearer, _ in
+            if path == "/auth/native/refresh" {
+                refreshCalls += 1
+                return Data(#"{"access_token":"tok-new","refresh_token":"ref-2","provider":"self-hosted","expires_at":9999999999}"#.utf8)
+            }
+            precondition(path == syncPath)
+            syncCalls.append((body.isEmpty ? "GET " : "PUT ") + bearer)
+            if bearer == "tok-old" { throw GateError.denied }
+            if !body.isEmpty { throw CloudSyncTransportError.conflict(Data(#"{"revision":9}"#.utf8)) }
+            return Data(#"{"revision":4,"tasks":[]}"#.utf8)
+        }
+        let fetched = try await authGW.fetchCloudState()
+        let fetchedPayload = try CloudSyncPayload.decode(from: fetched)
+        precondition(fetchedPayload.revision == 4)
+        precondition(syncCalls == ["GET tok-old", "GET tok-new"] && refreshCalls == 1)
+        precondition(authGW.lastDiagnosticNote?.contains("sync.pull.ok") == true)
+        do {
+            _ = try await authGW.pushCloudState("")
+            fatalError("expected empty PUT body to be rejected")
+        } catch GateError.invalid {}
+        do {
+            _ = try await authGW.pushCloudState("{}")
+            fatalError("expected 409 conflict")
+        } catch CloudSyncTransportError.conflict(let current) {
+            precondition(CloudSyncPayload.acknowledgement(from: current)?.revision == 9)
+        }
+        precondition(refreshCalls == 1)
+        let deniedGW = Gateway()
+        deniedGW.fixtureCredentials = Credentials(
+            access_token: "tok-x", refresh_token: "", provider: "self-hosted",
+            expires_at: Date().timeIntervalSince1970 + 3600
+        )
+        deniedGW.fixtureHTTP = { _, _, _, _ in throw GateError.denied }
+        do {
+            _ = try await deniedGW.fetchCloudState()
+            fatalError("expected denied without refresh token")
+        } catch GateError.denied {}
+        print("PASS fetchCloudState/pushCloudState single-flight 401 refresh, empty-body guard, 409 conflict passthrough")
+
+        // 10c. CloudSyncPayload codec: round trip, tolerant decode, envelope, ack, lossy arrays.
+        let stamp = Date(timeIntervalSince1970: 1_800_000_000.123)
+        let payload = CloudSyncPayload(
+            revision: 7,
+            updatedAt: CloudSyncPayload.isoString(from: stamp),
+            channels: [ChannelProfile(id: "s1", name: "旅行", icon: "airplane", tint: .slate, isPrimary: false, updatedAt: stamp, defaultTone: .concise, channelRules: ["先给结论"])],
+            tasks: [UltronTask(title: "订机票", status: .awaitingReview, channelID: "s1", createdAt: stamp, updatedAt: stamp, isStarred: true)],
+            memories: [MemoryEntry(category: .life, text: "咖啡偏爱浅烘", updatedAt: stamp, provenance: MemoryProvenance(channelName: "旅行", snippet: "浅烘"))],
+            defaultTone: .companion,
+            quietHours: SleepSchedule(bedtimeMinutes: 23 * 60, wakeMinutes: 7 * 60, gentleReminderEnabled: true)
+        )
+        let encoded = try payload.encodedJSONString()
+        let decoded = try CloudSyncPayload.decode(from: Data(encoded.utf8))
+        precondition(decoded == payload, "CloudSyncPayload round trip must be lossless")
+        precondition(decoded.hasSameContent(as: payload) && !decoded.isEmpty)
+        let empty = try CloudSyncPayload.decode(from: Data(#"{"revision":0}"#.utf8))
+        precondition(empty.revision == 0 && empty.isEmpty && empty.defaultTone == .warm && empty.quietHours == SleepSchedule())
+        let enveloped = try CloudSyncPayload.decode(from: Data(("{\"revision\":12,\"state\":" + encoded + "}").utf8))
+        precondition(enveloped.revision == 12 && enveloped.tasks.first?.title == "订机票")
+        let lossy = try CloudSyncPayload.decode(from: Data(#"{"revision":3,"tasks":[{"bogus":1},5,"x",{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","title":"有效","status":"active","createdAt":"2027-01-01T00:00:00Z","updatedAt":"2027-01-01T00:00:00Z","isStarred":false}],"defaultTone":"unknown","extra":{"a":1}}"#.utf8))
+        precondition(lossy.revision == 3 && lossy.tasks.count == 1 && lossy.tasks[0].title == "有效" && lossy.defaultTone == .warm)
+        precondition(CloudSyncPayload.acknowledgement(from: Data(#"{"revision":5,"updatedAt":"x"}"#.utf8))?.revision == 5)
+        precondition(CloudSyncPayload.acknowledgement(from: Data(#"{"ok":true}"#.utf8)) == nil)
+        precondition((try? CloudSyncPayload.decode(from: Data("[]".utf8))) == nil)
+        print("PASS CloudSyncPayload encode/decode round trip, tolerant + lossy decode, envelope and ack parsing")
+
+        // 10d. Three-way merge: newest edit wins, one-sided deletions stick, unknown base never drops data.
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let keep = UltronTask(title: "保留", createdAt: t0, updatedAt: t0)
+        let deletedLocally = UltronTask(title: "本机已删", createdAt: t0, updatedAt: t0)
+        var edited = UltronTask(title: "两端编辑", createdAt: t0, updatedAt: t0)
+        let base = CloudSyncPayload(revision: 1, tasks: [keep, deletedLocally, edited])
+        var localEdited = edited
+        localEdited.title = "本机旧编辑"
+        localEdited.updatedAt = t0.addingTimeInterval(10)
+        edited.title = "远端新编辑"
+        edited.updatedAt = t0.addingTimeInterval(20)
+        let addedRemotely = UltronTask(title: "远端新增", createdAt: t0.addingTimeInterval(30), updatedAt: t0.addingTimeInterval(30))
+        let local = CloudSyncPayload(revision: 1, tasks: [keep, localEdited], defaultTone: .concise)
+        let remote = CloudSyncPayload(revision: 2, tasks: [keep, deletedLocally, edited, addedRemotely])
+        let merged = CloudSyncPayload.merge(base: base, local: local, remote: remote)
+        precondition(merged.revision == 2)
+        precondition(Set(merged.tasks.map(\.title)) == ["保留", "远端新编辑", "远端新增"], "merge: \(merged.tasks.map(\.title))")
+        precondition(merged.defaultTone == .concise)
+        let union = CloudSyncPayload.merge(base: nil, local: local, remote: remote)
+        precondition(union.tasks.count == 4)
+        print("PASS three-way merge: newest edit wins, one-sided deletion sticks, base-less union keeps data")
+
+        // 10e. CloudSyncEngine end to end across two devices sharing a fake VPS (seed, apply, conflict merge, deletion, offline).
+        let server = FakeSyncServer()
+        func device() -> (Gateway, ChannelStore, TaskStore, MemoryStore, LifeRhythmStore, CloudSyncEngine) {
+            let gw = Gateway()
+            gw.fixtureCredentials = Credentials(
+                access_token: "tok-sync", refresh_token: "ref-sync", provider: "self-hosted",
+                expires_at: Date().timeIntervalSince1970 + 3600
+            )
+            gw.fixtureHTTP = { path, body, bearer, _ in try server.handle(path: path, body: body, bearer: bearer) }
+            let engine = CloudSyncEngine(inMemory: true)
+            engine.debounceInterval = .milliseconds(5)
+            return (gw, ChannelStore(inMemory: true), TaskStore(inMemory: true), MemoryStore(inMemory: true), LifeRhythmStore(inMemory: true), engine)
+        }
+        let (gwA, chA, tkA, memA, rhA, engA) = device()
+        let (gwB, chB, tkB, memB, rhB, engB) = device()
+        engA.attach(gateway: gwA, channels: chA, tasks: tkA, memory: memA, rhythm: rhA)
+        engB.attach(gateway: gwB, channels: chB, tasks: tkB, memory: memB, rhythm: rhB)
+        precondition(engA.status == .idle && engA.statusSummary == "尚未同步")
+
+        // Seed: VPS empty (revision 0), device A has data -> pull pushes it up.
+        chA.ensurePrimaryChannel(binding: "s-main")
+        chA.upsert(ChannelProfile(id: "s-travel", name: "东京出行", icon: "airplane", tint: .slate))
+        tkA.addTask(title: "买咖啡豆")
+        memA.add(category: .life, text: "咖啡偏爱浅烘水洗")
+        memA.defaultTone = .concise
+        rhA.schedule = SleepSchedule(bedtimeMinutes: 23 * 60 + 45, wakeMinutes: 7 * 60)
+        precondition(engA.hasPendingChanges)
+        await engA.pull(gateway: gwA, channels: chA, tasks: tkA, memory: memA, rhythm: rhA)
+        precondition(server.revision == 1 && engA.revision == 1 && !engA.hasPendingChanges)
+        precondition(engA.statusSummary == "已同步至 VPS")
+        if case .synced = engA.status {} else { fatalError("expected synced") }
+
+        // Device B (empty) pulls and silently applies everything, without echoing a push.
+        await engB.pull(gateway: gwB, channels: chB, tasks: tkB, memory: memB, rhythm: rhB)
+        precondition(engB.revision == 1 && !engB.hasPendingChanges && server.puts == 1)
+        precondition(chB.primaryProfile()?.id == "s-main" && chB.primaryProfile()?.name == "全部")
+        precondition(chB.profile(for: "s-travel")?.name == "东京出行")
+        precondition(tkB.tasks.map(\.title) == ["买咖啡豆"] && memB.entries.first?.text == "咖啡偏爱浅烘水洗")
+        precondition(memB.defaultTone == .concise && rhB.schedule.bedtimeMinutes == 23 * 60 + 45)
+
+        // B resolves the task (rev 2); A, still on rev 1, adds a task -> 409 -> 3-way merge -> rev 3.
+        guard let coffee = tkB.tasks.first?.id else { fatalError("missing task") }
+        tkB.markResolved(coffee)
+        await engB.flush(gateway: gwB, channels: chB, tasks: tkB, memory: memB, rhythm: rhB)
+        precondition(server.revision == 2 && engB.revision == 2)
+        tkA.addTask(title: "订机票")
+        await engA.flush(gateway: gwA, channels: chA, tasks: tkA, memory: memA, rhythm: rhA)
+        precondition(server.conflicts == 1 && server.revision == 3 && engA.revision == 3 && !engA.hasPendingChanges)
+        precondition(Set(tkA.tasks.map(\.title)) == ["买咖啡豆", "订机票"])
+        precondition(tkA.tasks.first(where: { $0.id == coffee })?.status == .resolved, "remote resolution must win the merge")
+
+        // B pulls rev 3, then A deletes a task and B converges on the deletion.
+        await engB.pull(gateway: gwB, channels: chB, tasks: tkB, memory: memB, rhythm: rhB)
+        precondition(engB.revision == 3 && Set(tkB.tasks.map(\.title)) == ["买咖啡豆", "订机票"])
+        guard let ticket = tkA.tasks.first(where: { $0.title == "订机票" })?.id else { fatalError("missing ticket") }
+        tkA.remove(ticket)
+        await engA.flush(gateway: gwA, channels: chA, tasks: tkA, memory: memA, rhythm: rhA)
+        await engB.pull(gateway: gwB, channels: chB, tasks: tkB, memory: memB, rhythm: rhB)
+        precondition(engB.revision == 4 && tkB.tasks.map(\.title) == ["买咖啡豆"])
+
+        // Offline: no throw, no UI, status .offline, change stays queued and drains on recovery.
+        server.offline = true
+        memB.add(category: .rule, text: "周末不要安排工作")
+        await engB.flush(gateway: gwB, channels: chB, tasks: tkB, memory: memB, rhythm: rhB)
+        precondition(engB.status == .offline && engB.statusSummary == "离线暂存" && engB.hasPendingChanges)
+        server.offline = false
+        await engB.pull(gateway: gwB, channels: chB, tasks: tkB, memory: memB, rhythm: rhB)
+        precondition(!engB.hasPendingChanges && server.revision == 5 && engB.revision == 5)
+        await engA.pull(gateway: gwA, channels: chA, tasks: tkA, memory: memA, rhythm: rhA)
+        precondition(memA.rules.map(\.text) == ["周末不要安排工作"] && engA.revision == 5)
+
+        // Debounced push (hooks only, no flush) lands after the debounce window.
+        tkA.addTask(title: "整理收据")
+        try await Task.sleep(for: .milliseconds(250))
+        precondition(server.revision == 6 && !engA.hasPendingChanges, "debounced push should have landed")
+
+        // First contact: a device upgrading with its own local data merges (union) instead of being overwritten.
+        let (gwC, chC, tkC, memC, rhC, engC) = device()
+        tkC.addTask(title: "本机独有任务")
+        await engC.pull(gateway: gwC, channels: chC, tasks: tkC, memory: memC, rhythm: rhC)
+        precondition(Set(tkC.tasks.map(\.title)) == ["买咖啡豆", "整理收据", "本机独有任务"], "first contact: \(tkC.tasks.map(\.title))")
+        precondition(memC.defaultTone == .concise && server.revision == 7 && engC.revision == 7 && !engC.hasPendingChanges)
+
+        // Placeholder cleanup keeps primary + customized channels only.
+        chA.upsert(ChannelProfile(id: "s-blank", name: "", icon: "sparkles"))
+        precondition(chA.clearAllNonCustomIfNeeded() == 1 && chA.profile(for: "s-blank") == nil && chA.primaryProfile() != nil)
+        print("PASS CloudSyncEngine seed, silent apply, 409 three-way merge, deletion convergence, offline queue, debounce, Duet primary channel")
+
+        try await codexRegressionProbes()
+    }
+
+    // MARK: - 2.0.0 Codex Final Audit Regression Probes
+
+    @MainActor static func codexRegressionProbes() async throws {
+        let syncPath = DirectMTLSChannel.cloudSyncStatePath
+
+        func makeIsolatedSuite() -> (String, UserDefaults) {
+            let name = "app.zhaoxi.ultron.codex.probe.\(UUID().uuidString)"
+            return (name, UserDefaults(suiteName: name)!)
+        }
+
+        func makeGateway(handler: @escaping (_ path: String, _ body: String, _ bearer: String, _ ticket: String) async throws -> Data) -> Gateway {
+            let gw = Gateway()
+            gw.fixtureCredentials = Credentials(
+                access_token: "tok-sync", refresh_token: "ref-sync", provider: "self-hosted",
+                expires_at: Date().timeIntervalSince1970 + 3600
+            )
+            gw.fixtureHTTP = handler
+            return gw
+        }
+
+        // 11a. P0 #1: Distinguish authoritative snapshots vs partial responses; partial 409 auto-GETs full doc; partial GET is rejected.
+        let snapEmptyRev0 = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":0}"#.utf8))
+        let snapRevOnly = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":9}"#.utf8))
+        let snapPartialTasks = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":4,"tasks":[]}"#.utf8))
+        let snapOkFalse = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"ok":false}"#.utf8))
+        let snapFull = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":9,"channels":[],"tasks":[],"memories":[]}"#.utf8))
+        let snapEnvelope = try CloudSyncPayload.decodeSnapshot(from: Data(#"{"revision":9,"state":{"channels":[],"tasks":[],"memories":[]}}"#.utf8))
+        precondition(snapEmptyRev0.isAuthoritative)
+        precondition(!snapRevOnly.isAuthoritative)
+        precondition(!snapPartialTasks.isAuthoritative)
+        precondition(!snapOkFalse.isAuthoritative)
+        precondition(snapFull.isAuthoritative)
+        precondition(snapEnvelope.isAuthoritative)
+        precondition((try? CloudSyncPayload.decodeAuthoritative(from: Data(#"{"revision":9}"#.utf8))) == nil)
+        precondition((try? CloudSyncPayload.decodeAuthoritative(from: Data(#"{"revision":4,"tasks":[]}"#.utf8))) == nil)
+        precondition((try? CloudSyncPayload.decodeAuthoritative(from: Data(#"{"ok":false}"#.utf8))) == nil)
+
+        do {
+            let srv = FakeSyncServer()
+            srv.partialConflictBody = true
+            let gw1 = makeGateway { path, body, bearer, _ in try srv.handle(path: path, body: body, bearer: bearer) }
+            let gw2 = makeGateway { path, body, bearer, _ in try srv.handle(path: path, body: body, bearer: bearer) }
+            let ch1 = ChannelStore(inMemory: true), tk1 = TaskStore(inMemory: true), mem1 = MemoryStore(inMemory: true), rh1 = LifeRhythmStore(inMemory: true)
+            let ch2 = ChannelStore(inMemory: true), tk2 = TaskStore(inMemory: true), mem2 = MemoryStore(inMemory: true), rh2 = LifeRhythmStore(inMemory: true)
+            let eng1 = CloudSyncEngine(inMemory: true), eng2 = CloudSyncEngine(inMemory: true)
+            eng1.attach(gateway: gw1, channels: ch1, tasks: tk1, memory: mem1, rhythm: rh1)
+            eng2.attach(gateway: gw2, channels: ch2, tasks: tk2, memory: mem2, rhythm: rh2)
+
+            tk1.addTask(title: "保留任务")
+            tk1.addTask(title: "A原有任务")
+            await eng1.pull(gateway: gw1, channels: ch1, tasks: tk1, memory: mem1, rhythm: rh1)
+            await eng2.pull(gateway: gw2, channels: ch2, tasks: tk2, memory: mem2, rhythm: rh2)
+            precondition(srv.revision == 1 && tk2.tasks.count == 2)
+
+            // Device 2 advances server to rev 2.
+            tk2.addTask(title: "B新任务")
+            await eng2.flush(gateway: gw2, channels: ch2, tasks: tk2, memory: mem2, rhythm: rh2)
+            precondition(srv.revision == 2)
+
+            // Device 1 (still on rev 1) pushes -> receives partial 409 `{"revision":2}` -> must auto-GET full doc & preserve all tasks!
+            let getsBefore = srv.gets
+            tk1.addTask(title: "A新任务")
+            await eng1.flush(gateway: gw1, channels: ch1, tasks: tk1, memory: mem1, rhythm: rh1)
+            precondition(srv.conflicts == 1 && srv.gets == getsBefore + 1, "partial 409 must trigger full GET")
+            precondition(srv.revision == 3 && eng1.revision == 3 && !eng1.hasPendingChanges)
+            precondition(Set(tk1.tasks.map(\.title)) == ["保留任务", "A原有任务", "B新任务", "A新任务"])
+
+            // Partial GET response `{"revision":9}` must be rejected cleanly without wiping local stores.
+            let badGetGW = makeGateway { path, body, _, _ in
+                precondition(path == syncPath && body.isEmpty)
+                return Data(#"{"revision":9}"#.utf8)
+            }
+            await eng1.pull(gateway: badGetGW, channels: ch1, tasks: tk1, memory: mem1, rhythm: rh1)
+            precondition(eng1.status == .offline && eng1.revision == 3 && tk1.tasks.count == 4)
+        }
+        print("PASS P0 #1 partial 409 auto-GET recovery & partial GET rejection")
+
+        // 11b. P0 #2: Failed first-contact migration merge & empty-server reseeding persist dirty flag before PUT.
+        do {
+            let (suiteName, suite) = makeIsolatedSuite()
+            defer { suite.removePersistentDomain(forName: suiteName) }
+
+            let srv = FakeSyncServer()
+            // Another device already seeded the VPS with rev 1.
+            let gwRemote = makeGateway { path, body, bearer, _ in try srv.handle(path: path, body: body, bearer: bearer) }
+            let chR = ChannelStore(inMemory: true), tkR = TaskStore(inMemory: true), memR = MemoryStore(inMemory: true), rhR = LifeRhythmStore(inMemory: true)
+            let engR = CloudSyncEngine(inMemory: true)
+            engR.attach(gateway: gwRemote, channels: chR, tasks: tkR, memory: memR, rhythm: rhR)
+            tkR.addTask(title: "云端已有任务")
+            await engR.pull(gateway: gwRemote, channels: chR, tasks: tkR, memory: memR, rhythm: rhR)
+            precondition(srv.revision == 1)
+
+            // Upgrading device already has local data stored before CloudSync existed (hasPendingChanges == false, base == nil).
+            let chUp = ChannelStore(inMemory: false, defaults: suite)
+            let tkUp = TaskStore(inMemory: false, defaults: suite)
+            let memUp = MemoryStore(inMemory: false, defaults: suite)
+            let rhUp = LifeRhythmStore(inMemory: false, defaults: suite)
+            tkUp.addTask(title: "本机既有任务")
+            let engUp = CloudSyncEngine(inMemory: false, defaults: suite)
+            precondition(!engUp.hasPendingChanges && engUp.revision == 0)
+
+            // First-contact pull gets rev 1, merges locally, but PUT fails!
+            srv.failNextPut = true
+            let gwUp = makeGateway { path, body, bearer, _ in try srv.handle(path: path, body: body, bearer: bearer) }
+            await engUp.pull(gateway: gwUp, channels: chUp, tasks: tkUp, memory: memUp, rhythm: rhUp)
+            precondition(engUp.status == .offline && engUp.hasPendingChanges && engUp.revision == 0)
+            precondition(Set(tkUp.tasks.map(\.title)) == ["本机既有任务", "云端已有任务"])
+
+            // Remote device advances server to rev 2 before upgrading device relaunches.
+            tkR.addTask(title: "远端并发新增")
+            await engR.flush(gateway: gwRemote, channels: chR, tasks: tkR, memory: memR, rhythm: rhR)
+            precondition(srv.revision == 2)
+
+            // Simulate relaunch: fresh engine & stores reading from same UserDefaults suite.
+            let chRe = ChannelStore(inMemory: false, defaults: suite)
+            let tkRe = TaskStore(inMemory: false, defaults: suite)
+            let memRe = MemoryStore(inMemory: false, defaults: suite)
+            let rhRe = LifeRhythmStore(inMemory: false, defaults: suite)
+            let engRe = CloudSyncEngine(inMemory: false, defaults: suite)
+            precondition(engRe.hasPendingChanges, "dirty flag must survive failed first-contact upload across relaunch")
+            await engRe.pull(gateway: gwUp, channels: chRe, tasks: tkRe, memory: memRe, rhythm: rhRe)
+            precondition(!engRe.hasPendingChanges && engRe.revision == 3 && srv.revision == 3)
+            precondition(Set(tkRe.tasks.map(\.title)) == ["本机既有任务", "云端已有任务", "远端并发新增"])
+
+            // Empty-server reseeding PUT failure also persists dirty flag.
+            let emptySrv = FakeSyncServer()
+            emptySrv.failNextPut = true
+            let gwSeed = makeGateway { path, body, bearer, _ in try emptySrv.handle(path: path, body: body, bearer: bearer) }
+            let tkSeed = TaskStore(inMemory: true)
+            tkSeed.addTask(title: "空仓补种任务")
+            let engSeed = CloudSyncEngine(inMemory: true)
+            precondition(!engSeed.hasPendingChanges)
+            await engSeed.pull(gateway: gwSeed, channels: ChannelStore(inMemory: true), tasks: tkSeed, memory: MemoryStore(inMemory: true), rhythm: LifeRhythmStore(inMemory: true))
+            precondition(engSeed.status == .offline && engSeed.hasPendingChanges && emptySrv.revision == 0)
+            await engSeed.flush(gateway: gwSeed, channels: ChannelStore(inMemory: true), tasks: tkSeed, memory: MemoryStore(inMemory: true), rhythm: LifeRhythmStore(inMemory: true))
+            precondition(!engSeed.hasPendingChanges && engSeed.revision == 1 && emptySrv.revision == 1)
+        }
+        print("PASS P0 #2 failed first-contact merge & empty-server reseeding retain dirty flag")
+
+        // 11c. P0 #3: Namespace isolation & post-logout protection prevent cross-account data leaks.
+        do {
+            let (suiteName, suite) = makeIsolatedSuite()
+            defer { suite.removePersistentDomain(forName: suiteName) }
+
+            let srvA = FakeSyncServer()
+            let srvB = FakeSyncServer()
+            let srvC = FakeSyncServer()
+            let gwA = makeGateway { path, body, bearer, _ in try srvA.handle(path: path, body: body, bearer: bearer) }
+            let gwB = makeGateway { path, body, bearer, _ in try srvB.handle(path: path, body: body, bearer: bearer) }
+            let gwC = makeGateway { path, body, bearer, _ in try srvC.handle(path: path, body: body, bearer: bearer) }
+
+            // Seed Server C with Account C's existing data.
+            let tkSeedC = TaskStore(inMemory: true)
+            tkSeedC.addTask(title: "C云端专属任务")
+            let engSeedC = CloudSyncEngine(inMemory: true)
+            await engSeedC.pull(gateway: gwC, channels: ChannelStore(inMemory: true), tasks: tkSeedC, memory: MemoryStore(inMemory: true), rhythm: LifeRhythmStore(inMemory: true))
+            precondition(srvC.revision == 1 && srvC.puts == 1)
+
+            // Shared device stores & persisted engine.
+            let ch = ChannelStore(inMemory: false, defaults: suite)
+            let tk = TaskStore(inMemory: false, defaults: suite)
+            let mem = MemoryStore(inMemory: false, defaults: suite)
+            let rh = LifeRhythmStore(inMemory: false, defaults: suite)
+            let eng = CloudSyncEngine(inMemory: false, defaults: suite)
+            eng.attach(gateway: gwA, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+
+            // Account A syncs private data.
+            eng.configureNamespace("https://account-a.example.com")
+            precondition(!eng.isProtectingForeignLocalData && eng.activeNamespace == "account-a.example.com")
+            tk.addTask(title: "A私密任务")
+            mem.add(category: .life, text: "A私密记忆")
+            await eng.pull(gateway: gwA, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(srvA.revision == 1 && eng.revision == 1 && !eng.hasPendingChanges)
+
+            // Switch to Account B (empty VPS): must enter protection mode and NEVER upload Account A's data.
+            eng.configureNamespace("https://account-b.example.com")
+            precondition(eng.isProtectingForeignLocalData && eng.revision == 0 && !eng.hasPendingChanges)
+            await eng.pull(gateway: gwB, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(srvB.puts == 0 && srvB.revision == 0, "empty new account must never receive old account data")
+            precondition(!eng.isProtectingForeignLocalData && tk.tasks.isEmpty && mem.entries.isEmpty)
+
+            // User actively edits under Account B -> only Account B's edit uploads.
+            eng.attach(gateway: gwB, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            tk.addTask(title: "B主动新建任务")
+            await eng.flush(gateway: gwB, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(srvB.puts == 1 && srvB.revision == 1 && tk.tasks.map(\.title) == ["B主动新建任务"])
+
+            // Switch to populated Account C -> cloud wins cleanly without union-merging Account B's task.
+            eng.configureNamespace("https://account-c.example.com")
+            precondition(eng.isProtectingForeignLocalData)
+            await eng.pull(gateway: gwC, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(srvC.puts == 1 && eng.revision == 1 && tk.tasks.map(\.title) == ["C云端专属任务"])
+
+            // Logout reset() + re-login to an empty account on the SAME host must also stay protected.
+            eng.reset()
+            precondition(eng.isProtectingForeignLocalData && eng.activeNamespace == nil)
+            let srvSameHostEmpty = FakeSyncServer()
+            let gwSameEmpty = makeGateway { path, body, bearer, _ in try srvSameHostEmpty.handle(path: path, body: body, bearer: bearer) }
+            eng.configureNamespace("https://account-c.example.com")
+            precondition(eng.isProtectingForeignLocalData)
+            await eng.pull(gateway: gwSameEmpty, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(srvSameHostEmpty.puts == 0 && srvSameHostEmpty.revision == 0 && tk.tasks.isEmpty)
+
+            // Empty namespace falls back to configured MTLS endpoint host.
+            let mtlsSuiteName = "app.zhaoxi.ultron.ns.mtls.\(UUID().uuidString)"
+            let mtlsSuite = UserDefaults(suiteName: mtlsSuiteName)!
+            MTLSConfigStore.defaults = mtlsSuite
+            defer {
+                MTLSConfigStore.defaults = .standard
+                mtlsSuite.removePersistentDomain(forName: mtlsSuiteName)
+            }
+            MTLSConfigStore.save(MTLSConfiguration(endpoint: "https://fallback-vps.example.com:8443", serverCertSHA256Pin: "", requireClientCertificate: false))
+            precondition(CloudSyncEngine.normalizedNamespace("") == "fallback-vps.example.com:8443")
+        }
+        print("PASS P0 #3 namespace isolation, cross-account protection, post-logout guard & empty-namespace host fallback")
+
+        // 11d. P0 #5: Server revision rollback (backup restore) does conservative union merge instead of overwriting cloud.
+        do {
+            let srv = FakeSyncServer()
+            let gw = makeGateway { path, body, bearer, _ in try srv.handle(path: path, body: body, bearer: bearer) }
+            let ch = ChannelStore(inMemory: true), tk = TaskStore(inMemory: true), mem = MemoryStore(inMemory: true), rh = LifeRhythmStore(inMemory: true)
+            let eng = CloudSyncEngine(inMemory: true)
+            eng.attach(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+
+            let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+            tk.addTask(title: "原始任务")
+            await eng.pull(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh) // rev 1
+            tk.addTask(title: "本地较新任务")
+            await eng.flush(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh) // rev 2
+            tk.addTask(title: "本地最新任务")
+            await eng.flush(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh) // rev 3
+            precondition(eng.revision == 3 && srv.revision == 3)
+
+            // Simulate VPS restored from an earlier Drive backup at rev 2 containing a restored-only task.
+            let backupPayload = CloudSyncPayload(
+                revision: 2,
+                updatedAt: CloudSyncPayload.isoString(from: t0),
+                channels: ch.exportProfiles(),
+                tasks: [
+                    tk.tasks.first(where: { $0.title == "原始任务" })!,
+                    UltronTask(title: "备份恢复出的任务", createdAt: t0, updatedAt: t0)
+                ],
+                memories: [],
+                defaultTone: .warm,
+                quietHours: rh.schedule
+            )
+            let backupDict = try JSONSerialization.jsonObject(with: backupPayload.encodedData()) as! [String: Any]
+            srv.revision = 2
+            srv.document = backupDict
+
+            await eng.pull(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(eng.revision == 3 && srv.revision == 3 && !eng.hasPendingChanges)
+            precondition(Set(tk.tasks.map(\.title)) == ["原始任务", "本地较新任务", "本地最新任务", "备份恢复出的任务"])
+        }
+        print("PASS P0 #5 server revision rollback conservative union merge")
+
+        // 11e. P1 #6: Relaunch date precision alignment (legacy whole-second .iso8601 + new fractional ISO) never resurrects deleted items.
+        do {
+            let (suiteName, suite) = makeIsolatedSuite()
+            defer { suite.removePersistentDomain(forName: suiteName) }
+
+            let srv = FakeSyncServer()
+            let gwA = makeGateway { path, body, bearer, _ in try srv.handle(path: path, body: body, bearer: bearer) }
+            let gwB = makeGateway { path, body, bearer, _ in try srv.handle(path: path, body: body, bearer: bearer) }
+
+            let chA = ChannelStore(inMemory: false, defaults: suite)
+            let tkA = TaskStore(inMemory: false, defaults: suite)
+            let memA = MemoryStore(inMemory: false, defaults: suite)
+            let rhA = LifeRhythmStore(inMemory: false, defaults: suite)
+            let engA = CloudSyncEngine(inMemory: false, defaults: suite)
+
+            // Seed task & memory with explicit sub-second timestamps (.456s).
+            let subsec = Date(timeIntervalSince1970: 1_800_000_123.456)
+            let taskID = UUID()
+            let memID = UUID()
+            tkA.applyCloudTasks([UltronTask(id: taskID, title: "待删任务", createdAt: subsec, updatedAt: subsec)])
+            memA.applyCloudState(entries: [MemoryEntry(id: memID, category: .life, text: "待删记忆", updatedAt: subsec)], defaultTone: .warm)
+            await engA.pull(gateway: gwA, channels: chA, tasks: tkA, memory: memA, rhythm: rhA)
+            precondition(srv.revision == 1 && engA.revision == 1)
+
+            // Rewrite local stores in legacy whole-second `.iso8601` format (dropping .456s) to test worst-case upgrade relaunch.
+            let legacyEnc = JSONEncoder()
+            legacyEnc.dateEncodingStrategy = .iso8601
+            suite.set(try legacyEnc.encode(tkA.exportTasks()), forKey: TaskStore.storageKey)
+            suite.set(try legacyEnc.encode(memA.exportEntries()), forKey: MemoryStore.storageKey)
+
+            // Device B pulls rev 1, deletes both the task and the memory, and pushes rev 2.
+            let chB = ChannelStore(inMemory: true), tkB = TaskStore(inMemory: true), memB = MemoryStore(inMemory: true), rhB = LifeRhythmStore(inMemory: true)
+            let engB = CloudSyncEngine(inMemory: true)
+            engB.attach(gateway: gwB, channels: chB, tasks: tkB, memory: memB, rhythm: rhB)
+            await engB.pull(gateway: gwB, channels: chB, tasks: tkB, memory: memB, rhythm: rhB)
+            tkB.remove(taskID)
+            memB.remove(id: memID)
+            await engB.flush(gateway: gwB, channels: chB, tasks: tkB, memory: memB, rhythm: rhB)
+            precondition(srv.revision == 2)
+
+            // Device A relaunches (reloading legacy whole-second task & memory from disk, fractional base from disk),
+            // makes an unrelated edit so 3-way merge runs, and pulls rev 2.
+            let chRe = ChannelStore(inMemory: false, defaults: suite)
+            let tkRe = TaskStore(inMemory: false, defaults: suite)
+            let memRe = MemoryStore(inMemory: false, defaults: suite)
+            let rhRe = LifeRhythmStore(inMemory: false, defaults: suite)
+            let engRe = CloudSyncEngine(inMemory: false, defaults: suite)
+            engRe.attach(gateway: gwA, channels: chRe, tasks: tkRe, memory: memRe, rhythm: rhRe)
+            tkRe.addTask(title: "无关新增")
+            await engRe.pull(gateway: gwA, channels: chRe, tasks: tkRe, memory: memRe, rhythm: rhRe)
+            precondition(engRe.revision == 3 && !engRe.hasPendingChanges)
+            precondition(tkRe.tasks.map(\.title) == ["无关新增"], "deleted task must not resurrect: \(tkRe.tasks.map(\.title))")
+            precondition(memRe.entries.isEmpty, "deleted memory must not resurrect: \(memRe.entries.map(\.text))")
+        }
+        print("PASS P1 #6 whole-second precision normalization prevents post-relaunch deletion resurrection")
+
+        // 11f. P1 #7: Logout reset() invalidates in-flight sync tasks so stale responses never write back.
+        do {
+            let ch = ChannelStore(inMemory: true), tk = TaskStore(inMemory: true), mem = MemoryStore(inMemory: true), rh = LifeRhythmStore(inMemory: true)
+            let eng = CloudSyncEngine(inMemory: true)
+            var releaseFetch: CheckedContinuation<Void, Never>?
+            var fetchStarted = false
+            let slowGW = makeGateway { path, body, _, _ in
+                precondition(path == syncPath && body.isEmpty)
+                fetchStarted = true
+                await withCheckedContinuation { cont in
+                    releaseFetch = cont
+                }
+                let stale = CloudSyncPayload(
+                    revision: 5,
+                    tasks: [UltronTask(title: "旧会话幽灵任务")]
+                )
+                return try stale.encodedData()
+            }
+
+            let pullTask = Task {
+                await eng.pull(gateway: slowGW, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            }
+            while !fetchStarted {
+                await Task.yield()
+            }
+            // Logout while pull is suspended in-flight.
+            eng.reset()
+            releaseFetch?.resume()
+            await pullTask.value
+
+            precondition(eng.revision == 0 && eng.status == .idle && eng.lastSyncedAt == nil && !eng.hasPendingChanges)
+            precondition(tk.tasks.isEmpty, "stale in-flight pull must never repopulate cleared stores")
+        }
+        print("PASS P1 #7 logout reset() invalidates in-flight sync operations")
+
+        // 11g. P1 #8: Invalid PUT acknowledgements ({"ok":false}, missing/zero/non-advancing revision) are rejected.
+        do {
+            for badAck in [
+                #"{"ok":false}"#,
+                #"{"ok":false,"revision":99}"#,
+                #"{"ok":true}"#,
+                #"{"revision":0}"#,
+                #"{"revision":-1}"#,
+                #"{"error":"write_failed","revision":5}"#
+            ] {
+                precondition(CloudSyncPayload.acknowledgement(from: Data(badAck.utf8)) == nil, "should reject ack: \(badAck)")
+                let gwBad = makeGateway { path, body, _, _ in
+                    precondition(path == syncPath && !body.isEmpty)
+                    return Data(badAck.utf8)
+                }
+                let ch = ChannelStore(inMemory: true), tk = TaskStore(inMemory: true), mem = MemoryStore(inMemory: true), rh = LifeRhythmStore(inMemory: true)
+                let eng = CloudSyncEngine(inMemory: true)
+                eng.attach(gateway: gwBad, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+                tk.addTask(title: "待确认任务")
+                await eng.flush(gateway: gwBad, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+                precondition(eng.status == .offline && eng.revision == 0 && eng.hasPendingChanges, "bad ack \(badAck) must fail offline and keep dirty")
+            }
+
+            // Also reject non-advancing revision (server returns revision == sentBaseRevision).
+            let srv = FakeSyncServer()
+            let gwNormal = makeGateway { path, body, bearer, _ in try srv.handle(path: path, body: body, bearer: bearer) }
+            let ch = ChannelStore(inMemory: true), tk = TaskStore(inMemory: true), mem = MemoryStore(inMemory: true), rh = LifeRhythmStore(inMemory: true)
+            let eng = CloudSyncEngine(inMemory: true)
+            eng.attach(gateway: gwNormal, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            tk.addTask(title: "首条")
+            await eng.pull(gateway: gwNormal, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(eng.revision == 1)
+
+            let gwSameRev = makeGateway { _, _, _, _ in Data(#"{"revision":1}"#.utf8) }
+            tk.addTask(title: "次条")
+            await eng.flush(gateway: gwSameRev, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(eng.status == .offline && eng.revision == 1 && eng.hasPendingChanges)
+        }
+        print("PASS P1 #8 invalid PUT acknowledgements rejected cleanly without fabricating revisions")
+
+        // 11h. P1 #9 & #10: Gateway Keychain write failure retry on select() + login vs in-flight refresh race.
+        do {
+            let gw = Gateway()
+            gw.fixtureCredentials = Credentials(
+                access_token: "tok-1", refresh_token: "ref-1", provider: "self-hosted",
+                expires_at: Date().timeIntervalSince1970 + 3600
+            )
+            var failVault = true
+            var savedSessions: [String?] = []
+            gw.fixtureVaultSave = { creds in
+                if failVault { throw GateError.unavailable }
+                savedSessions.append(creds.lastSession)
+            }
+
+            // First select fails in background Keychain write -> dirty stays true.
+            try gw.testSelect("sess-A")
+            await gw.testWaitForVaultWrites()
+            precondition(gw.selected == "sess-A" && gw.credentialsPersistenceDirty)
+            precondition(gw.lastDiagnosticNote?.contains("vault.save_failed") == true)
+
+            // Same session re-selected after vault recovers -> must NOT short-circuit; retries persistence and clears dirty!
+            failVault = false
+            try gw.testSelect("sess-A")
+            await gw.testWaitForVaultWrites()
+            precondition(!gw.credentialsPersistenceDirty && savedSessions == ["sess-A"])
+
+            // Second identical select when clean -> short-circuits with zero redundant write.
+            try gw.testSelect("sess-A")
+            await gw.testWaitForVaultWrites()
+            precondition(savedSessions == ["sess-A"])
+        }
+
+        do {
+            // P1 #10: Refresh started before or during login token exchange must NEVER overwrite newer login credentials.
+            let gw = Gateway()
+            gw.fixtureCredentials = Credentials(
+                access_token: "tok-old", refresh_token: "ref-old", provider: "self-hosted",
+                expires_at: Date().timeIntervalSince1970 + 10
+            )
+            var releaseRefresh: CheckedContinuation<Void, Never>?
+            var refreshEntered = false
+            var releaseLogin: CheckedContinuation<Void, Never>?
+            var loginEntered = false
+            gw.fixtureHTTP = { path, _, _, _ in
+                if path == "/auth/native/refresh" {
+                    refreshEntered = true
+                    await withCheckedContinuation { cont in
+                        releaseRefresh = cont
+                    }
+                    return Data(#"{"access_token":"tok-stale-refresh","refresh_token":"ref-stale-refresh","provider":"self-hosted","expires_at":9999999999}"#.utf8)
+                }
+                if path == "/auth/native/token" {
+                    loginEntered = true
+                    await withCheckedContinuation { cont in
+                        releaseLogin = cont
+                    }
+                    return Data(#"{"access_token":"tok-fresh-login","refresh_token":"ref-fresh-login","provider":"self-hosted","expires_at":9999999999}"#.utf8)
+                }
+                throw GateError.invalid
+            }
+
+            // 1) Start an in-flight refresh on old credentials.
+            let oldRefreshTask = Task {
+                try await gw.testAccessToken(forceRefresh: true)
+            }
+            while !refreshEntered { await Task.yield() }
+
+            // 2) Start login token exchange while old refresh is suspended.
+            let loginTask = Task {
+                try await gw.testExchangeLoginToken(code: "code-1", verifier: "ver-1")
+            }
+            while !loginEntered { await Task.yield() }
+
+            // 3) Attempting another refresh DURING login token exchange must be cancelled immediately.
+            do {
+                _ = try await gw.testAccessToken(forceRefresh: true)
+                fatalError("expected refresh during in-flight login to cancel")
+            } catch GateError.cancelled {}
+
+            // 4) Login completes first, then old refresh resumes later -> old refresh must cancel and NOT overwrite login credentials.
+            releaseLogin?.resume()
+            try await loginTask.value
+            precondition(gw.fixtureCredentials?.access_token == "tok-fresh-login")
+
+            releaseRefresh?.resume()
+            do {
+                _ = try await oldRefreshTask.value
+                fatalError("expected stale refresh to throw GateError.cancelled")
+            } catch GateError.cancelled {}
+            precondition(gw.fixtureCredentials?.access_token == "tok-fresh-login" && gw.fixtureCredentials?.refresh_token == "ref-fresh-login")
+        }
+        print("PASS P1 #9 & #10 Gateway Keychain retry on dirty state & login-vs-refresh race immunity")
+
+        // 11i. P1 #13: Cancelled Gateway.list() (both pre-cancelled and mid-flight socket-close cancel) must NOT reconnect.
+        do {
+            let gw = Gateway()
+            let fix = Fixture(true)
+            gw.fixture = fix.open
+            _ = try await gw.list()
+            precondition(fix.opens == 1)
+
+            // Mid-flight cancel: socket fails during reused session.list while task gets cancelled (simulating cancelSilentHistoryPrewarm).
+            fix.failListOnce = true
+            var midFlightTask: Task<[Conversation], Error>?
+            fix.onFailListOnce = { midFlightTask?.cancel() }
+            midFlightTask = Task { () throws -> [Conversation] in
+                try await gw.list()
+            }
+            do {
+                _ = try await midFlightTask!.value
+                fatalError("expected CancellationError from mid-flight cancelled list()")
+            } catch is CancellationError {
+                precondition(fix.opens == 1, "mid-flight cancelled list() must never reconnect (opens=\(fix.opens))")
+            }
+
+            // Pre-cancelled call also exits immediately without opening a socket.
+            let preCancelled = Task { () throws -> [Conversation] in
+                try await gw.list()
+            }
+            preCancelled.cancel()
+            do {
+                _ = try await preCancelled.value
+                fatalError("expected CancellationError from pre-cancelled list()")
+            } catch is CancellationError {
+                precondition(fix.opens == 1, "pre-cancelled list() must never reconnect (opens=\(fix.opens))")
+            }
+        }
+        print("PASS P1 #13 cancelled Gateway.list() exits immediately without reconnecting")
+
+        // 11j. P1 #17 & P2 #18, #22: ChannelStore.detachSession + cached primaryProfile + zero redundant debounced PUT.
+        do {
+            let store = ChannelStore(inMemory: true)
+            var mutations = 0
+            store.onDidMutate = { mutations += 1 }
+            store.ensurePrimaryChannel(binding: "s-main")
+            store.upsert(ChannelProfile(id: "s-proj", name: "项目", icon: "briefcase", tint: .indigo))
+            store.markUnread("s-main")
+            precondition(store.primaryProfile()?.id == "s-main" && store.isUnread("s-main"))
+            let beforeDetach = mutations
+
+            store.detachSession("s-main")
+            precondition(store.primaryProfile() == nil && store.profile(for: "s-main") == nil && !store.isUnread("s-main"))
+            precondition(store.profile(for: "s-proj")?.name == "项目")
+            precondition(mutations == beforeDetach + 1)
+
+            // Detaching an unknown session is a no-op (zero extra mutation).
+            store.detachSession("s-nonexistent")
+            precondition(mutations == beforeDetach + 1)
+        }
+
+        do {
+            // P2 #18: Debounced push skips PUT when an intervening pull already flushed pending changes.
+            let srv = FakeSyncServer()
+            let gw = makeGateway { path, body, bearer, _ in try srv.handle(path: path, body: body, bearer: bearer) }
+            let ch = ChannelStore(inMemory: true), tk = TaskStore(inMemory: true), mem = MemoryStore(inMemory: true), rh = LifeRhythmStore(inMemory: true)
+            let eng = CloudSyncEngine(inMemory: true)
+            eng.debounceInterval = .milliseconds(50)
+            eng.attach(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+
+            tk.addTask(title: "单次推送验证")
+            await eng.pull(gateway: gw, channels: ch, tasks: tk, memory: mem, rhythm: rh)
+            precondition(srv.puts == 1 && !eng.hasPendingChanges)
+            try await Task.sleep(for: .milliseconds(140))
+            precondition(srv.puts == 1, "debounced push must not emit redundant PUT after pull already synced (puts=\(srv.puts))")
+        }
+        print("PASS P1 #17 & P2 #18/#22 ChannelStore.detachSession, O(1) primaryProfile cache, zero redundant debounced PUT")
+    }
+
+    // MARK: - 2.0.0 Performance Probes
+
+    static func perfProbes() throws {
+        let clock = ContinuousClock()
+        func elapsedMs(_ body: () -> Void) -> Double {
+            let start = clock.now
+            body()
+            let d = start.duration(to: clock.now)
+            return Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15
+        }
+
+        // FollowUpEngine: bounded analysis + memo, deduped chips.
+        var bullets = "下面是本周推进清单：\n"
+        for i in 1...500 { bullets += "- 第 \(i) 项：整理接口返回与会议纪要，确认下一步负责人\n" }
+        bullets += "要不要我按这个顺序帮你排进明天上午？"
+        FollowUpEngine.purgeCache()
+        var chips: [FollowUpChip] = []
+        let cold = elapsedMs { chips = FollowUpEngine.suggestions(for: bullets, channelName: "项目", hasTodaySchedule: true) }
+        var again: [FollowUpChip] = []
+        let warm = elapsedMs { again = FollowUpEngine.suggestions(for: bullets, channelName: "项目", hasTodaySchedule: true) }
+        precondition(!chips.isEmpty && chips.count <= 3 && Set(chips.map(\.id)).count == chips.count, "chips must be deduped")
+        precondition(chips == again)
+        precondition(chips.allSatisfy { $0.label.count <= FollowUpEngine.maxLabelLength })
+        precondition(chips.map(\.id).contains("confirm-plan") || chips.map(\.id).contains("summarize-3"))
+        var coldRuns: [Double] = []
+        for _ in 0..<5 {
+            FollowUpEngine.purgeCache()
+            coldRuns.append(elapsedMs { _ = FollowUpEngine.suggestions(for: bullets, channelName: "项目", hasTodaySchedule: true) })
+        }
+        let coldMedian = coldRuns.sorted()[2]
+        // Unoptimized (-Onone) probe build ceiling; optimized builds measure ~0.13-0.18 ms (target < 0.5 ms).
+        precondition(coldMedian < 2, "FollowUpEngine cold 500-bullet analysis too slow: \(coldMedian) ms")
+        precondition(warm < 0.5, "FollowUpEngine memo hit too slow: \(warm) ms")
+        let short = FollowUpEngine.suggestions(for: "方案一更省钱，方案二更省时，你更倾向哪一个？")
+        precondition(short.first?.id == "pick-best" && Set(short.map(\.id)).count == short.count)
+        precondition(FollowUpEngine.suggestions(for: "  好的 ").isEmpty)
+        print(String(format: "PASS FollowUpEngine 500 bullets cold %.3f ms (first %.3f ms), memo hit %.4f ms, deduped chips", coldMedian, cold, warm))
+
+        // Markdown: memoized parse, equal results, Equatable MessageBody ignores closures.
+        var md = "# 标题\n"
+        for i in 1...300 { md += "\(i). **要点** \(i) 见 [文档](https://example.com/\(i))\n" }
+        md += "```swift\nlet x = 1\n```\n|A|B|\n|---|---|\n|1|2|\n"
+        MarkdownRenderCache.purge()
+        var first: [MarkdownPart] = []
+        let parseCold = elapsedMs { first = MarkdownPart.parse(md) }
+        var second: [MarkdownPart] = []
+        let parseWarm = elapsedMs { second = MarkdownPart.parse(md) }
+        precondition(first == second && first == MarkdownPart.parseUncached(md) && first.count == 3)
+        precondition(parseWarm < 0.5, "Markdown memo hit too slow: \(parseWarm) ms")
+        if case .paragraph(let prose) = first[0] {
+            precondition(ProseBlock.split(prose).count == 301 && ProseBlock.split(prose) == ProseBlock.splitUncached(prose))
+        } else {
+            fatalError("expected leading paragraph")
+        }
+        let link = MarkdownRenderCache.inlineAttributed("见 [文档](javascript:alert(1)) 与 [官网](https://example.com)")
+        precondition(link != nil && link!.runs.allSatisfy { $0.link == nil || $0.link?.scheme == "https" })
+        precondition(MessageBody(text: "a", plain: false, showCopyFeedback: { _ in }) == MessageBody(text: "a", plain: false))
+        precondition(MessageBody(text: "a", plain: false) != MessageBody(text: "a", plain: true))
+        print(String(format: "PASS Markdown memo (cold %.3f ms, hit %.4f ms), precompiled patterns, safe links, Equatable MessageBody", parseCold, parseWarm))
+    }
+}
+
+/// Minimal optimistic-concurrency VPS double for `/api/ultron-sync/state`.
+final class FakeSyncServer {
+    var revision = 0
+    var document: [String: Any] = ["revision": 0]
+    var gets = 0
+    var puts = 0
+    var conflicts = 0
+    var offline = false
+    var failNextPut = false
+    var partialConflictBody = false
+
+    func handle(path: String, body: String, bearer: String) throws -> Data {
+        precondition(path == DirectMTLSChannel.cloudSyncStatePath && bearer == "tok-sync")
+        if offline { throw GateError.unavailable }
+        if body.isEmpty {
+            gets += 1
+            return try JSONSerialization.data(withJSONObject: document)
+        }
+        if failNextPut {
+            failNextPut = false
+            throw GateError.unavailable
+        }
+        guard var incoming = try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any] else {
+            throw GateError.invalid
+        }
+        let base = incoming["revision"] as? Int ?? -1
+        guard base == revision else {
+            conflicts += 1
+            if partialConflictBody {
+                throw CloudSyncTransportError.conflict(try JSONSerialization.data(withJSONObject: ["revision": revision]))
+            }
+            throw CloudSyncTransportError.conflict(try JSONSerialization.data(withJSONObject: document))
+        }
+        puts += 1
+        revision += 1
+        incoming["revision"] = revision
+        incoming["updatedAt"] = "2027-01-01T00:00:\(String(format: "%02d", revision))Z"
+        document = incoming
+        return try JSONSerialization.data(withJSONObject: ["revision": revision, "updatedAt": incoming["updatedAt"]!])
     }
 }

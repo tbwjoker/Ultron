@@ -25,40 +25,185 @@ struct FollowUpChip: Identifiable, Equatable, Sendable {
 enum FollowUpEngine {
     static let maxLabelLength = 11
 
+    /// Head/tail windows bound every keyword scan regardless of reply length (500-bullet replies stay sub-millisecond).
+    static let analysisTailLength = 600
+    static let analysisHeadLength = 240
+
+    private final class ChipBox {
+        let chips: [FollowUpChip]
+        init(_ chips: [FollowUpChip]) { self.chips = chips }
+    }
+
+    /// Thread-safe memo keyed by `(analysis-window hash, replyText UTF-8 count, channelName, hasTodaySchedule)`.
+    /// The window hash equals the full-text hash for replies up to 840 characters; longer replies only ever influence
+    /// chips through those windows, so the key stays exact while costing O(840) instead of O(n) per render.
+    private static let cache: NSCache<NSString, ChipBox> = {
+        let cache = NSCache<NSString, ChipBox>()
+        cache.countLimit = 256
+        return cache
+    }()
+
     /// Analyzes the latest completed assistant reply purely on-device and returns 2–3 crisp Chinese follow-up chips.
+    /// Results are memoized, so re-rendering the same reply performs zero analysis.
     static func suggestions(
         for replyText: String,
         channelName: String? = nil,
         hasTodaySchedule: Bool = false
     ) -> [FollowUpChip] {
-        let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 4 else { return [] }
+        let window = AnalysisWindow(replyText)
+        var hasher = Hasher()
+        hasher.combine(window.head)
+        hasher.combine(window.tail)
+        let key = "\(hasher.finalize())|\(replyText.utf8.count)|\(channelName ?? "")|\(hasTodaySchedule ? 1 : 0)" as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit.chips
+        }
+        let computed = computeSuggestions(window: window, channelName: channelName, hasTodaySchedule: hasTodaySchedule)
+        cache.setObject(ChipBox(computed), forKey: key)
+        return computed
+    }
 
-        let lines = trimmed
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+    /// Edge-trimmed reply reduced to bounded head/tail windows (computed once per call, shared by key + analysis).
+    private struct AnalysisWindow {
+        let trimmed: Substring
+        let isWindowed: Bool
+        let head: Substring
+        let tail: Substring
 
-        let bulletCount = lines.filter(isListLine).count
-        let hasChecklist = bulletCount >= 2 || containsAny(trimmed, keywords: [
-            "清单", "步骤", "待办", "第一步", "第二步", "建议先", "优先推进", "下一步"
-        ])
-        let hasComparison = containsAny(trimmed, keywords: [
-            "方案一", "方案二", "方案 1", "方案 2", "方案A", "方案B", "对比", "优缺点", "选项", "两种做法"
-        ])
-        let hasQuestion = isAskingOrProposing(trimmed, lines: lines)
-        let hasDraftCopy = containsAny(trimmed, keywords: [
-            "文案", "草稿", "回复如下", "可以这样回复", "可以这样说", "直接发送", "邮件正文",
-            "婉拒", "致谢", "邀请函", "通知如下", "消息草稿", "发给对方"
-        ]) || hasQuotedMessageDraft(lines)
-        let hasScheduleSignals = containsAny(trimmed, keywords: [
-            "日程", "空闲", "时段", "安排", "会议", "明早", "今晚", "今明", "上午", "下午",
-            "时间表", "节奏", "晨报", "周报", "提醒事项"
-        ])
-        let hasCodeOrDebug = trimmed.contains("```") || containsAny(trimmed, keywords: [
-            "报错", "异常", "排查", "修复步骤", "命令", "脚本", "配置项", "接口返回"
-        ])
-        let isLongReply = trimmed.count > 260
+        init(_ replyText: String) {
+            trimmed = FollowUpEngine.edgeTrimmed(replyText)
+            isWindowed = FollowUpEngine.hasMore(trimmed, than: FollowUpEngine.analysisHeadLength + FollowUpEngine.analysisTailLength)
+            head = isWindowed ? trimmed.prefix(FollowUpEngine.analysisHeadLength) : trimmed
+            tail = isWindowed ? trimmed.suffix(FollowUpEngine.analysisTailLength) : trimmed
+        }
+    }
+
+    /// Clears the memo (tests / memory pressure).
+    static func purgeCache() {
+        cache.removeAllObjects()
+    }
+
+    private static let checklistKeywords = ["清单", "步骤", "待办", "第一步", "第二步", "建议先", "优先推进", "下一步"]
+    private static let comparisonKeywords = [
+        "方案一", "方案二", "方案 1", "方案 2", "方案a", "方案b", "对比", "优缺点", "选项", "两种做法"
+    ]
+    private static let draftKeywords = [
+        "文案", "草稿", "回复如下", "可以这样回复", "可以这样说", "直接发送", "邮件正文",
+        "婉拒", "致谢", "邀请函", "通知如下", "消息草稿", "发给对方"
+    ]
+    private static let scheduleKeywords = [
+        "日程", "空闲", "时段", "安排", "会议", "明早", "今晚", "今明", "上午", "下午",
+        "时间表", "节奏", "晨报", "周报", "提醒事项"
+    ]
+    private static let debugKeywords = ["报错", "异常", "排查", "修复步骤", "命令", "脚本", "配置项", "接口返回"]
+    private static let proposalKeywords = [
+        "是否需要", "要不要", "需要我帮你", "你更倾向", "你想先", "可以按这个",
+        "如果你确认", "确认一下", "你看这样", "选哪一个", "选哪个"
+    ]
+    private static let greetingKeywords = ["你好", "您好", "感谢", "抱歉", "不好意思", "辛苦"]
+
+    /// Keyword tables pre-encoded once as lowercased UTF-8 so every scan is a raw `memmem` byte search
+    /// (UTF-8 is self-synchronizing, so byte matches never straddle character boundaries).
+    private static let checklistBytes = utf8Table(checklistKeywords)
+    private static let comparisonBytes = utf8Table(comparisonKeywords)
+    private static let draftBytes = utf8Table(draftKeywords)
+    private static let scheduleBytes = utf8Table(scheduleKeywords)
+    private static let debugBytes = utf8Table(debugKeywords + ["```"])
+    private static let proposalBytes = utf8Table(proposalKeywords)
+    private static let greetingBytes = utf8Table(greetingKeywords)
+
+    private static func utf8Table(_ keywords: [String]) -> [[UInt8]] {
+        keywords.map { Array($0.lowercased().utf8) }
+    }
+
+    private static func containsAnyBytes(_ haystack: [UInt8], _ table: [[UInt8]]) -> Bool {
+        haystack.withUnsafeBytes { hay in
+            guard let base = hay.baseAddress, hay.count > 0 else { return false }
+            for needle in table where !needle.isEmpty && needle.count <= hay.count {
+                let found = needle.withUnsafeBytes { n in
+                    memmem(base, hay.count, n.baseAddress, n.count) != nil
+                }
+                if found { return true }
+            }
+            return false
+        }
+    }
+
+    /// Trims leading/trailing whitespace by walking only the edges (no full-string copy for long replies).
+    private static func edgeTrimmed(_ text: String) -> Substring {
+        var start = text.startIndex
+        var end = text.endIndex
+        while start < end, text[start].isWhitespace { start = text.index(after: start) }
+        while end > start {
+            let prev = text.index(before: end)
+            guard text[prev].isWhitespace else { break }
+            end = prev
+        }
+        return text[start..<end]
+    }
+
+    private static func hasMore(_ text: Substring, than count: Int) -> Bool {
+        text.index(text.startIndex, offsetBy: count, limitedBy: text.endIndex).map { $0 < text.endIndex } ?? false
+    }
+
+    private static func splitLines(_ text: Substring) -> [String] {
+        var result: [String] = []
+        for raw in text.split(omittingEmptySubsequences: true, whereSeparator: { $0.isNewline }) {
+            var start = raw.startIndex
+            var end = raw.endIndex
+            while start < end, raw[start].isWhitespace { start = raw.index(after: start) }
+            while end > start {
+                let prev = raw.index(before: end)
+                guard raw[prev].isWhitespace else { break }
+                end = prev
+            }
+            if start < end { result.append(String(raw[start..<end])) }
+        }
+        return result
+    }
+
+    private static func computeSuggestions(
+        window: AnalysisWindow,
+        channelName: String?,
+        hasTodaySchedule: Bool
+    ) -> [FollowUpChip] {
+        let trimmed = window.trimmed
+        guard trimmed.prefix(4).count >= 4 else { return [] }
+
+        // Bounded analysis windows: the opening (task-title source) + the closing 600 characters.
+        let isWindowed = window.isWindowed
+        let headText = String(window.head)
+        let tailText = isWindowed ? String(window.tail) : headText
+        var loweredBytes = Array(headText.lowercased().utf8)
+        if isWindowed {
+            loweredBytes.append(0x0A)
+            loweredBytes.append(contentsOf: tailText.lowercased().utf8)
+        }
+        let headLines = splitLines(window.head)
+        let tailLines = isWindowed ? splitLines(window.tail) : headLines
+        let lines = isWindowed ? headLines + tailLines : headLines
+
+        func has(_ table: [[UInt8]]) -> Bool {
+            containsAnyBytes(loweredBytes, table)
+        }
+
+        let bulletCount = lines.reduce(into: 0) { count, line in
+            if count < 2, isListLine(line) { count += 1 }
+        }
+        let hasChecklist = bulletCount >= 2 || has(checklistBytes)
+        let hasComparison = has(comparisonBytes)
+        let hasQuestion: Bool = {
+            if tailText.hasSuffix("?") || tailText.hasSuffix("？") { return true }
+            if let lastLine = tailLines.last, lastLine.contains("？") || lastLine.contains("?") { return true }
+            return has(proposalBytes)
+        }()
+        let hasDraftCopy = has(draftBytes)
+            || (has(greetingBytes) && lines.contains { $0.hasPrefix("> ") || $0.hasPrefix("「") || $0.hasPrefix("“") })
+        let hasScheduleSignals = has(scheduleBytes)
+        let hasCodeOrDebug = has(debugBytes)
+        let isLongReply = hasMore(trimmed, than: 260)
+        let isMediumReply = hasMore(trimmed, than: 120)
+        let isTaskWorthy = hasMore(trimmed, than: 35)
 
         var chips: [FollowUpChip] = []
         var seenIDs = Set<String>()
@@ -128,7 +273,7 @@ enum FollowUpEngine {
 
         // 5. Actionable checklist / steps -> direct local task creation
         if hasChecklist || hasScheduleSignals {
-            let draft = extractTaskDraft(from: trimmed, lines: lines, channelName: channelName)
+            let draft = extractTaskDraft(from: headText, lines: headLines, channelName: channelName)
             appendChip(
                 "create-task",
                 label: "转为一条任务",
@@ -147,15 +292,15 @@ enum FollowUpEngine {
 
         // 7. Fill remaining slots to always deliver 2–3 calm, useful follow-ups
         if chips.count < 2 {
-            if trimmed.count > 120 {
+            if isMediumReply {
                 appendChip(
                     "summarize-3",
                     label: "提炼成 3 条要点",
                     action: .sendPrompt("帮我提炼成 3 条要点，结论先行。")
                 )
             }
-            if !seenIDs.contains("create-task"), trimmed.count >= 36 {
-                let draft = extractTaskDraft(from: trimmed, lines: lines, channelName: channelName)
+            if !seenIDs.contains("create-task"), isTaskWorthy {
+                let draft = extractTaskDraft(from: headText, lines: headLines, channelName: channelName)
                 appendChip(
                     "create-task",
                     label: "转为一条任务",
@@ -337,26 +482,6 @@ enum FollowUpEngine {
         guard let first = line.first, first.isNumber else { return false }
         let rest = line.drop(while: { $0.isNumber })
         return rest.hasPrefix(".") || rest.hasPrefix("、") || rest.hasPrefix(")") || rest.hasPrefix("）")
-    }
-
-    private static func isAskingOrProposing(_ text: String, lines: [String]) -> Bool {
-        if text.hasSuffix("?") || text.hasSuffix("？") {
-            return true
-        }
-        if let lastLine = lines.last, (lastLine.contains("？") || lastLine.contains("?")) {
-            return true
-        }
-        return containsAny(text, keywords: [
-            "是否需要", "要不要", "需要我帮你", "你更倾向", "你想先", "可以按这个",
-            "如果你确认", "确认一下", "你看这样", "选哪一个", "选哪个"
-        ])
-    }
-
-    private static func hasQuotedMessageDraft(_ lines: [String]) -> Bool {
-        let joined = lines.joined(separator: "\n")
-        let hasGreeting = containsAny(joined, keywords: ["你好", "您好", "感谢", "抱歉", "不好意思", "辛苦"])
-        let hasQuoteBlock = lines.contains { $0.hasPrefix("> ") || $0.hasPrefix("「") || $0.hasPrefix("“") }
-        return hasGreeting && hasQuoteBlock
     }
 
     private static func extractTaskDraft(

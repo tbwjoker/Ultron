@@ -1,23 +1,27 @@
 # Ultron
 
-一个 100% 纯 SwiftUI 编写的个人 AI 私人助理客户端，经由原生 **HTTPS + mTLS** 直连自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac，融合 Claude Duet、Dot、Muse 与 Grok 的温润纸感、原生 Liquid Glass 与零焦虑伴侣交互。当前版本 **1.5.0 (build 16)**。
+一个 100% 纯 SwiftUI 编写的个人 AI 私人助理客户端，经由原生 **HTTPS + mTLS** 直连自己托管的 Hermes，并通过私网 VPS 实现跨设备状态同步与加密备份。支持 iPhone 和 Apple Silicon Mac，融合 Claude Duet、Dot、Muse 与 Grok 的温润纸感、原生 Liquid Glass 与零焦虑伴侣交互。当前版本 **2.0.0 (build 18)**。
 
 <img src="Preview.png" width="290" alt="Ultron 对话示例"> <img src="History.png" width="290" alt="最近对话">
 
-*(上方仓库附带图为早期模拟器演示示意，实际界面以当前 1.5.0 源码为准。)*
+*(上方仓库附带图为早期模拟器演示示意，实际界面以当前 2.0.0 源码为准。)*
 
-## 1.5.0 核心特性
+## 2.0.0 核心特性
 
+- **零卡死旗舰流畅度（iOS 26 深度性能与手势架构重构）**：
+  - **固定焦点身份**：输入框（Chat 与 Tasks）各自保持唯一稳定的 SwiftUI 结构身份，聚焦/收起底栏绝不卸载重挂 `TextField`，从输入框移除竞争性 matchedGeometry 与交互玻璃，彻底根治点击输入框或右下角按钮引发的焦点/布局死锁。
+  - **零重算 120Hz 手势隔离**：合并对话区横向手势（左拖时间戳、右滑单条引用）并严收 `shouldBeRequiredToFailBy` 至宿主纵轴滚轴（排除 `UITextView`）；抽屉位移与时间戳揭露移入独立 `@Observable` 叶子视图，`Home.body` 拖动期间零失效；缓存 Markdown 渲染、预编译正则与追问建议（`FollowUpEngine` 从 ~68 ms 降至 < 0.2 ms）；Keychain 写入与快照缓存全面异步化；消除静默切换频道时的错发竞态。
+- **Claude Duet 级大号圆润液态玻璃底栏与纯频道模型**：
+  - **更圆更大更舒适的液态底栏**：底部三 Tab 液态玻璃胶囊升级至 `58pt` 全圆胶囊与 `21.5pt` 饱满图标，配等高 `58×58pt` 独立圆形玻璃钮与 `52pt` 圆润悬浮输入框（`38pt` 实心主操作圆钮），在 390pt 小屏与 Pro 大屏均保持清晰间距、零液态桥接粘连。
+  - **纯频道侧栏（告别传统 Session 列表）**：置顶永久主频道 **`全部 · 您的主频道`**，下方树形展示自定义项目频道与 **`+ 新建频道`**，底部以可折叠 **`已归档`** 收纳归档频道；不再暴露零散空白对话或旧式 Session 管理负担。
+- **跨设备私网 VPS 云端同步与每日加密备份**：
+  - 全新 `CloudSyncEngine` 通过 `GET / PUT /api/ultron-sync/state`（同享 Cloudflare Edge mTLS + Authentik 鉴权）在所有设备间无感三方合并同步**频道、任务、长期记忆、行为规则、沟通风格与安静时段**，按端点/账户命名空间隔离，支持 409 冲突自动全量补全合并与服务端版本回退保护。
+  - Tab 3 升级为 **`记忆与规则`**（彻底告别「仅存本机」），展示实时 VPS 同步状态、版本号、一键 `立即同步` 与每日加密备份至 Google Drive 说明；同步内容同时镜像至服务端 Hermes `USER.md`。
 - **纯原生 Swift · HTTPS + mTLS 极速直连（零内置 Tailscale / Go 依赖）**：
-  - 零内置 VPN、零 Go/CGo 运行时与静态库依赖；直接采用 iOS / macOS 原生 `URLSession`（`.ephemeral` 无磁盘缓存）与 `URLSessionWebSocketTask`，100% 继承系统代理（Surge / Clash / 系统 VPN）与 HTTP/2 + TLS 1.3 优化，禁止 HTTP 重定向，未签名 IPA 仅 ~4 MB。
-  - **应用内 `.p12 / .pfx` 客户端证书导入**：将专属客户端私钥锁进数据保护钥匙串（`app.zhaoxi.personal.mtls`，不留明文密码，**无需在 iPhone 系统设置安装描述文件或信任证书**）；默认开启「强制客户端证书 (mTLS)」（未导入前严格 fail-closed），也可按需关闭以走标准 HTTPS + 系统代理/VPN + Authentik 身份认证；支持可选服务端叶子证书 64 位 SHA-256 指纹固定。
-  - **零打扰保活与防误报登录过期**：后台静默同步全程隐形，顶栏不再闪烁「同步中…」或网络调试条；WebSocket 后台 `receive` + 20 秒 `sendPing` 实时探活；令牌刷新严格单飞锁 + 提前 5 分钟静默续期 + 401 自动静默换票重试 1 次；发送前死链重建，**严守 `prompt.submit` 写入后绝不重复发送**。
-- **Claude Duet × Dot × Muse × Grok 旗舰私人秘书交互**：
-  - **纯图标 3-Tab Liquid Glass 底栏 + 语义微点**：底栏采用极简纯图标液态玻璃胶囊（大字号无障碍模式自动回显文字），仅在有他频道未读、待办/待审阅或待确认记忆时亮起 `5.5pt` 赤陶微点；同一 `GlassEffectContainer` 支持上滑「双行 ↔ 单行水滴+输入框」流体合体形变。
-  - **暖石圆角 AI 气泡 + `↳` 上下文快捷跟进胶囊**：柔和暖石底托起 AI 回复，首字落屏给极轻触感，最新回复下方由纯端侧启发式引擎生成 2–3 枚细边 `↳` 跟进胶囊（零额外模型请求，支持直发追问或一键转为任务）；长按菜单支持 `精简重述 / 转为任务 / 标记待审阅`。
-  - **极简「任务」工作台 + Daily Pulse 轻脉搏**：频道筛选、搜索与状态过滤；1 行可收起/展开的白天/晚间 Daily Pulse 脉搏条；`待审阅`（真实承接 `approval.request`/`clarify.request` 或手动标定）、`重要任务`（本地任务 + 只读 Apple 提醒，支持右滑薄荷绿 `✓ 标记为完成` 即时教学与撤销）、治愈空态 `一切平静`、`已解决` 折叠区，以及底部悬浮 `添加任务...` 文本/语音一句话直录。
-  - **Dot 风格 Chronicle 活记忆时间线 + 沟通风格**：`记忆` Tab 支持 `时间线 / 分类` 双视图，按周/月分段纵轴串联记忆与生活节律，记录并回溯 `来自 #频道` 来源语境；设置与输入框均支持 3 档沟通风格（`精炼` / `温和` / `陪伴`）及频道专属规则与模板，所有注入上下文均由纯 Foundation `StructuredUserMessage` 自动折叠进精致胶囊。
-  - **全套自然微交互与 6 维端侧只读桥接**：全屏跟手抽屉、左拖显时间戳、右滑单条引用回复、流式不锁输入框的 `PromptQueue` 排队发送、按住即说/上滑取消端侧语音与 `AVSpeechSynthesizer` 朗读回复、内联「撤销」Toast；本地只读整合日历、提醒、健康 7 日趋势、通讯录 30 天公/农历生日、粗略城市（`NSLocationDefaultAccuracyReduced = true`）、安静时段与原生 `AppIntents` 快捷指令。
+  - 零内置 VPN、零 Go/CGo 运行时与静态库依赖；原生 `URLSession`（`.ephemeral` 无磁盘缓存）+ `URLSessionWebSocketTask`，100% 继承系统代理与 HTTP/2 + TLS 1.3，支持系统文件选择器（`.p12 / .pfx / .ultroncert`）与 Base64 剪贴板导入客户端证书，未签名 IPA 仅 ~4.47 MB。
+  - 单飞令牌刷新锁 + 提前 5 分钟静默续期 + 401 自动换票重试 1 次 + 严格遵守 `prompt.submit` 写入后绝不重复发送。
+- **完整私人秘书工作台与 6 维端侧只读桥接**：
+  - 暖石圆角 AI 气泡、`↳` 上下文快捷跟进胶囊、极简「任务」工作台（`待审阅` / `重要任务` / `一切平静` / `已解决` + `添加任务...` 文本/语音直录）、Dot 风格 Chronicle 记忆时间线、3 档沟通风格（`精炼` / `温和` / `陪伴`）、`PromptQueue` 排队发送、端侧语音听写与朗读回复，以及日历、提醒、健康 7 日趋势、通讯录 30 天公/农历生日、粗略城市（`NSLocationDefaultAccuracyReduced = true`）与原生 `AppIntents`。
 
 ## 使用方式
 

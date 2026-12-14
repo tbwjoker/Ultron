@@ -98,12 +98,52 @@ final class TaskStore: ObservableObject {
     let inMemory: Bool
     private let defaults: UserDefaults
 
+    /// Fired after every user-driven task mutation (never for cloud applies).
+    var onDidMutate: (() -> Void)?
+    private var isApplyingCloud = false
+
     init(inMemory: Bool = false, defaults: UserDefaults = .standard) {
         self.inMemory = inMemory
         self.defaults = defaults
         if !inMemory {
             load()
         }
+    }
+
+    // MARK: - Cloud Sync Hooks
+
+    /// Snapshot of all tasks (including resolved) for cross-device sync.
+    func exportTasks() -> [UltronTask] {
+        tasks
+    }
+
+    /// Replaces local tasks with an authoritative cloud snapshot without triggering `onDidMutate`.
+    func applyCloudTasks(_ incoming: [UltronTask]) {
+        var seen = Set<UUID>()
+        let cleaned: [UltronTask] = incoming.compactMap { item in
+            guard seen.insert(item.id).inserted else { return nil }
+            let title = Self.sanitize(item.title, limit: 160)
+            guard !title.isEmpty else { return nil }
+            var copy = item
+            copy.title = title
+            copy.note = Self.sanitizeOptional(item.note, limit: 400)
+            copy.channelID = Self.sanitizeOptional(item.channelID, limit: 120)
+            copy.channelName = Self.sanitizeOptional(item.channelName, limit: 80)
+            copy.sourceLinePreview = Self.sanitizeOptional(item.sourceLinePreview, limit: 220)
+            copy.dueLabel = Self.sanitizeOptional(item.dueLabel, limit: 40)
+            return copy
+        }
+        guard cleaned != tasks else { return }
+        isApplyingCloud = true
+        defer { isApplyingCloud = false }
+        tasks = cleaned
+        persistIfNeeded()
+    }
+
+    private func didMutate() {
+        persistIfNeeded()
+        guard !isApplyingCloud else { return }
+        onDidMutate?()
     }
 
     // MARK: - Derived Buckets
@@ -146,12 +186,16 @@ final class TaskStore: ObservableObject {
             }
     }
 
+    /// O(n) count without sorting the derived buckets.
     var openCount: Int {
-        reviewTasks.count + importantTasks.count
+        tasks.reduce(into: 0) { count, task in
+            if task.status != .resolved { count += 1 }
+        }
     }
 
+    /// Short-circuiting check (no filtering or sorting) so badge rendering stays cheap.
     var hasPendingBadge: Bool {
-        openCount > 0
+        tasks.contains { $0.status != .resolved }
     }
 
     // MARK: - Lightweight Chinese Due-Time Extraction (Pure Foundation)
@@ -296,7 +340,7 @@ final class TaskStore: ObservableObject {
                 }
                 next[existingIndex] = existing
                 tasks = next
-                persistIfNeeded()
+                didMutate()
                 return existing
             }
         }
@@ -318,7 +362,7 @@ final class TaskStore: ObservableObject {
         var next = tasks
         next.insert(task, at: 0)
         tasks = next
-        persistIfNeeded()
+        didMutate()
         return task
     }
 
@@ -332,7 +376,7 @@ final class TaskStore: ObservableObject {
         next[index].resolvedAt = now
         next[index].updatedAt = now
         tasks = next
-        persistIfNeeded()
+        didMutate()
         return oldStatus
     }
 
@@ -348,7 +392,7 @@ final class TaskStore: ObservableObject {
             next[index].resolvedAt = nil
         }
         tasks = next
-        persistIfNeeded()
+        didMutate()
     }
 
     func toggleStar(_ id: UUID) {
@@ -357,13 +401,13 @@ final class TaskStore: ObservableObject {
         next[index].isStarred.toggle()
         next[index].updatedAt = Date()
         tasks = next
-        persistIfNeeded()
+        didMutate()
     }
 
     func remove(_ id: UUID) {
         guard tasks.contains(where: { $0.id == id }) else { return }
         tasks = tasks.filter { $0.id != id }
-        persistIfNeeded()
+        didMutate()
     }
 
     // MARK: - Query & Filtering
@@ -423,10 +467,46 @@ final class TaskStore: ObservableObject {
 
     // MARK: - Persistence
 
+    private final class DateCodec: @unchecked Sendable {
+        static let shared = DateCodec()
+        private let lock = NSLock()
+        private let fractional: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter
+        }()
+        private let plain: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime]
+            return formatter
+        }()
+
+        func string(from date: Date) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return fractional.string(from: date)
+        }
+
+        func date(from raw: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            return fractional.date(from: raw) ?? plain.date(from: raw)
+        }
+    }
+
     private func load() {
         guard let data = defaults.data(forKey: Self.storageKey) else { return }
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { dec in
+            let container = try dec.singleValueContainer()
+            if let raw = try? container.decode(String.self), let date = DateCodec.shared.date(from: raw) {
+                return date
+            }
+            if let seconds = try? container.decode(Double.self) {
+                return Date(timeIntervalSince1970: seconds)
+            }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported task date")
+        }
         if let decoded = try? decoder.decode([UltronTask].self, from: data) {
             tasks = decoded.filter { !$0.trimmedTitle.isEmpty }
         }
@@ -435,7 +515,10 @@ final class TaskStore: ObservableObject {
     private func persistIfNeeded() {
         guard !inMemory else { return }
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .custom { date, enc in
+            var container = enc.singleValueContainer()
+            try container.encode(DateCodec.shared.string(from: date))
+        }
         if let encoded = try? encoder.encode(tasks) {
             defaults.set(encoded, forKey: Self.storageKey)
         }

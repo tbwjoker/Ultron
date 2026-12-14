@@ -1,5 +1,9 @@
 import SwiftUI
 
+/// Pure Claude Duet channel drawer:
+/// `全部 · 您的主频道` pinned first → tree of project channels (+ legacy non-empty conversations folded in as channels)
+/// → `+ 新建频道` → a soft collapsible `已归档 (N) >` row with one-tap `↺` restore.
+/// Empty sessions are never surfaced as their own section.
 struct HistoryPicker: View {
     var items: [Conversation]
     var trashItems: [Conversation]
@@ -22,15 +26,22 @@ struct HistoryPicker: View {
     var onEditInstructions: ((Conversation) -> Void)? = nil
     var onCustomizeChannel: ((Conversation) -> Void)? = nil
     var unreadIDs: Set<String> = []
+    /// Opens the primary channel. Defaults to selecting the bound primary conversation, or `newChat` when none exists yet.
+    var selectPrimary: (() -> Void)? = nil
+    /// Restores an archived channel. Defaults to `archive(item, false)`.
+    var restoreArchived: ((Conversation) -> Void)? = nil
+    /// Optional quiet sync caption (e.g. `CloudSyncEngine.statusSummary`).
+    var syncSummary: String? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var confirmArchive: Conversation?
-    @State private var showAllHistory = false
+    @State private var showArchived = false
+    @State private var showAllLegacy = false
 
-    private let collapsedHistoryLimit = 5
+    private let collapsedLegacyLimit = 6
 
     init(
         items: [Conversation],
@@ -53,7 +64,10 @@ struct HistoryPicker: View {
         onClose: (() -> Void)? = nil,
         onEditInstructions: ((Conversation) -> Void)? = nil,
         onCustomizeChannel: ((Conversation) -> Void)? = nil,
-        unreadIDs: Set<String> = []
+        unreadIDs: Set<String> = [],
+        selectPrimary: (() -> Void)? = nil,
+        restoreArchived: ((Conversation) -> Void)? = nil,
+        syncSummary: String? = nil
     ) {
         self.items = items
         self.trashItems = trashItems
@@ -76,6 +90,9 @@ struct HistoryPicker: View {
         self.onEditInstructions = onEditInstructions
         self.onCustomizeChannel = onCustomizeChannel
         self.unreadIDs = unreadIDs
+        self.selectPrimary = selectPrimary
+        self.restoreArchived = restoreArchived
+        self.syncSummary = syncSummary
     }
 
     private var palette: UltronPalette { UltronPalette(scheme: scheme) }
@@ -96,51 +113,59 @@ struct HistoryPicker: View {
         }
     }
 
-    private var primaryEntry: (Conversation, ChannelProfile)? {
-        channels.primaryMatch(in: items)
+    // MARK: - Drawer Model (computed once per body pass)
+
+    private struct ChannelEntry: Identifiable {
+        let item: Conversation
+        let profile: ChannelProfile?
+        var id: String { item.id }
     }
 
-    private var secondaryChannels: [(Conversation, ChannelProfile)] {
-        channels.secondaryProfiles(matching: items)
+    private struct DrawerModel {
+        /// Primary conversation (bound or synthesized from the primary profile); `nil` before the first message.
+        let primaryItem: Conversation?
+        let primaryProfile: ChannelProfile?
+        let projects: [ChannelEntry]
+        let legacy: [ChannelEntry]
     }
 
-    private var pinnedIDs: Set<String> {
-        var ids = Set<String>()
-        if let primary = primaryEntry {
-            ids.insert(primary.0.id)
-        }
-        for (item, _) in secondaryChannels {
-            ids.insert(item.id)
-        }
-        return ids
+    private func buildModel() -> DrawerModel {
+        let archivedIDs = Set(trashItems.map(\.id))
+        let activeItems = items.filter { !archivedIDs.contains($0.id) }
+        let pinned = channels.pinnedProfiles(matching: activeItems)
+        let primaryMatch = pinned.first { $0.1.isPrimary }
+        let projects = pinned
+            .filter { !$0.1.isPrimary }
+            .map { ChannelEntry(item: $0.0, profile: $0.1) }
+
+        // Only associate「全部」with a real, active (unarchived) session so an archived primary never leaves a ghost row.
+        let primaryItem = primaryMatch?.0
+        let primaryProfile = primaryMatch?.1
+
+        var pinnedIDs = Set(projects.map(\.id))
+        if let primaryItem { pinnedIDs.insert(primaryItem.id) }
+        let legacy = activeItems
+            .filter { !$0.isEmpty && !pinnedIDs.contains($0.id) }
+            .map { ChannelEntry(item: $0, profile: nil) }
+
+        return DrawerModel(primaryItem: primaryItem, primaryProfile: primaryProfile, projects: projects, legacy: legacy)
     }
 
-    private var recentUncategorizedItems: [Conversation] {
-        items.filter { !$0.isEmpty && !pinnedIDs.contains($0.id) }
-    }
-
-    private var visibleUncategorizedItems: [Conversation] {
-        if showAllHistory || recentUncategorizedItems.count <= collapsedHistoryLimit {
-            return recentUncategorizedItems
-        }
-        return Array(recentUncategorizedItems.prefix(collapsedHistoryLimit))
-    }
-
-    private var searchResults: [Conversation] {
+    private func searchResults(in model: DrawerModel) -> [ChannelEntry] {
         guard isSearching else { return [] }
-        return items.filter { item in
-            let isVisible = !item.isEmpty || pinnedIDs.contains(item.id)
-            guard isVisible else { return false }
-            if item.matches(trimmedQuery) { return true }
-            if let profile = channels.profile(for: item.id), profile.matches(trimmedQuery) {
-                return true
-            }
-            return false
+        var results: [ChannelEntry] = []
+        if let primaryItem = model.primaryItem,
+           ChannelStore.primaryChannelName.localizedCaseInsensitiveContains(trimmedQuery)
+            || primaryItem.matches(trimmedQuery)
+            || (model.primaryProfile?.matches(trimmedQuery) ?? false) {
+            results.append(ChannelEntry(item: primaryItem, profile: model.primaryProfile))
         }
-    }
-
-    private var emptyItems: [Conversation] {
-        items.filter { $0.isEmpty && !pinnedIDs.contains($0.id) }
+        for entry in model.projects + model.legacy {
+            if entry.item.matches(trimmedQuery) || (entry.profile?.matches(trimmedQuery) ?? false) {
+                results.append(entry)
+            }
+        }
+        return results
     }
 
     private func isUnread(_ item: Conversation) -> Bool {
@@ -154,45 +179,47 @@ struct HistoryPicker: View {
             : Color.black.opacity(0.12)
     }
 
-    private func groupTitle(_ date: Date?) -> String {
-        guard let date else { return "更早" }
-        let cal = Calendar.current
-        if cal.isDateInToday(date) { return "今天" }
-        if cal.isDateInYesterday(date) { return "昨天" }
-        if let weekAgo = cal.date(byAdding: .day, value: -7, to: Date()), date >= weekAgo {
-            return "过去 7 天"
+    private func openPrimary(_ model: DrawerModel) {
+        Haptics.tap()
+        if let selectPrimary {
+            selectPrimary()
+        } else if let primaryItem = model.primaryItem {
+            select(primaryItem)
+        } else {
+            newChat()
         }
-        return date.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh_CN")))
+        if model.primaryItem == nil || selectPrimary != nil {
+            closePicker()
+        }
     }
 
-    private func grouped(_ list: [Conversation]) -> [(String, [Conversation])] {
-        var order = [String]()
-        var buckets = [String: [Conversation]]()
-        for item in list {
-            let key = groupTitle(item.date)
-            if buckets[key] == nil { order.append(key) }
-            buckets[key, default: []].append(item)
+    private func restore(_ item: Conversation) {
+        Haptics.success()
+        if let restoreArchived {
+            restoreArchived(item)
+        } else {
+            archive(item, false)
         }
-        return order.map { ($0, buckets[$0] ?? []) }
     }
 
     var body: some View {
+        let model = buildModel()
         NavigationStack {
             Group {
                 if isDrawer {
                     VStack(spacing: 0) {
                         drawerHeader
                         drawerSearchBar
-                        conversationList
+                        channelList(model)
                     }
                     .background(palette.paper.ignoresSafeArea())
                     #if os(iOS)
                     .toolbar(.hidden, for: .navigationBar)
                     #endif
                 } else {
-                    conversationList
-                        .searchable(text: $query, prompt: "搜索频道或对话")
-                        .navigationTitle("对话")
+                    channelList(model)
+                        .searchable(text: $query, prompt: "搜索频道")
+                        .navigationTitle("频道")
                         #if os(iOS)
                         .navigationBarTitleDisplayMode(.large)
                         #endif
@@ -200,18 +227,17 @@ struct HistoryPicker: View {
                             ToolbarItem(placement: .cancellationAction) {
                                 Button {
                                     Haptics.tap()
-                                    newChat()
-                                    closePicker()
+                                    createChannel()
                                 } label: {
-                                    Image(systemName: "square.and.pencil")
+                                    Image(systemName: "plus")
                                         .foregroundStyle(palette.ink)
                                 }
-                                .accessibilityLabel("新建对话")
+                                .accessibilityLabel("新建频道")
                             }
                             if loading && !items.isEmpty {
                                 ToolbarItem(placement: .automatic) {
                                     PulseDot(color: .jade, size: 6, active: true)
-                                        .accessibilityLabel("正在更新对话列表")
+                                        .accessibilityLabel("正在更新频道")
                                         .transition(.opacity.combined(with: .scale(scale: 0.85)))
                                 }
                             }
@@ -227,16 +253,16 @@ struct HistoryPicker: View {
                 }
             }
             .alert(
-                "移入垃圾桶？",
+                "归档这个频道？",
                 isPresented: Binding(get: { confirmArchive != nil }, set: { if !$0 { confirmArchive = nil } }),
                 presenting: confirmArchive
             ) { item in
                 Button("取消", role: .cancel) {}
-                Button("移入垃圾桶", role: .destructive) {
+                Button("归档", role: .destructive) {
                     archive(item, true)
                 }
             } message: { item in
-                Text("「\(channels.displayName(for: item))」会在 Hermes 服务器上归档，你可以随时在垃圾桶中恢复，不会被永久删除。")
+                Text("「\(channels.displayName(for: item))」会在 Hermes 服务器上归档，可随时在「已归档」里一键恢复，不会被永久删除。")
             }
         }
         .tint(Color.vermilion)
@@ -249,27 +275,35 @@ struct HistoryPicker: View {
         HStack(spacing: 10) {
             AssistantMark(breathing: loading && !items.isEmpty)
                 .frame(width: 26, height: 26)
-            Text("Ultron")
-                .font(.system(size: 19, weight: .semibold, design: .serif))
-                .foregroundStyle(palette.ink)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Ultron")
+                    .font(.system(size: 19, weight: .semibold, design: .serif))
+                    .foregroundStyle(palette.ink)
+                if let syncSummary, !syncSummary.isEmpty {
+                    Text(syncSummary)
+                        .font(.caption2)
+                        .foregroundStyle(palette.tertiaryInk)
+                        .lineLimit(1)
+                        .contentTransition(.opacity)
+                }
+            }
             if loading && !items.isEmpty {
                 PulseDot(color: .jade, size: 5.5, active: true)
-                    .accessibilityLabel("正在更新对话列表")
+                    .accessibilityLabel("正在更新频道")
                     .transition(.opacity.combined(with: .scale(scale: 0.85)))
             }
             Spacer(minLength: 8)
             Button {
                 Haptics.tap()
-                newChat()
-                closePicker()
+                createChannel()
             } label: {
-                Image(systemName: "square.and.pencil")
+                Image(systemName: "plus")
                     .font(.system(size: 14.5, weight: .medium))
                     .foregroundStyle(palette.ink)
                     .floatingCircleSurface(palette, size: 34)
             }
             .buttonStyle(PressScaleStyle(scale: 0.92))
-            .accessibilityLabel("新建对话")
+            .accessibilityLabel("新建频道")
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)
@@ -281,7 +315,7 @@ struct HistoryPicker: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(palette.tertiaryInk)
-            TextField("搜索频道或对话", text: $query)
+            TextField("搜索频道", text: $query)
                 .textFieldStyle(.plain)
                 .font(.subheadline)
                 .foregroundStyle(palette.ink)
@@ -299,7 +333,6 @@ struct HistoryPicker: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清除搜索")
-                .transition(.opacity.combined(with: .scale(scale: 0.85)))
             }
         }
         .padding(.horizontal, 12)
@@ -311,10 +344,6 @@ struct HistoryPicker: View {
         )
         .padding(.horizontal, 16)
         .padding(.bottom, 6)
-        .animation(
-            UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion),
-            value: query.isEmpty
-        )
     }
 
     // MARK: - Row Backgrounds
@@ -351,35 +380,25 @@ struct HistoryPicker: View {
         }
     }
 
-    // MARK: - Main 3-Tier Conversation List
+    private var channelRowInsets: EdgeInsets {
+        isDrawer
+            ? EdgeInsets(top: 6, leading: 18, bottom: 6, trailing: 18)
+            : EdgeInsets(top: 8.5, leading: 16, bottom: 8.5, trailing: 16)
+    }
 
-    private var conversationList: some View {
+    // MARK: - Channel Drawer List
+
+    private func channelList(_ model: DrawerModel) -> some View {
         List {
             if !error.isEmpty {
                 errorSection
             }
 
-            // Tier 1: Channels (non-search mode)
-            if !isSearching {
-                channelsSection
-            }
-
-            // Tier 2: Loading / Search Results / Recent Uncategorized Conversations
-            if loading && items.isEmpty {
-                loadingSection
-            } else if isSearching {
-                searchResultsSections
-            } else if recentUncategorizedItems.isEmpty {
-                if pinnedIDs.isEmpty {
-                    emptyRecentSection
-                }
+            if isSearching {
+                searchSection(searchResults(in: model))
             } else {
-                historySection
-            }
-
-            // Tier 3: Organize & Archive (non-search mode)
-            if !isSearching {
-                archiveSection
+                channelsSection(model)
+                archivedSection
             }
         }
         .modifier(HistoryListStyleModifier(isDrawer: isDrawer))
@@ -388,27 +407,15 @@ struct HistoryPicker: View {
         .background(palette.paper.ignoresSafeArea())
         .animation(
             UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: recentUncategorizedItems.map(\.id)
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: showAllHistory
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
             value: channels.profiles
         )
         .animation(
-            UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion),
-            value: channels.unreadChannelIDs
+            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
+            value: showArchived
         )
         .animation(
-            UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion),
-            value: unreadIDs
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion),
-            value: emptyItems.count
+            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
+            value: showAllLegacy
         )
         .animation(
             UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion),
@@ -416,6 +423,9 @@ struct HistoryPicker: View {
         )
         .refreshable {
             reload()
+            if showArchived {
+                loadTrash()
+            }
         }
     }
 
@@ -446,88 +456,126 @@ struct HistoryPicker: View {
         }
     }
 
-    private var channelsSection: some View {
-        let hasPrimary = primaryEntry != nil
+    private func channelsSection(_ model: DrawerModel) -> some View {
+        let primaryIsCurrent: Bool = {
+            if let primaryItem = model.primaryItem {
+                return primaryItem.id == current
+            }
+            return current == nil
+        }()
+        let visibleLegacy = (showAllLegacy || model.legacy.count <= collapsedLegacyLimit)
+            ? model.legacy
+            : Array(model.legacy.prefix(collapsedLegacyLimit))
+        let hiddenLegacyCount = model.legacy.count - visibleLegacy.count
+        let treeEntries = model.projects + visibleLegacy
 
         return Section {
-            if let (primaryItem, primaryProfile) = primaryEntry {
-                let isCurrent = primaryItem.id == current
-                PrimaryChannelRow(
-                    item: primaryItem,
-                    profile: primaryProfile,
-                    isCurrent: isCurrent,
-                    isUnread: isUnread(primaryItem),
-                    palette: palette,
-                    action: {
-                        Haptics.tap()
-                        select(primaryItem)
-                    }
+            // 1. 全部 · 您的主频道 — always the first row, even before the first message.
+            PrimaryChannelRow(
+                item: model.primaryItem,
+                profile: model.primaryProfile,
+                isCurrent: primaryIsCurrent,
+                isUnread: model.primaryItem.map(isUnread) ?? false,
+                palette: palette,
+                action: { openPrimary(model) }
+            )
+            .listRowBackground(
+                rowBackground(
+                    isCurrent: primaryIsCurrent,
+                    tint: model.primaryProfile?.tint ?? .vermilion,
+                    cornerRadius: 14,
+                    elevatedCard: true
                 )
-                .listRowBackground(
-                    rowBackground(
-                        isCurrent: isCurrent,
-                        tint: primaryProfile.tint,
-                        cornerRadius: 14,
-                        elevatedCard: true
-                    )
-                )
-                .listRowSeparator(isDrawer ? .hidden : .automatic)
-                .listRowInsets(
-                    isDrawer
-                        ? EdgeInsets(top: 8, leading: 18, bottom: 8, trailing: 18)
-                        : EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
-                )
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    archiveSwipeButton(for: primaryItem)
-                }
-                .contextMenu {
-                    conversationContextMenu(for: primaryItem, profile: primaryProfile)
+            )
+            .listRowSeparator(.hidden)
+            .listRowInsets(
+                isDrawer
+                    ? EdgeInsets(top: 8, leading: 18, bottom: 8, trailing: 18)
+                    : EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
+            )
+            .contextMenu {
+                if let primaryItem = model.primaryItem {
+                    primaryContextMenu(for: primaryItem)
                 }
             }
 
-            ForEach(secondaryChannels, id: \.0.id) { item, profile in
-                let isCurrent = item.id == current
+            // 2. Project channels + legacy conversations folded in as channels (tree guide).
+            ForEach(treeEntries) { entry in
+                let isCurrent = entry.item.id == current
                 ProjectChannelRow(
-                    item: item,
-                    profile: profile,
-                    showTreeBranch: hasPrimary,
+                    item: entry.item,
+                    profile: entry.profile,
                     treeLineColor: treeLineColor,
                     isCurrent: isCurrent,
-                    isUnread: isUnread(item),
+                    isUnread: isUnread(entry.item),
                     palette: palette,
                     action: {
                         Haptics.tap()
-                        select(item)
+                        select(entry.item)
                     }
                 )
                 .listRowBackground(
-                    rowBackground(isCurrent: isCurrent, tint: profile.tint, cornerRadius: 12)
+                    rowBackground(isCurrent: isCurrent, tint: entry.profile?.tint ?? .stone, cornerRadius: 12)
                 )
-                .listRowSeparator(isDrawer ? .hidden : .automatic)
-                .listRowInsets(
-                    isDrawer
-                        ? EdgeInsets(top: 6, leading: 18, bottom: 6, trailing: 18)
-                        : EdgeInsets(top: 8.5, leading: 16, bottom: 8.5, trailing: 16)
-                )
+                .listRowSeparator(.hidden)
+                .listRowInsets(channelRowInsets)
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    archiveSwipeButton(for: item)
+                    archiveSwipeButton(for: entry.item)
                 }
                 .contextMenu {
-                    conversationContextMenu(for: item, profile: profile)
+                    conversationContextMenu(for: entry.item, profile: entry.profile)
                 }
             }
 
-            // Crisp "+ 新建频道" entry anchored at the bottom of the channel tree
+            if hiddenLegacyCount > 0 || (showAllLegacy && model.legacy.count > collapsedLegacyLimit) {
+                Button {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        showAllLegacy.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        ChannelTreeBranch(isLast: false, color: treeLineColor)
+                            .frame(width: 24, height: 24)
+                        Text(showAllLegacy ? "收起" : "其余 \(hiddenLegacyCount) 个频道")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(palette.tertiaryInk)
+                        Image(systemName: showAllLegacy ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.tertiaryInk)
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(channelRowInsets)
+            }
+
+            if loading && items.isEmpty {
+                HStack(spacing: 8) {
+                    ChannelTreeBranch(isLast: false, color: treeLineColor)
+                        .frame(width: 24, height: 24)
+                    PulseDot(color: .jade, size: 5.5, active: true)
+                    Text("正在通过私网读取频道…")
+                        .font(.footnote)
+                        .foregroundStyle(palette.tertiaryInk)
+                    Spacer(minLength: 4)
+                }
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(channelRowInsets)
+            }
+
+            // 3. + 新建频道 anchored at the bottom of the tree.
             Button {
                 Haptics.tap()
                 createChannel()
             } label: {
-                HStack(spacing: hasPrimary ? 8 : 11) {
-                    if hasPrimary {
-                        ChannelTreeBranch(isLast: true, color: treeLineColor)
-                            .frame(width: 24, height: 28)
-                    }
-
+                HStack(spacing: 8) {
+                    ChannelTreeBranch(isLast: true, color: treeLineColor)
+                        .frame(width: 24, height: 28)
                     ZStack {
                         Circle()
                             .fill(palette.surfaceSoft.opacity(0.75))
@@ -538,11 +586,9 @@ struct HistoryPicker: View {
                             .foregroundStyle(palette.secondaryInk)
                     }
                     .frame(width: 26, height: 26)
-
                     Text("新建频道")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(palette.secondaryInk)
-
                     Spacer(minLength: 4)
                 }
                 .padding(.vertical, 2)
@@ -565,51 +611,15 @@ struct HistoryPicker: View {
         }
     }
 
-    private var loadingSection: some View {
-        Section {
-            HStack(spacing: 12) {
-                AssistantMark(breathing: true)
-                    .frame(width: 24, height: 24)
-                Text("正在通过私网读取对话…")
-                    .font(.subheadline)
-                    .foregroundStyle(palette.secondaryInk)
-            }
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.vertical, 36)
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-        }
-    }
-
-    private var emptyRecentSection: some View {
-        Section {
-            VStack(spacing: 10) {
-                Image(systemName: "bubble.left.and.text.bubble.right")
-                    .font(.title2)
-                    .foregroundStyle(palette.tertiaryInk)
-                Text("还没有最近对话")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(palette.secondaryInk)
-                Text("回到首页直接开始一段新的交流吧。")
-                    .font(.footnote)
-                    .foregroundStyle(palette.tertiaryInk)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 32)
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-        }
-    }
-
     @ViewBuilder
-    private var searchResultsSections: some View {
-        if searchResults.isEmpty {
-            Section {
+    private func searchSection(_ results: [ChannelEntry]) -> some View {
+        Section {
+            if results.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
                         .font(.title2)
                         .foregroundStyle(palette.tertiaryInk)
-                    Text("没有找到匹配的频道或对话")
+                    Text("没有找到匹配的频道")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(palette.secondaryInk)
                 }
@@ -617,221 +627,144 @@ struct HistoryPicker: View {
                 .padding(.vertical, 36)
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
-            }
-        } else {
-            let groups = grouped(searchResults)
-            ForEach(Array(groups.enumerated()), id: \.element.0) { index, group in
-                Section {
-                    ForEach(group.1) { item in
-                        let profile = channels.profile(for: item.id)
-                        let isCurrent = item.id == current
-                        ConversationRow(
-                            item: item,
-                            profile: profile,
-                            isCurrent: isCurrent,
-                            isUnread: isUnread(item),
-                            isTrash: false,
-                            palette: palette,
-                            action: {
-                                Haptics.tap()
-                                select(item)
-                            }
-                        )
-                        .listRowBackground(rowBackground(isCurrent: isCurrent, tint: profile?.tint))
-                        .listRowSeparator(isDrawer ? .hidden : .automatic)
-                        .listRowInsets(
-                            isDrawer
-                                ? EdgeInsets(top: 9, leading: 18, bottom: 9, trailing: 18)
-                                : EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
-                        )
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            archiveSwipeButton(for: item)
+            } else {
+                ForEach(results) { entry in
+                    let isCurrent = entry.item.id == current
+                    ConversationRow(
+                        item: entry.item,
+                        profile: entry.profile,
+                        isCurrent: isCurrent,
+                        isUnread: isUnread(entry.item),
+                        isTrash: false,
+                        palette: palette,
+                        action: {
+                            Haptics.tap()
+                            select(entry.item)
                         }
-                        .contextMenu {
-                            conversationContextMenu(for: item, profile: profile)
-                        }
+                    )
+                    .listRowBackground(rowBackground(isCurrent: isCurrent, tint: entry.profile?.tint))
+                    .listRowSeparator(isDrawer ? .hidden : .automatic)
+                    .listRowInsets(
+                        isDrawer
+                            ? EdgeInsets(top: 9, leading: 18, bottom: 9, trailing: 18)
+                            : EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
+                    )
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        archiveSwipeButton(for: entry.item)
                     }
-                } header: {
-                    if index == 0 {
-                        HStack(spacing: 5) {
-                            Text("搜索结果")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(palette.secondaryInk)
-                            Text("· \(group.0)")
-                                .font(.footnote)
-                                .foregroundStyle(palette.tertiaryInk)
-                        }
-                        .textCase(nil)
-                    } else {
-                        Text(group.0)
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(palette.tertiaryInk)
-                            .textCase(nil)
+                    .contextMenu {
+                        conversationContextMenu(for: entry.item, profile: entry.profile)
                     }
                 }
-            }
-        }
-    }
-
-    private var historySection: some View {
-        let totalCount = recentUncategorizedItems.count
-        let hasOverflow = totalCount > collapsedHistoryLimit
-
-        return Section {
-            ForEach(visibleUncategorizedItems) { item in
-                let isCurrent = item.id == current
-                ConversationRow(
-                    item: item,
-                    profile: nil,
-                    isCurrent: isCurrent,
-                    isUnread: isUnread(item),
-                    isTrash: false,
-                    palette: palette,
-                    action: {
-                        Haptics.tap()
-                        select(item)
-                    }
-                )
-                .listRowBackground(rowBackground(isCurrent: isCurrent))
-                .listRowSeparator(isDrawer ? .hidden : .automatic)
-                .listRowInsets(
-                    isDrawer
-                        ? EdgeInsets(top: 8.5, leading: 18, bottom: 8.5, trailing: 18)
-                        : EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
-                )
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    archiveSwipeButton(for: item)
-                }
-                .contextMenu {
-                    conversationContextMenu(for: item, profile: nil)
-                }
-            }
-
-            if hasOverflow {
-                Button {
-                    Haptics.soft()
-                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                        showAllHistory.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: showAllHistory ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(palette.tertiaryInk)
-                        Text(showAllHistory ? "收起历史对话" : "展开全部 \(totalCount) 条历史")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(palette.secondaryInk)
-                        Spacer(minLength: 4)
-                    }
-                    .padding(.vertical, 3)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .listRowBackground(isDrawer ? Color.clear : palette.surface)
-                .listRowSeparator(.hidden)
-                .listRowInsets(
-                    isDrawer
-                        ? EdgeInsets(top: 6, leading: 18, bottom: 6, trailing: 18)
-                        : EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16)
-                )
-                .accessibilityLabel(showAllHistory ? "收起历史对话" : "展开全部 \(totalCount) 条历史")
             }
         } header: {
-            HStack(spacing: 5) {
-                Text("历史对话")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(palette.secondaryInk)
-                if hasOverflow {
-                    Text("· \(totalCount) 条")
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(palette.tertiaryInk)
-                        .contentTransition(.numericText(value: Double(totalCount)))
-                }
-            }
-            .textCase(nil)
-        }
-    }
-
-    private var archiveSection: some View {
-        Section {
-            NavigationLink {
-                EmptyConversationsView(
-                    items: emptyItems,
-                    current: current,
-                    palette: palette,
-                    inDrawer: isDrawer,
-                    select: { select($0) },
-                    requestArchive: { item in
-                        confirmArchive = item
-                    }
-                )
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "tray")
-                        .font(.system(size: 15.5, weight: .regular))
-                        .foregroundStyle(palette.ink.opacity(0.68))
-                        .frame(width: 24)
-                    Text("空对话")
-                        .font(.subheadline)
-                        .foregroundStyle(palette.ink)
-                    Spacer()
-                    if !emptyItems.isEmpty {
-                        Text("\(emptyItems.count)")
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(palette.tertiaryInk)
-                            .contentTransition(.numericText(value: Double(emptyItems.count)))
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-            .listRowBackground(isDrawer ? Color.clear : palette.surface)
-            .listRowSeparator(isDrawer ? .hidden : .automatic)
-
-            NavigationLink {
-                TrashConversationsView(
-                    items: trashItems,
-                    loading: trashLoading,
-                    error: trashError,
-                    channels: channels,
-                    palette: palette,
-                    inDrawer: isDrawer,
-                    load: loadTrash,
-                    restore: { item in
-                        Haptics.success()
-                        archive(item, false)
-                    }
-                )
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "archivebox")
-                        .font(.system(size: 15.5, weight: .regular))
-                        .foregroundStyle(palette.ink.opacity(0.68))
-                        .frame(width: 24)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("垃圾桶")
-                            .font(.subheadline)
-                            .foregroundStyle(palette.ink)
-                        Text("服务器已归档，随时可恢复")
-                            .font(.caption)
-                            .foregroundStyle(palette.tertiaryInk)
-                    }
-                    Spacer()
-                    if !trashItems.isEmpty {
-                        Text("\(trashItems.count)")
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(palette.tertiaryInk)
-                            .contentTransition(.numericText(value: Double(trashItems.count)))
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-            .listRowBackground(isDrawer ? Color.clear : palette.surface)
-            .listRowSeparator(isDrawer ? .hidden : .automatic)
-        } header: {
-            Text("整理与归档")
+            Text("搜索结果")
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(palette.secondaryInk)
                 .textCase(nil)
+        }
+    }
+
+    // MARK: - Archived (collapsible, restore with ↺)
+
+    private var archivedSection: some View {
+        Section {
+            Button {
+                Haptics.soft()
+                let expanding = !showArchived
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    showArchived = expanding
+                }
+                if expanding && (trashItems.isEmpty || !trashError.isEmpty) && !trashLoading {
+                    loadTrash()
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "archivebox")
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(palette.tertiaryInk)
+                        .frame(width: 22)
+                    Text(trashItems.isEmpty ? "已归档" : "已归档 (\(trashItems.count))")
+                        .font(.footnote.weight(.medium).monospacedDigit())
+                        .foregroundStyle(palette.secondaryInk)
+                        .contentTransition(.numericText(value: Double(trashItems.count)))
+                    Spacer(minLength: 4)
+                    if trashLoading && showArchived {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryInk)
+                        .rotationEffect(.degrees(showArchived ? 90 : 0))
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(channelRowInsets)
+            .accessibilityLabel(trashItems.isEmpty ? "已归档" : "已归档，\(trashItems.count) 个")
+            .accessibilityHint(showArchived ? "收起已归档频道" : "展开已归档频道")
+
+            if showArchived {
+                if !trashError.isEmpty {
+                    HStack(spacing: 8) {
+                        Text(trashError)
+                            .font(.footnote)
+                            .foregroundStyle(palette.secondaryInk)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button("再试一次") {
+                            Haptics.tap()
+                            loadTrash()
+                        }
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(Color.vermilion)
+                        .buttonStyle(.plain)
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(channelRowInsets)
+                } else if trashItems.isEmpty && !trashLoading {
+                    Text("没有已归档的频道")
+                        .font(.footnote)
+                        .foregroundStyle(palette.tertiaryInk)
+                        .padding(.leading, 32)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(channelRowInsets)
+                }
+
+                ForEach(trashItems) { item in
+                    ArchivedChannelRow(
+                        item: item,
+                        profile: channels.profile(for: item.id),
+                        palette: palette,
+                        restore: { restore(item) }
+                    )
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(channelRowInsets)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button {
+                            restore(item)
+                        } label: {
+                            Label("恢复", systemImage: "arrow.uturn.backward")
+                        }
+                        .tint(Color.jade)
+                    }
+                    .contextMenu {
+                        Button {
+                            restore(item)
+                        } label: {
+                            Label("恢复频道", systemImage: "arrow.uturn.backward")
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -848,7 +781,7 @@ struct HistoryPicker: View {
     }
 
     @ViewBuilder
-    private func conversationContextMenu(for item: Conversation, profile: ChannelProfile?) -> some View {
+    private func primaryContextMenu(for item: Conversation) -> some View {
         Button {
             Haptics.tap()
             if let onEditInstructions {
@@ -870,6 +803,11 @@ struct HistoryPicker: View {
         } label: {
             Label("自定义频道", systemImage: "paintbrush")
         }
+    }
+
+    @ViewBuilder
+    private func conversationContextMenu(for item: Conversation, profile: ChannelProfile?) -> some View {
+        primaryContextMenu(for: item)
 
         if profile?.isPrimary != true {
             Button {
@@ -888,6 +826,181 @@ struct HistoryPicker: View {
         } label: {
             Label("归档", systemImage: "archivebox")
         }
+    }
+}
+
+// MARK: - Channel Rows
+
+private struct PrimaryChannelRow: View {
+    let item: Conversation?
+    let profile: ChannelProfile?
+    let isCurrent: Bool
+    var isUnread: Bool = false
+    let palette: UltronPalette
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+
+    private var tint: ChannelTint { profile?.tint ?? .vermilion }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 11) {
+                ChannelIconBadge(
+                    icon: profile?.icon ?? "sparkles",
+                    tint: tint,
+                    size: 34,
+                    emphasized: isCurrent,
+                    isCircular: true,
+                    symbolWeight: .medium,
+                    useBubbleWash: isCurrent
+                )
+
+                HStack(spacing: 5) {
+                    Text(ChannelStore.primaryChannelName)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                    Text("·")
+                        .font(.callout)
+                        .foregroundStyle(palette.tertiaryInk)
+                    Text("您的主频道")
+                        .font(.subheadline)
+                        .foregroundStyle(isCurrent ? tint.foreground(for: scheme) : palette.secondaryInk)
+                }
+                .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 7) {
+                    if let time = compactChannelTime(item?.date) {
+                        Text(time)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(palette.tertiaryInk)
+                    }
+                    if isUnread {
+                        ChannelUnreadDot()
+                            .transition(.opacity.combined(with: .scale(scale: 0.7)))
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("全部，您的主频道")
+        .accessibilityAddTraits(isCurrent ? [.isButton, .isSelected] : .isButton)
+    }
+}
+
+private struct ProjectChannelRow: View {
+    let item: Conversation
+    let profile: ChannelProfile?
+    let treeLineColor: Color
+    let isCurrent: Bool
+    var isUnread: Bool = false
+    let palette: UltronPalette
+    let action: () -> Void
+
+    private var titleText: String {
+        if let name = profile?.trimmedName, !name.isEmpty {
+            return name
+        }
+        return item.label
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                ChannelTreeBranch(isLast: false, color: treeLineColor)
+                    .frame(width: 24, height: 28)
+
+                ChannelIconBadge(
+                    icon: profile?.icon ?? "bubble.left",
+                    tint: profile?.tint ?? .stone,
+                    size: 26,
+                    emphasized: isCurrent,
+                    isCircular: true,
+                    symbolWeight: .regular,
+                    useBubbleWash: isCurrent
+                )
+
+                Text(verbatim: titleText)
+                    .font(.subheadline.weight((isCurrent || isUnread) ? .semibold : .medium))
+                    .foregroundStyle(profile == nil && !isCurrent ? palette.secondaryInk : palette.ink)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 7) {
+                    if let time = compactChannelTime(item.date) {
+                        Text(time)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(palette.tertiaryInk)
+                    }
+                    if isUnread {
+                        ChannelUnreadDot()
+                            .transition(.opacity.combined(with: .scale(scale: 0.7)))
+                    }
+                }
+            }
+            .padding(.vertical, 1)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct ArchivedChannelRow: View {
+    let item: Conversation
+    let profile: ChannelProfile?
+    let palette: UltronPalette
+    let restore: () -> Void
+
+    private var titleText: String {
+        if let name = profile?.trimmedName, !name.isEmpty {
+            return name
+        }
+        return item.label
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ChannelIconBadge(
+                icon: profile?.icon ?? "bubble.left",
+                tint: profile?.tint ?? .stone,
+                size: 22,
+                isCircular: true,
+                symbolWeight: .regular
+            )
+            .opacity(0.72)
+            .padding(.leading, 10)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: titleText)
+                    .font(.subheadline)
+                    .foregroundStyle(palette.secondaryInk)
+                    .lineLimit(1)
+                if let time = compactChannelTime(item.date) {
+                    Text(time)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            Button(action: restore) {
+                Text("↺")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Color.jade)
+                    .frame(width: 30, height: 30)
+                    .background(Color.jade.opacity(palette.isDark ? 0.18 : 0.10), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.9))
+            .accessibilityLabel("恢复「\(titleText)」")
+        }
+        .padding(.vertical, 1)
     }
 }
 
@@ -985,131 +1098,6 @@ private struct ChannelTreeBranch: View {
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-    }
-}
-
-// MARK: - Channel Rows
-
-private struct PrimaryChannelRow: View {
-    let item: Conversation
-    let profile: ChannelProfile
-    let isCurrent: Bool
-    var isUnread: Bool = false
-    let palette: UltronPalette
-    let action: () -> Void
-
-    @Environment(\.colorScheme) private var scheme
-
-    private var titleText: String {
-        let name = profile.trimmedName
-        return name.isEmpty ? item.label : name
-    }
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 11) {
-                ChannelIconBadge(
-                    icon: profile.icon,
-                    tint: profile.tint,
-                    size: 34,
-                    emphasized: isCurrent,
-                    isCircular: true,
-                    symbolWeight: .medium,
-                    useBubbleWash: isCurrent
-                )
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: titleText)
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-
-                    Text("您的主频道")
-                        .font(.caption)
-                        .foregroundStyle(
-                            isCurrent
-                                ? profile.tint.foreground(for: scheme)
-                                : palette.secondaryInk
-                        )
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 7) {
-                    if let time = compactChannelTime(item.date) {
-                        Text(time)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(palette.tertiaryInk)
-                    }
-                    if isUnread {
-                        ChannelUnreadDot()
-                            .transition(.opacity.combined(with: .scale(scale: 0.7)))
-                    }
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct ProjectChannelRow: View {
-    let item: Conversation
-    let profile: ChannelProfile
-    let showTreeBranch: Bool
-    let treeLineColor: Color
-    let isCurrent: Bool
-    var isUnread: Bool = false
-    let palette: UltronPalette
-    let action: () -> Void
-
-    private var titleText: String {
-        let name = profile.trimmedName
-        return name.isEmpty ? item.label : name
-    }
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: showTreeBranch ? 8 : 11) {
-                if showTreeBranch {
-                    ChannelTreeBranch(isLast: false, color: treeLineColor)
-                        .frame(width: 24, height: 28)
-                }
-
-                ChannelIconBadge(
-                    icon: profile.icon,
-                    tint: profile.tint,
-                    size: 26,
-                    emphasized: isCurrent,
-                    isCircular: true,
-                    symbolWeight: .regular,
-                    useBubbleWash: isCurrent
-                )
-
-                Text(verbatim: titleText)
-                    .font(.subheadline.weight((isCurrent || isUnread) ? .semibold : .medium))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 7) {
-                    if let time = compactChannelTime(item.date) {
-                        Text(time)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(palette.tertiaryInk)
-                    }
-                    if isUnread {
-                        ChannelUnreadDot()
-                            .transition(.opacity.combined(with: .scale(scale: 0.7)))
-                    }
-                }
-            }
-            .padding(.vertical, 1)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 }
 
@@ -1278,216 +1266,5 @@ private struct ConversationRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-}
-
-// MARK: - Empty & Trash Sub-Views
-
-private struct EmptyConversationsView: View {
-    let items: [Conversation]
-    let current: String?
-    let palette: UltronPalette
-    var inDrawer: Bool = false
-    let select: (Conversation) -> Void
-    let requestArchive: (Conversation) -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        List {
-            if items.isEmpty {
-                VStack(spacing: 8) {
-                    Text("没有空对话")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(palette.secondaryInk)
-                    Text("只包含 0 条消息且无摘要的记录会收纳在这里。")
-                        .font(.footnote)
-                        .foregroundStyle(palette.tertiaryInk)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 48)
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-            } else {
-                Section {
-                    ForEach(items) { item in
-                        ConversationRow(
-                            item: item,
-                            profile: nil,
-                            isCurrent: item.id == current,
-                            isTrash: false,
-                            palette: palette,
-                            action: { select(item) }
-                        )
-                        .listRowBackground(inDrawer ? Color.clear : palette.surface)
-                        .listRowSeparator(inDrawer ? .hidden : .automatic)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button {
-                                requestArchive(item)
-                            } label: {
-                                Label("移入垃圾桶", systemImage: "archivebox")
-                            }
-                            .tint(Color.vermilion)
-                        }
-                        .contextMenu {
-                            Button(role: .destructive) {
-                                requestArchive(item)
-                            } label: {
-                                Label("移入垃圾桶", systemImage: "archivebox")
-                            }
-                        }
-                    }
-                } header: {
-                    Text("\(items.count) 条空白会话")
-                        .font(.footnote.weight(.medium).monospacedDigit())
-                        .foregroundStyle(palette.secondaryInk)
-                        .textCase(nil)
-                        .contentTransition(.numericText(value: Double(items.count)))
-                } footer: {
-                    Text("这些记录在服务器上暂无消息内容，左滑或长按可归档至垃圾桶。")
-                        .font(.footnote)
-                        .foregroundStyle(palette.tertiaryInk)
-                }
-            }
-        }
-        .modifier(HistoryListStyleModifier(isDrawer: inDrawer))
-        .scrollContentBackground(.hidden)
-        .ultronScrollEdgeSoft(.vertical)
-        .background(palette.paper.ignoresSafeArea())
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: items.map(\.id)
-        )
-        .navigationTitle("空对话")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible, for: .navigationBar)
-        #endif
-    }
-}
-
-private struct TrashConversationsView: View {
-    let items: [Conversation]
-    let loading: Bool
-    let error: String
-    @ObservedObject var channels: ChannelStore
-    let palette: UltronPalette
-    var inDrawer: Bool = false
-    let load: () -> Void
-    let restore: (Conversation) -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        List {
-            Section {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "arrow.uturn.backward.circle.fill")
-                        .foregroundStyle(Color.jade)
-                        .font(.body)
-                        .padding(.top, 1)
-                    Text("这里是 Hermes 服务器上的已归档对话。轻点任意一条即可恢复，不会永久删除原始消息。")
-                        .font(.footnote)
-                        .foregroundStyle(palette.secondaryInk)
-                        .lineSpacing(3)
-                }
-                .padding(.vertical, 4)
-                .listRowBackground(palette.jadeWash)
-            }
-
-            if !error.isEmpty {
-                Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(error).font(.subheadline).foregroundStyle(palette.ink)
-                        Button("再试一次", action: load)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(Color.vermilion)
-                    }
-                    .listRowBackground(palette.surface)
-                }
-            }
-
-            if loading && items.isEmpty {
-                Section {
-                    HStack(spacing: 12) {
-                        AssistantMark(breathing: true)
-                            .frame(width: 22, height: 22)
-                        Text("正在读取已归档对话…")
-                            .font(.subheadline)
-                            .foregroundStyle(palette.secondaryInk)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 32)
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                }
-            } else if items.isEmpty {
-                Section {
-                    Text("垃圾桶目前是空的")
-                        .font(.subheadline)
-                        .foregroundStyle(palette.secondaryInk)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 36)
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                }
-            } else {
-                Section {
-                    ForEach(items) { item in
-                        ConversationRow(
-                            item: item,
-                            profile: channels.profile(for: item.id),
-                            isCurrent: false,
-                            isTrash: true,
-                            palette: palette,
-                            action: { restore(item) }
-                        )
-                        .listRowBackground(inDrawer ? Color.clear : palette.surface)
-                        .listRowSeparator(inDrawer ? .hidden : .automatic)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            Button {
-                                restore(item)
-                            } label: {
-                                Label("恢复", systemImage: "arrow.uturn.backward")
-                            }
-                            .tint(Color.jade)
-                        }
-                        .contextMenu {
-                            Button {
-                                restore(item)
-                            } label: {
-                                Label("恢复对话", systemImage: "arrow.uturn.backward")
-                            }
-                        }
-                    }
-                } header: {
-                    Text("已归档 · \(items.count) 条")
-                        .font(.footnote.weight(.medium).monospacedDigit())
-                        .foregroundStyle(palette.secondaryInk)
-                        .textCase(nil)
-                        .contentTransition(.numericText(value: Double(items.count)))
-                }
-            }
-        }
-        .modifier(HistoryListStyleModifier(isDrawer: inDrawer))
-        .scrollContentBackground(.hidden)
-        .ultronScrollEdgeSoft(.vertical)
-        .background(palette.paper.ignoresSafeArea())
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: items.map(\.id)
-        )
-        .refreshable { load() }
-        .navigationTitle("垃圾桶")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible, for: .navigationBar)
-        #endif
-        .onAppear {
-            if items.isEmpty && !loading {
-                load()
-            }
-        }
     }
 }

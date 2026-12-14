@@ -52,6 +52,7 @@ struct SettingsView: View {
         case appearance
         case haptics
         case linkMode
+        case cloudSync
         case memory
         case shareLocation
         case snapshotCache
@@ -61,11 +62,11 @@ struct SettingsView: View {
         var searchKeywords: [String] {
             switch self {
             case .accountAndNetwork:
-                return ["账户", "连接", "直连", "https", "HTTPS", "mtls", "mTLS", "证书", "客户端证书", "p12", "pfx", "ultroncert", "base64", "Base64", "指纹", "sha256", "authentik", "Authentik", "登录", "端点", "代理", "诊断", "account", "network", "transport", "tls"]
+                return ["账户", "连接", "直连", "https", "HTTPS", "mtls", "mTLS", "证书", "客户端证书", "p12", "pfx", "ultroncert", "base64", "Base64", "指纹", "sha256", "authentik", "Authentik", "登录", "端点", "代理", "诊断", "同步", "云端同步", "VPS", "vps", "备份", "Google Drive", "google drive", "USER.md", "account", "network", "transport", "tls", "sync", "backup"]
             case .rules:
-                return ["规则", "rules", "边界", "约束", "示例", "任务", "个人助理"]
+                return ["规则", "rules", "边界", "约束", "示例", "任务", "个人助理", "同步", "VPS", "USER.md"]
             case .communicationTone:
-                return ["沟通风格", "语气", "风格", "精炼", "温和", "陪伴", "回复语气", "tone", "style", "concise", "warm", "companion", "个人助理"]
+                return ["沟通风格", "语气", "风格", "精炼", "温和", "陪伴", "回复语气", "tone", "style", "concise", "warm", "companion", "个人助理", "同步", "VPS"]
             case .capabilities:
                 return ["端侧数据", "能力", "日历", "提醒", "任务", "待办", "健康", "通讯录", "生日", "通知", "语音", "capabilities"]
             case .quietHours:
@@ -80,8 +81,10 @@ struct SettingsView: View {
                 return ["触感反馈", "触感", "震动", "haptics", "体验"]
             case .linkMode:
                 return ["链接打开方式", "链接", "浏览器", "safari", "应用内", "links", "体验"]
+            case .cloudSync:
+                return ["云端同步", "同步", "VPS", "vps", "备份", "加密备份", "Google Drive", "google drive", "USER.md", "跨设备", "cloud", "sync", "backup", "隐私"]
             case .memory:
-                return ["记忆", "时间线", "chronicle", "来源", "从对话生成记忆", "偏好", "账本", "memory", "隐私"]
+                return ["记忆", "时间线", "chronicle", "来源", "从对话生成记忆", "偏好", "账本", "memory", "同步", "云端同步", "VPS", "备份", "Google Drive", "USER.md", "跨设备", "隐私"]
             case .shareLocation:
                 return ["共享位置", "位置", "城市", "大致区域", "时区", "location", "隐私"]
             case .snapshotCache:
@@ -112,7 +115,12 @@ struct SettingsView: View {
     let diagnosticNote: String?
     let onTransportConfigChanged: (() -> Void)?
     let onProbeConnection: (() async throws -> Int)?
+    @ObservedObject private var cloudSync: CloudSyncEngine
+    private let hasCloudSync: Bool
+    let onSyncNow: (() -> Void)?
     private let isPreviewIsolated: Bool
+
+    private static let fallbackCloudSync = CloudSyncEngine(inMemory: true)
 
     @AppStorage(UltronSettingsKeys.speakReplies) private var speakReplies = false
     @AppStorage(UltronSettingsKeys.appearance) private var appearanceMode = "system"
@@ -154,7 +162,9 @@ struct SettingsView: View {
         onProbeConnection: (() async throws -> Int)? = nil,
         initialLatencyMs: Int? = nil,
         previewMTLSConfiguration: MTLSConfiguration? = nil,
-        previewMTLSIdentity: MTLSIdentitySummary? = nil
+        previewMTLSIdentity: MTLSIdentitySummary? = nil,
+        cloudSync: CloudSyncEngine? = nil,
+        onSyncNow: (() -> Void)? = nil
     ) {
         self.live = live
         self.configured = configured
@@ -174,6 +184,9 @@ struct SettingsView: View {
         self.diagnosticNote = diagnosticNote
         self.onTransportConfigChanged = onTransportConfigChanged
         self.onProbeConnection = onProbeConnection
+        self._cloudSync = ObservedObject(wrappedValue: cloudSync ?? Self.fallbackCloudSync)
+        self.hasCloudSync = cloudSync != nil
+        self.onSyncNow = onSyncNow
 
         #if DEBUG
         let previewIsolated = previewMTLSConfiguration != nil
@@ -181,6 +194,7 @@ struct SettingsView: View {
             || initialDestination == .directMTLS
             || memoryStore.inMemory
             || lifeRhythm.inMemory
+            || (cloudSync?.inMemory ?? false)
         #else
         let previewIsolated = false
         #endif
@@ -244,9 +258,11 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.1"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
-        return build.isEmpty ? ver : "\(ver) (\(build))"
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "2.0.0"
+        let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "18"
+        return "\(ver) (\(build))"
     }
 
     private var isEndpointValid: Bool {
@@ -326,7 +342,17 @@ struct SettingsView: View {
         searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func isItemAvailable(_ item: RootItem) -> Bool {
+        switch item {
+        case .cloudSync:
+            return hasCloudSync
+        default:
+            return true
+        }
+    }
+
     private func matches(_ item: RootItem) -> Bool {
+        guard isItemAvailable(item) else { return false }
         guard !trimmedQuery.isEmpty else { return true }
         return item.searchKeywords.contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
     }
@@ -373,7 +399,7 @@ struct SettingsView: View {
                             }
                         }
 
-                        let privacyItems = visibleItems(in: [.memory, .shareLocation, .snapshotCache])
+                        let privacyItems = visibleItems(in: [.cloudSync, .memory, .shareLocation, .snapshotCache])
                         if !privacyItems.isEmpty {
                             settingsGroup(title: "隐私") {
                                 renderRows(privacyItems)
@@ -429,6 +455,10 @@ struct SettingsView: View {
                 UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
                 value: memoryStore.defaultTone
             )
+            .animation(
+                UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
+                value: cloudSync.status
+            )
             .onAppear {
                 if !isPreviewIsolated {
                     mtlsConfig = MTLSConfigStore.load()
@@ -449,7 +479,7 @@ struct SettingsView: View {
                     onForget()
                 }
             } message: {
-                Text("仅移除此设备上的登录凭据、续聊指针与本机缓存，服务器上的历史对话不会删除。")
+                Text("仅移除此设备上的登录凭据、续聊指针与本机缓存，私网 VPS 上的历史对话与跨设备同步数据不会删除。")
             }
         }
         .tint(palette.ink)
@@ -539,7 +569,7 @@ struct SettingsView: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(palette.ink)
 
-            Text("试试搜索「规则」「沟通风格」「时间线」「HTTPS」或「安静时段」")
+            Text("试试搜索「云端同步」「规则」「沟通风格」「记忆」「HTTPS」或「安静时段」")
                 .font(.caption)
                 .foregroundStyle(palette.secondaryInk)
         }
@@ -616,6 +646,17 @@ struct SettingsView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(SettingsRowButtonStyle(palette: palette))
+
+            if hasCloudSync {
+                SettingsCardDivider(palette: palette, leadingInset: 52)
+                SettingsCloudSyncRow(
+                    cloudSync: cloudSync,
+                    palette: palette,
+                    hapticsEnabled: hapticsEnabled,
+                    showDescription: false,
+                    onSyncNow: onSyncNow
+                )
+            }
         }
     }
 
@@ -763,12 +804,22 @@ struct SettingsView: View {
                 }
             }
 
+        case .cloudSync:
+            SettingsCloudSyncRow(
+                cloudSync: cloudSync,
+                palette: palette,
+                hapticsEnabled: hapticsEnabled,
+                showDescription: true,
+                onSyncNow: onSyncNow
+            )
+
         case .memory:
             let prefCount = memoryStore.enabledPreferenceEntries.count
             NavigationLink(value: Destination.memoryPrivacy) {
                 SettingsNavRowContent(
                     icon: "brain.head.profile",
                     title: "记忆",
+                    subtitle: "跨设备同步至私网 VPS · 写入 Hermes USER.md",
                     trailing: prefCount > 0 ? "\(prefCount) 条" : nil,
                     palette: palette
                 )
@@ -1024,7 +1075,10 @@ struct SettingsView: View {
                     navigationPath.append(.scratchpad)
                 },
                 onTransportConfigChanged: onTransportConfigChanged,
-                onProbeConnection: onProbeConnection
+                onProbeConnection: onProbeConnection,
+                cloudSync: cloudSync,
+                hasCloudSync: hasCloudSync,
+                onSyncNow: onSyncNow
             )
 
         case .rules:
@@ -1060,7 +1114,9 @@ struct SettingsView: View {
             MemoryPrivacySettingsView(
                 memoryStore: memoryStore,
                 hapticsEnabled: hapticsEnabled,
-                palette: palette
+                palette: palette,
+                cloudSync: hasCloudSync ? cloudSync : nil,
+                onSyncNow: onSyncNow
             ) {
                 fireTapHaptic()
                 navigationPath.append(.memoryLedger)
@@ -1336,6 +1392,194 @@ private struct SettingsMenuRow<MenuContent: View>: View {
     }
 }
 
+private struct SettingsCloudSyncRow: View {
+    @ObservedObject var cloudSync: CloudSyncEngine
+    let palette: UltronPalette
+    let hapticsEnabled: Bool
+    var showDescription: Bool = false
+    var onSyncNow: (() -> Void)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let relativeSyncFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.unitsStyle = .full
+        return formatter
+    }()
+
+    private var isSyncing: Bool {
+        cloudSync.status == .syncing
+    }
+
+    private var statusIconName: String {
+        switch cloudSync.status {
+        case .idle:
+            return cloudSync.hasPendingChanges ? "icloud.and.arrow.up" : "icloud"
+        case .syncing:
+            return "arrow.triangle.2.circlepath.icloud"
+        case .synced:
+            return cloudSync.hasPendingChanges ? "icloud.and.arrow.up" : "checkmark.icloud"
+        case .offline:
+            return "icloud.slash"
+        }
+    }
+
+    private var statusTintColor: Color {
+        switch cloudSync.status {
+        case .synced:
+            return cloudSync.hasPendingChanges ? Color.amberWarm : Color.jade
+        case .offline:
+            return Color.amberWarm
+        case .idle:
+            return cloudSync.hasPendingChanges ? Color.amberWarm : palette.ink.opacity(0.76)
+        case .syncing:
+            return palette.ink.opacity(0.76)
+        }
+    }
+
+    private var statusDotColor: Color {
+        switch cloudSync.status {
+        case .synced:
+            return cloudSync.hasPendingChanges ? Color.amberWarm : Color.jade
+        case .offline:
+            return Color.amberWarm
+        case .idle:
+            return cloudSync.hasPendingChanges ? Color.amberWarm : palette.tertiaryInk
+        case .syncing:
+            return palette.secondaryInk
+        }
+    }
+
+    static func statusTitle(for cloudSync: CloudSyncEngine) -> String {
+        if case .synced = cloudSync.status, cloudSync.hasPendingChanges {
+            return "等待同步"
+        }
+        return cloudSync.statusSummary
+    }
+
+    private var statusTitle: String {
+        Self.statusTitle(for: cloudSync)
+    }
+
+    private var statusSubtitle: String {
+        switch cloudSync.status {
+        case .synced where !cloudSync.hasPendingChanges:
+            return "已同步至 VPS · 每日加密备份至 Google Drive"
+        case .syncing:
+            return "正在同步至私网 VPS · 每日加密备份至 Google Drive"
+        case .offline:
+            return "离线暂存，连网后自动同步至 VPS · 每日加密备份至 Google Drive"
+        case .synced, .idle:
+            return "私网 VPS 跨设备同步 · 每日加密备份至 Google Drive"
+        }
+    }
+
+    static func lastSyncedText(for cloudSync: CloudSyncEngine, now: Date) -> String {
+        let syncDate: Date?
+        if case .synced(let date) = cloudSync.status {
+            syncDate = date
+        } else {
+            syncDate = cloudSync.lastSyncedAt
+        }
+        guard let syncDate else { return "尚未同步" }
+        let elapsed = now.timeIntervalSince(syncDate)
+        if elapsed >= -5 && elapsed < 60 { return "刚刚" }
+        return relativeSyncFormatter.localizedString(for: syncDate, relativeTo: now)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .center, spacing: 12) {
+                SettingsMonoIcon(statusIconName, palette: palette, tintOverride: statusTintColor)
+                    .symbolEffect(.pulse, options: .repeating, isActive: isSyncing && !reduceMotion)
+                    .contentTransition(.symbolEffect(.replace))
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 6.5, height: 6.5)
+
+                    Text(statusTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .contentTransition(.opacity)
+                }
+
+                Spacer(minLength: 8)
+
+                syncNowButton
+            }
+
+            VStack(alignment: .leading, spacing: 4.5) {
+                Text(statusSubtitle)
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    HStack(spacing: 6) {
+                        Text("上次同步：\(Self.lastSyncedText(for: cloudSync, now: context.date))")
+                        Text("·")
+                        Text("修订号 #\(cloudSync.revision)")
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(palette.tertiaryInk)
+                    .contentTransition(.opacity)
+                }
+
+                if showDescription {
+                    Text("所有频道、任务、记忆、规则与语气设置会跨设备同步至私网 VPS、写入 Hermes USER.md，并由 VPS 每日加密备份至 Google Drive。")
+                        .font(.caption)
+                        .foregroundStyle(palette.tertiaryInk)
+                        .lineSpacing(2.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 2)
+                }
+            }
+            .padding(.leading, 36)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
+    }
+
+    private var syncNowButton: some View {
+        Button {
+            guard !isSyncing else { return }
+            if hapticsEnabled { Haptics.soft() }
+            onSyncNow?()
+        } label: {
+            HStack(spacing: 5) {
+                if isSyncing {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                Text(isSyncing ? "同步中" : "立即同步")
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(
+                isSyncing
+                    ? palette.tertiaryInk
+                    : (onSyncNow == nil ? palette.secondaryInk : palette.ink.opacity(0.86))
+            )
+            .padding(.horizontal, 10.5)
+            .padding(.vertical, 5.5)
+            .background(palette.surfaceSoft, in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(palette.hairline, lineWidth: 0.65)
+            )
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.96))
+        .disabled(isSyncing || onSyncNow == nil)
+        .accessibilityLabel(isSyncing ? "正在同步至 VPS" : "立即同步至 VPS")
+    }
+}
+
 // MARK: - Subpage 1: Account & Direct HTTPS + mTLS Transport Settings
 
 private struct PendingPKCS12Import: Identifiable {
@@ -1379,6 +1623,9 @@ private struct AccountAndTransportSettingsView: View {
     let onOpenScratchpad: () -> Void
     let onTransportConfigChanged: (() -> Void)?
     let onProbeConnection: (() async throws -> Int)?
+    @ObservedObject var cloudSync: CloudSyncEngine
+    let hasCloudSync: Bool
+    let onSyncNow: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focusedField: MTLSField?
@@ -1423,7 +1670,10 @@ private struct AccountAndTransportSettingsView: View {
         onRequestForget: @escaping () -> Void,
         onOpenScratchpad: @escaping () -> Void,
         onTransportConfigChanged: (() -> Void)?,
-        onProbeConnection: (() async throws -> Int)?
+        onProbeConnection: (() async throws -> Int)?,
+        cloudSync: CloudSyncEngine,
+        hasCloudSync: Bool,
+        onSyncNow: (() -> Void)?
     ) {
         self.live = live
         self.configured = configured
@@ -1444,6 +1694,9 @@ private struct AccountAndTransportSettingsView: View {
         self.onOpenScratchpad = onOpenScratchpad
         self.onTransportConfigChanged = onTransportConfigChanged
         self.onProbeConnection = onProbeConnection
+        self.cloudSync = cloudSync
+        self.hasCloudSync = hasCloudSync
+        self.onSyncNow = onSyncNow
         _endpointDraft = State(initialValue: mtlsConfig.wrappedValue.endpoint)
         _pinDraft = State(initialValue: mtlsConfig.wrappedValue.serverCertSHA256Pin)
         _showServerPinSection = State(initialValue: !mtlsConfig.wrappedValue.serverCertSHA256Pin.isEmpty)
@@ -1650,7 +1903,12 @@ private struct AccountAndTransportSettingsView: View {
                 // 6. Authentik Account
                 authentikSection
 
-                // 7. Collapsible Sanitized Technical Diagnostics
+                // 7. Cross-Device VPS Cloud Sync & Google Drive Backup
+                if hasCloudSync {
+                    cloudSyncSection
+                }
+
+                // 8. Collapsible Sanitized Technical Diagnostics
                 diagnosticsSection
 
                 if !effectiveConfigured && !live {
@@ -2764,6 +3022,38 @@ private struct AccountAndTransportSettingsView: View {
         }
     }
 
+    // MARK: - Cloud Sync & Encrypted Backup Section
+
+    private var cloudSyncSection: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("云端同步与备份")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(palette.secondaryInk)
+                .padding(.horizontal, 6)
+
+            VStack(spacing: 0) {
+                SettingsCloudSyncRow(
+                    cloudSync: cloudSync,
+                    palette: palette,
+                    hapticsEnabled: hapticsEnabled,
+                    showDescription: false,
+                    onSyncNow: onSyncNow
+                )
+            }
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(palette.hairline, lineWidth: 0.6)
+            )
+
+            Text("所有频道、任务、记忆、规则与语气设置会跨设备同步至私网 VPS、写入 Hermes USER.md，并由 VPS 每日加密备份至 Google Drive。")
+                .font(.caption)
+                .foregroundStyle(palette.tertiaryInk)
+                .lineSpacing(2.5)
+                .padding(.horizontal, 8)
+        }
+    }
+
     // MARK: - Collapsible Sanitized Technical Diagnostics
 
     private var diagnosticsSection: some View {
@@ -2817,6 +3107,18 @@ private struct AccountAndTransportSettingsView: View {
                     }
                     if let diagnosticNote, !diagnosticNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         diagnosticRow(label: "状态摘要", value: diagnosticNote)
+                    }
+                    if hasCloudSync {
+                        diagnosticRow(
+                            label: "云端同步",
+                            value: "\(SettingsCloudSyncRow.statusTitle(for: cloudSync)) · 修订号 #\(cloudSync.revision)",
+                            monospaced: true
+                        )
+                        diagnosticRow(
+                            label: "上次同步",
+                            value: SettingsCloudSyncRow.lastSyncedText(for: cloudSync, now: Date()),
+                            monospaced: true
+                        )
                     }
                     diagnosticRow(label: "客户端版本", value: appVersion, monospaced: true)
 
@@ -3369,7 +3671,7 @@ struct RulesSettingsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 // Top card: Duet-style explanation + "+ 添加规则" row
                 VStack(spacing: 0) {
-                    Text("规则会告诉 Ultron 哪些事不该做，以及何时需要询问您。")
+                    Text("规则会告诉 Ultron 哪些事不该做，以及何时需要询问您；已保存的规则会自动跨设备同步至私网 VPS 并写入 Hermes USER.md。")
                         .font(.subheadline)
                         .foregroundStyle(palette.secondaryInk)
                         .lineSpacing(3.5)
@@ -3729,7 +4031,7 @@ private struct RuleEditorSheet: View {
                             .stroke(palette.hairline, lineWidth: 0.7)
                     )
 
-                    Text("仅保存在本机账本中，启用的规则会在你附带偏好或生成晨报时明确告知 Ultron 遵守。")
+                    Text("保存后会自动跨设备同步至私网 VPS 并写入 Hermes USER.md，启用的规则将在对话与晨报中持续生效。")
                         .font(.caption)
                         .foregroundStyle(palette.tertiaryInk)
                         .lineSpacing(2.5)
@@ -3911,7 +4213,7 @@ struct QuietHoursSettingsView: View {
                             .stroke(palette.hairline, lineWidth: 0.6)
                     )
 
-                    Text("当前安静时段 \(lifeRhythm.quietHoursSummary)（目标睡眠约 \(String(format: "%.1f", lifeRhythm.schedule.targetSleepHours)) 小时）。修改后将实时重算有效晚睡锚点，不丢弃已有手工记录。")
+                    Text("当前安静时段 \(lifeRhythm.quietHoursSummary)（目标睡眠约 \(String(format: "%.1f", lifeRhythm.schedule.targetSleepHours)) 小时）。修改后将自动跨设备同步至私网 VPS，并实时重算有效晚睡锚点，不丢弃已有手工记录。")
                         .font(.caption)
                         .foregroundStyle(palette.tertiaryInk)
                         .lineSpacing(2.5)
@@ -4209,7 +4511,12 @@ struct MemoryPrivacySettingsView: View {
     @ObservedObject var memoryStore: MemoryStore
     var hapticsEnabled: Bool = true
     var paletteOverride: UltronPalette? = nil
+    @ObservedObject private var cloudSync: CloudSyncEngine
+    private let hasCloudSync: Bool
+    var onSyncNow: (() -> Void)? = nil
     var onOpenLedger: (() -> Void)? = nil
+
+    private static let fallbackCloudSync = CloudSyncEngine(inMemory: true)
 
     @Environment(\.colorScheme) private var scheme
 
@@ -4217,11 +4524,16 @@ struct MemoryPrivacySettingsView: View {
         memoryStore: MemoryStore,
         hapticsEnabled: Bool = true,
         palette: UltronPalette? = nil,
+        cloudSync: CloudSyncEngine? = nil,
+        onSyncNow: (() -> Void)? = nil,
         onOpenLedger: (() -> Void)? = nil
     ) {
         self.memoryStore = memoryStore
         self.hapticsEnabled = hapticsEnabled
         self.paletteOverride = palette
+        self._cloudSync = ObservedObject(wrappedValue: cloudSync ?? Self.fallbackCloudSync)
+        self.hasCloudSync = cloudSync != nil
+        self.onSyncNow = onSyncNow
         self.onOpenLedger = onOpenLedger
     }
 
@@ -4236,12 +4548,37 @@ struct MemoryPrivacySettingsView: View {
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 20) {
+                // Cloud sync status card
+                if hasCloudSync {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("云端同步与备份")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(palette.secondaryInk)
+                            .padding(.horizontal, 6)
+
+                        VStack(spacing: 0) {
+                            SettingsCloudSyncRow(
+                                cloudSync: cloudSync,
+                                palette: palette,
+                                hapticsEnabled: hapticsEnabled,
+                                showDescription: false,
+                                onSyncNow: onSyncNow
+                            )
+                        }
+                        .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .stroke(palette.hairline, lineWidth: 0.6)
+                        )
+                    }
+                }
+
                 // Toggle card: "从对话生成记忆"
                 VStack(spacing: 0) {
                     SettingsToggleRow(
                         icon: "sparkles",
                         title: "从对话生成记忆",
-                        subtitle: "在发送消息时于本机轻量识别长期偏好建议，由您点击确认后才写入账本，不额外调用模型。",
+                        subtitle: "在发送消息时轻量识别长期偏好建议，由您点击确认后写入云端同步记忆，不额外调用模型。",
                         isOn: $memoryStore.autoExtractCandidates,
                         tint: toggleTint,
                         palette: palette
@@ -4262,7 +4599,7 @@ struct MemoryPrivacySettingsView: View {
                             SettingsNavRowContent(
                                 icon: "person.text.rectangle",
                                 title: "个人记忆账本",
-                                subtitle: "查看、逐条开关、编辑或删除全部本机偏好与规则",
+                                subtitle: "查看、逐条开关、编辑或删除跨设备同步的偏好与规则",
                                 trailing: "已启用 \(memoryStore.enabledEntries.count) 条",
                                 palette: palette
                             )
@@ -4275,7 +4612,7 @@ struct MemoryPrivacySettingsView: View {
                             SettingsNavRowContent(
                                 icon: "person.text.rectangle",
                                 title: "个人记忆账本",
-                                subtitle: "查看、逐条开关、编辑或删除全部本机偏好与规则",
+                                subtitle: "查看、逐条开关、编辑或删除跨设备同步的偏好与规则",
                                 trailing: "已启用 \(memoryStore.enabledEntries.count) 条",
                                 palette: palette
                             )
@@ -4289,16 +4626,16 @@ struct MemoryPrivacySettingsView: View {
                         .stroke(palette.hairline, lineWidth: 0.6)
                 )
 
-                // Local transparency explanation card
+                // Cross-device cloud sync & encrypted backup explanation card
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         SettingsMonoIcon("lock.shield", palette: palette)
-                        Text("本机透明存储说明")
+                        Text("跨设备云端同步与备份")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(palette.ink)
                     }
 
-                    Text("所有记忆与行为规则仅存储在这台设备本地，不会同步至第三方云端，也不会在后台静默上传。只有在您显式附带偏好、或主动发起「今日晨报」与「晚间语音卸载」时，已启用条目才会以明文附带给你的私有 Hermes 助理。")
+                    Text("所有频道、任务、记忆、规则与语气设置都会跨设备同步至你的私网 VPS、写入 Hermes USER.md，并由 VPS 每日加密备份至 Google Drive。除你的私有服务器与加密备份外，不会上传至任何第三方服务；已启用的偏好与规则将在对话、晨报与晚间语音卸载时持续生效。")
                         .font(.caption)
                         .foregroundStyle(palette.secondaryInk)
                         .lineSpacing(3)

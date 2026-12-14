@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 #if os(iOS)
 import UIKit
 import SafariServices
@@ -97,6 +98,184 @@ private struct ScrollBottomMetrics: Equatable {
     let canScroll: Bool
 }
 
+@MainActor
+@Observable
+private final class TimestampRevealModel {
+    var offset: CGFloat = 0
+    var isDragging = false
+
+    // Unified single-pan per-row quote swipe state (mutates only the active hit row)
+    var quoteLineID: UUID? = nil
+    var quoteOffset: CGFloat = 0
+    var quoteDidCrossThreshold = false
+
+    func reset(animated: Bool = false, reduceMotion: Bool = false) {
+        isDragging = false
+        quoteDidCrossThreshold = false
+        if animated {
+            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                offset = 0
+                quoteOffset = 0
+                quoteLineID = nil
+            }
+        } else {
+            offset = 0
+            quoteOffset = 0
+            quoteLineID = nil
+        }
+    }
+}
+
+@MainActor
+@Observable
+private final class DrawerMotionModel {
+    var dragOffset: CGFloat = 0
+    var isDragging = false
+    @ObservationIgnored var dragAnchorX: CGFloat = 0
+    @ObservationIgnored var dragRejected = false
+
+    func reset(animated: Bool = false, reduceMotion: Bool = false) {
+        isDragging = false
+        dragAnchorX = 0
+        dragRejected = false
+        if animated {
+            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                dragOffset = 0
+            }
+        } else {
+            dragOffset = 0
+        }
+    }
+}
+
+/// Plain non-observed reference box so high-frequency scroll geometry ticks never invalidate `Home.body`.
+@MainActor
+private final class ScrollMetricsBox {
+    var metrics = ScrollBottomMetrics(
+        offsetYBucket: 0,
+        distanceBucket: 0,
+        safeViewportBucket: 0,
+        isNearBottom: true,
+        isFarFromBottom: false,
+        canScroll: false
+    )
+    var pinnedToBottom = true
+    var userDragging = false
+    var scrollPhaseActive = false
+    var programmaticScrollUntil: Date = .distantPast
+    var dockLastOffsetY: CGFloat? = nil
+    var dockDeltaAccumulator: CGFloat = 0
+    var dockMorphSuppressUntil: Date = .distantPast
+
+    func reset() {
+        metrics = ScrollBottomMetrics(
+            offsetYBucket: 0,
+            distanceBucket: 0,
+            safeViewportBucket: 0,
+            isNearBottom: true,
+            isFarFromBottom: false,
+            canScroll: false
+        )
+        pinnedToBottom = true
+        userDragging = false
+        scrollPhaseActive = false
+        programmaticScrollUntil = .distantPast
+        dockLastOffsetY = nil
+        dockDeltaAccumulator = 0
+    }
+}
+
+/// Plain non-observed frame map for hit-testing a single list-level horizontal quote-swipe recognizer.
+@MainActor
+private final class MessageRowFrameRegistry {
+    private var frames: [UUID: CGRect] = [:]
+
+    func setFrame(_ rect: CGRect, for id: UUID) {
+        frames[id] = rect
+    }
+
+    func removeFrame(for id: UUID) {
+        frames.removeValue(forKey: id)
+    }
+
+    func clear() {
+        frames.removeAll(keepingCapacity: true)
+    }
+
+    func hitTestLineID(atGlobalPoint point: CGPoint) -> UUID? {
+        for (id, rect) in frames where rect.contains(point) {
+            return id
+        }
+        var bestID: UUID?
+        var bestDist: CGFloat = 14
+        for (id, rect) in frames {
+            let dy: CGFloat
+            if point.y < rect.minY {
+                dy = rect.minY - point.y
+            } else if point.y > rect.maxY {
+                dy = point.y - rect.maxY
+            } else {
+                dy = 0
+            }
+            if dy < bestDist {
+                bestDist = dy
+                bestID = id
+            }
+        }
+        return bestID
+    }
+}
+
+/// Plain non-observed wrapper so `VoiceCaptureEngine`'s 30–60Hz `audioLevel`/`elapsedSeconds`
+/// updates never invalidate `Home.body`; only leaf meter views observe `engine`.
+@MainActor
+private final class VoiceEngineBox {
+    let engine: VoiceCaptureEngine
+    init(inMemory: Bool) {
+        self.engine = VoiceCaptureEngine(inMemory: inMemory)
+    }
+}
+
+/// Cached user-message parsing (`StructuredUserMessage.parse` + quoted reply split).
+private enum UltronMessageMemo {
+    struct ParsedUserPayload {
+        let parsed: StructuredUserMessage
+        let quote: String?
+        let displayBody: String
+    }
+
+    private final class PayloadBox {
+        let value: ParsedUserPayload
+        init(_ value: ParsedUserPayload) { self.value = value }
+    }
+
+    private static let cache: NSCache<NSString, PayloadBox> = {
+        let c = NSCache<NSString, PayloadBox>()
+        c.countLimit = 512
+        c.totalCostLimit = 2 << 20
+        return c
+    }()
+
+    static func userPayload(
+        for rawText: String,
+        splitQuote: (String) -> (quote: String?, body: String)
+    ) -> ParsedUserPayload {
+        let key = rawText as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit.value
+        }
+        let parsed = StructuredUserMessage.parse(rawText)
+        let split = splitQuote(parsed.displayText)
+        let rawDisplayBody = split.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayBody = rawDisplayBody.isEmpty
+            ? (parsed.attachments.first?.title ?? parsed.previewTitle)
+            : rawDisplayBody
+        let payload = ParsedUserPayload(parsed: parsed, quote: split.quote, displayBody: displayBody)
+        cache.setObject(PayloadBox(payload), forKey: key, cost: rawText.utf8.count)
+        return payload
+    }
+}
+
 private enum MainTab: String, CaseIterable, Identifiable, Hashable {
     case chat
     case today
@@ -112,19 +291,27 @@ private enum MainTab: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
+    var headerTitle: String {
+        switch self {
+        case .chat: return "对话"
+        case .today: return "任务"
+        case .memory: return "记忆与规则"
+        }
+    }
+
     var icon: String {
         switch self {
-        case .chat: return "bubble.left.and.bubble.right"
+        case .chat: return "bubble.left"
         case .today: return "checklist"
-        case .memory: return "brain"
+        case .memory: return "brain.head.profile"
         }
     }
 
     var activeIcon: String {
         switch self {
-        case .chat: return "bubble.left.and.bubble.right.fill"
+        case .chat: return "bubble.left.fill"
         case .today: return "checklist"
-        case .memory: return "brain.fill"
+        case .memory: return "brain.head.profile.fill"
         }
     }
 }
@@ -220,10 +407,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     // Primary tab & scroll-morphing bottom Liquid Glass Dock state
     @State private var selectedTab: MainTab
     @State private var dockCollapsedByScroll: Bool
-    @State private var dockLastOffsetY: CGFloat? = nil
-    @State private var dockDeltaAccumulator: CGFloat = 0
-    @State private var dockMorphSuppressUntil: Date = .distantPast
-    @State private var scrollPhaseActive = false
     @State private var memoryAddTrigger = 0
 
     // Conversation state
@@ -234,6 +417,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var currentTitle: String?
     @State private var currentSessionDate: Date?
     @State private var switchingToSessionID: String?
+    @State private var pendingRestoreSessionID: String?
+    @State private var syncTaskSessionID: String?
     @State private var confirmedEmpty = false
     @State private var isSending = false
     @State private var syncState: SyncState = .idle
@@ -256,19 +441,22 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var previewMemoryDisplayMode: MemoryDisplayMode = .chronicle
     #endif
 
-    // Channel metadata & staging state (real Hermes session ID -> lightweight local appearance)
+    // Channel metadata & staging state (real Hermes session ID -> lightweight cloud-synced appearance)
     @StateObject private var channels: ChannelStore
     @State private var pendingChannel: PendingChannel?
+    @State private var isComposingInUnboundPrimaryChannel = false
     @State private var channelEditorTarget: ChannelEditorTarget?
     @State private var channelEditorInitialExpanded = false
     @State private var channelEditorInitialFocusInstructions = false
 
-    // On-device read-only context bridge, transparent personal memory, local tasks, life rhythm, voice engine, speech & 0ms snapshot cache
+    // Cloud sync, read-only context bridge, personal memory, tasks, life rhythm, isolated voice engine, speech & 0ms snapshot cache
+    @StateObject private var cloudSync: CloudSyncEngine
     @StateObject private var contextBridge: LocalContextBridge
     @StateObject private var memoryStore: MemoryStore
     @StateObject private var taskStore: TaskStore
     @StateObject private var lifeRhythm: LifeRhythmStore
-    @StateObject private var voiceEngine: VoiceCaptureEngine
+    @State private var voiceEngineBox: VoiceEngineBox
+    @State private var voiceCaptureState: VoiceCaptureEngine.CaptureState = .idle
     @StateObject private var snapshotCache: SnapshotCache
     @StateObject private var replySpeaker = ReplySpeechSpeaker()
     @State private var attachLocalSchedule = false
@@ -300,8 +488,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var activeReplyQuote: ReplyQuoteContext?
     @State private var queuedPrompts: [String] = []
     @State private var queueDrainTask: Task<Void, Never>?
-    @State private var timestampRevealOffset: CGFloat = 0
-    @State private var isDraggingTimestamps = false
+    @State private var timestampReveal = TimestampRevealModel()
+    @State private var rowFrameRegistry = MessageRowFrameRegistry()
+    @State private var cachedFollowUpLineID: UUID?
+    @State private var cachedFollowUpChips: [FollowUpChip] = []
     @State private var newReplyDividerBeforeLineID: UUID?
     @State private var pendingNewReplyDividerForSessionID: String?
     @State private var lastSeenSessionUpdatedAt: [String: Date] = [:]
@@ -319,10 +509,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     // History drawer & archive state
     @State private var showHistory = false
-    @State private var drawerDragOffset: CGFloat = 0
-    @State private var drawerDragAnchorX: CGFloat = 0
-    @State private var isDraggingDrawer = false
-    @State private var drawerDragRejected = false
+    @State private var drawerMotion = DrawerMotionModel()
     @State private var history: [Conversation] = []
     @State private var trashHistory: [Conversation] = []
     @State private var historyLoading = false
@@ -331,6 +518,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var cleanupHistoryTask: Task<Void, Never>?
     @State private var historyTaskGeneration = 0
     @State private var trashLoading = false
+    @State private var pendingTrashReload = false
     @State private var historyError = ""
     @State private var trashError = ""
 
@@ -342,21 +530,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var toastNotice: ToastNotice?
     @State private var toastTask: Task<Void, Never>?
 
-    // Scroll & physical micro-motion state
-    @State private var pinnedToBottom = true
+    // Scroll & physical micro-motion state (high-frequency metrics live in non-observed `scrollBox`)
+    @State private var scrollBox = ScrollMetricsBox()
     @State private var showScrollToBottom = false
     @State private var hasUnreadBelowBottom = false
     @State private var scrollDebounceTask: Task<Void, Never>?
-    @State private var userDragging = false
-    @State private var programmaticScrollUntil: Date = .distantPast
-    @State private var latestScrollMetrics = ScrollBottomMetrics(
-        offsetYBucket: 0,
-        distanceBucket: 0,
-        safeViewportBucket: 0,
-        isNearBottom: true,
-        isFarFromBottom: false,
-        canScroll: false
-    )
     @State private var homeRevealed = false
     @State private var sendPopScale: CGFloat = 1.0
     @State private var hasAppeared = false
@@ -368,20 +546,25 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @FocusState private var typing: Bool
     @FocusState private var typingTask: Bool
 
+    private var voiceEngine: VoiceCaptureEngine { voiceEngineBox.engine }
+
     init() {
         #if DEBUG
         let scene = PreviewScene.current
         let inMemory = scene != nil
         let initialTab: MainTab = {
             switch scene {
-            case .v11TodayHealth, .v12TodayPanoramic, .v12TodayNoWatch, .v15DuetTasks, .v15CalmEmpty: return .today
-            case .v11MemoryTab, .v15DotChronicle: return .memory
-            default: return .chat
+            case .v11TodayHealth, .v12TodayPanoramic, .v12TodayNoWatch, .v15DuetTasks, .v15CalmEmpty, .v200DuetTasks:
+                return .today
+            case .v11MemoryTab, .v15DotChronicle, .v200CloudMemory:
+                return .memory
+            default:
+                return .chat
             }
         }()
         _selectedTab = State(initialValue: initialTab)
         _dockCollapsedByScroll = State(initialValue: scene == .v11ChatScrolled || scene == .v13GlassMorph)
-        _showHistory = State(initialValue: scene == .history)
+        _showHistory = State(initialValue: scene == .history || scene == .v200DuetDrawer)
         _homeRevealed = State(initialValue: inMemory)
         #else
         let inMemory = false
@@ -389,11 +572,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         _dockCollapsedByScroll = State(initialValue: false)
         #endif
         _channels = StateObject(wrappedValue: ChannelStore(inMemory: inMemory))
+        _cloudSync = StateObject(wrappedValue: CloudSyncEngine(inMemory: inMemory))
         _contextBridge = StateObject(wrappedValue: LocalContextBridge(inMemory: inMemory))
         _memoryStore = StateObject(wrappedValue: MemoryStore(inMemory: inMemory))
         _taskStore = StateObject(wrappedValue: TaskStore(inMemory: inMemory))
         _lifeRhythm = StateObject(wrappedValue: LifeRhythmStore(inMemory: inMemory))
-        _voiceEngine = StateObject(wrappedValue: VoiceCaptureEngine(inMemory: inMemory))
+        _voiceEngineBox = State(initialValue: VoiceEngineBox(inMemory: inMemory))
         _snapshotCache = StateObject(wrappedValue: SnapshotCache(inMemory: inMemory))
     }
 
@@ -427,7 +611,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         #if DEBUG
         if isPreviewMode { return previewSessionID }
         #endif
-        return switchingToSessionID ?? gateway.selected
+        return pendingRestoreSessionID ?? switchingToSessionID ?? gateway.selected
     }
 
     private var activeChannelProfile: ChannelProfile? {
@@ -462,7 +646,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var shouldRestrictDrawerToLeftEdge: Bool {
-        selectedTab == .chat && !lines.isEmpty
+        selectedTab == .today || (selectedTab == .chat && !lines.isEmpty)
+    }
+
+    private var cloudSyncDrawerSummary: String {
+        if case .synced = cloudSync.status, cloudSync.hasPendingChanges {
+            return "等待同步"
+        }
+        return cloudSync.statusSummary
     }
 
     private var resolvedPreviewMTLSConfiguration: MTLSConfiguration? {
@@ -621,7 +812,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var isVoiceActive: Bool {
-        voiceEngine.state == .listening || voiceEngine.state == .requesting
+        voiceCaptureState == .listening || voiceCaptureState == .requesting
     }
 
     private var requiresExplicitSyncBeforeSend: Bool {
@@ -724,8 +915,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var headerSubtitle: (text: String, color: Color, pulse: Bool)? {
-        // Custom channels render their breathing status inline inside the center channel capsule.
-        guard activeCustomChannelAppearance == nil else { return nil }
+        // Both primary「全部」and custom project channels render their breathing status inline inside the center capsule.
+        guard !live, activeCustomChannelAppearance == nil else { return nil }
         guard let status = assistantActivityStatus else { return nil }
         return (status, .vermilion, true)
     }
@@ -741,18 +932,22 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         return false
     }
 
-    private var isDockExpanded: Bool {
+    /// Controls ONLY the dock row below the structurally stable composer — never moves the composer's branch.
+    private var showsExpandedDockRow: Bool {
         if selectedTab == .chat && (typing || isChatVoiceActive) { return false }
         if selectedTab == .today && (typingTask || isTaskVoiceActive) { return false }
         return !dockCollapsedByScroll
     }
 
-    private var isChatScrollCollapsedMorph: Bool {
-        selectedTab == .chat && !isDockExpanded && !typing && !isChatVoiceActive
-    }
-
-    private var isTaskScrollCollapsedMorph: Bool {
-        selectedTab == .today && !isDockExpanded && !typingTask && !isTaskVoiceActive
+    /// Controls ONLY the leading scroll-collapsed droplet beside the structurally stable composer.
+    private var showsCollapsedDroplet: Bool {
+        if selectedTab == .chat {
+            return dockCollapsedByScroll && !typing && !isChatVoiceActive
+        }
+        if selectedTab == .today {
+            return dockCollapsedByScroll && !typingTask && !isTaskVoiceActive
+        }
+        return false
     }
 
     // MARK: - Transitions
@@ -812,11 +1007,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .onReceive(NotificationCenter.default.publisher(for: UltronIntentActionBridge.didReceiveActionNotification)) { _ in
                 handlePendingIntentAction()
             }
-            .onChange(of: voiceEngine.transcript) { _, newText in
-                guard voiceEngine.isListening else { return }
+            .onReceive(voiceEngine.$transcript.removeDuplicates()) { newText in
+                guard voiceCaptureState == .listening else { return }
                 syncLiveVoiceTranscript(newText)
             }
-            .onChange(of: voiceEngine.state) { oldState, newState in
+            .onReceive(voiceEngine.$state.removeDuplicates()) { newState in
+                let oldState = voiceCaptureState
+                guard oldState != newState else { return }
+                voiceCaptureState = newState
                 handleVoiceEngineStateChange(oldState: oldState, newState: newState)
             }
             .onChange(of: phase) { _, state in
@@ -901,30 +1099,32 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private var drawerStageContainer: some View {
         GeometryReader { geo in
             let drawerWidth = max(260, min(330, floor(geo.size.width * 0.82)))
-            let rawOffset = (showHistory ? drawerWidth : 0) + drawerDragOffset
-            let drawerOffset = min(drawerWidth, max(0, rawOffset))
-            let progress = drawerWidth > 0 ? drawerOffset / drawerWidth : 0
-            let drawerActive = showHistory || progress > 0.002
-            let stageRadius: CGFloat = reduceMotion ? 0 : (28 * progress)
 
             ZStack(alignment: .leading) {
                 palette.paper.ignoresSafeArea()
 
-                // Left slide-out Channel & History Drawer
-                if live && drawerActive {
+                // Left slide-out Channel Drawer (only this leaf observes `drawerMotion` during drag)
+                DrawerSidebarContainerView(
+                    drawerMotion: drawerMotion,
+                    showHistory: showHistory,
+                    live: live,
+                    drawerWidth: drawerWidth,
+                    reduceMotion: reduceMotion,
+                    headerCloseGesture: drawerHeaderCloseGesture(width: drawerWidth)
+                ) {
                     HistoryPicker(
                         items: history,
                         trashItems: trashHistory,
                         current: activeSessionID,
                         loading: historyLoading,
-                        trashLoading: trashLoading,
+                        trashLoading: trashLoading || pendingTrashReload,
                         error: historyError,
                         trashError: trashError,
                         channels: channels,
                         select: { item in
                             selectConversation(item)
                         },
-                        newChat: compose,
+                        newChat: openCreateChannelFromDrawer,
                         reload: { loadHistory(silent: false) },
                         loadTrash: loadTrash,
                         archive: archiveConversation,
@@ -935,17 +1135,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         onClose: closeDrawer,
                         onEditInstructions: openEditChannelInstructionsFromDrawer,
                         onCustomizeChannel: openCustomizeChannelFromDrawer,
-                        unreadIDs: channels.unreadChannelIDs
+                        unreadIDs: channels.unreadChannelIDs,
+                        selectPrimary: selectPrimaryChannelFromDrawer,
+                        restoreArchived: { item in archiveConversation(item, false) },
+                        syncSummary: cloudSyncDrawerSummary
                     )
-                    .frame(width: drawerWidth)
-                    .offset(x: reduceMotion ? 0 : (-drawerWidth * 0.24 * (1 - progress)))
-                    .opacity(0.35 + 0.65 * progress)
-                    .allowsHitTesting(showHistory && !isDraggingDrawer)
-                    .accessibilityHidden(!showHistory)
-                    .simultaneousGesture(drawerHeaderCloseGesture(width: drawerWidth))
                 }
 
-                // Main Stage (对话 / 今天 / 记忆 + Persistent Liquid Glass Top & Bottom Chrome)
+                // Main Stage (对话 / 任务 / 记忆与规则 + Persistent Liquid Glass Top & Bottom Chrome)
                 ZStack(alignment: .top) {
                     mainStage
                         .environment(\.openURL, OpenURLAction { url in
@@ -959,23 +1156,22 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             .zIndex(20)
                     }
 
-                    // Always-mounted dim scrim so open/close springs never tear or desync from the stage
-                    Color.black
-                        .opacity((palette.isDark ? 0.28 : 0.10) * progress)
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .allowsHitTesting(showHistory)
-                        .accessibilityHidden(!showHistory)
-                        .onTapGesture { closeDrawer() }
-                        .modifier(LegacyCloseDrawerScrimModifier(
-                            closeGesture: closeDrawerGesture(width: drawerWidth)
-                        ))
-                        .zIndex(30)
+                    // Isolated dim scrim leaf — observes `drawerMotion` without invalidating `Home.body`
+                    DrawerDimScrimOverlayView(
+                        drawerMotion: drawerMotion,
+                        showHistory: showHistory,
+                        drawerWidth: drawerWidth,
+                        palette: palette,
+                        onTap: closeDrawer,
+                        legacyCloseGesture: closeDrawerGesture(width: drawerWidth)
+                    )
+                    .zIndex(30)
                 }
                 .modifier(DrawerStagePanModifier(
-                    canOpen: live && !showHistory && !typing && !typingTask && !isVoiceActive && !isDraggingTimestamps,
+                    canOpen: live && !showHistory && !typing && !typingTask && !isVoiceActive,
                     isOpen: showHistory,
                     restrictToLeftEdge: shouldRestrictDrawerToLeftEdge,
+                    timestampReveal: timestampReveal,
                     onBegan: handleNativeDrawerPanBegan,
                     onChanged: { tx in
                         handleNativeDrawerPanChanged(tx, width: drawerWidth)
@@ -983,38 +1179,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     onEnded: { tx, vx in
                         handleNativeDrawerPanEnded(translationX: tx, velocityX: vx, width: drawerWidth)
                     },
+                    onCancelled: handleNativeDrawerPanCancelled,
                     legacyOpenGesture: openDrawerGesture(width: drawerWidth, height: geo.size.height)
                 ))
-                .background {
-                    RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
-                        .fill(palette.paper)
-                        .ignoresSafeArea()
-                }
-                .mask {
-                    RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
-                        .ignoresSafeArea()
-                }
-                .overlay {
-                    RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
-                        .stroke(palette.hairline.opacity(0.75 * progress), lineWidth: 0.7)
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                }
-                .shadow(
-                    color: palette.isDark
-                        ? Color.black.opacity(0.45 * progress)
-                        : Color(red: 0.18, green: 0.13, blue: 0.10).opacity(0.14 * progress),
-                    radius: 22 * progress,
-                    x: -4,
-                    y: 0
-                )
-                .offset(x: drawerOffset)
-                .animation(
-                    isDraggingDrawer
-                        ? nil
-                        : UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion),
-                    value: showHistory
-                )
+                .modifier(DrawerMainStageTransformModifier(
+                    drawerMotion: drawerMotion,
+                    showHistory: showHistory,
+                    drawerWidth: drawerWidth,
+                    palette: palette,
+                    reduceMotion: reduceMotion
+                ))
             }
             .coordinateSpace(name: "ultron-root")
         }
@@ -1053,7 +1227,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             onProbeConnection: onProbe,
             initialLatencyMs: directLatencyMs,
             previewMTLSConfiguration: resolvedPreviewMTLSConfiguration,
-            previewMTLSIdentity: resolvedPreviewMTLSIdentity
+            previewMTLSIdentity: resolvedPreviewMTLSIdentity,
+            cloudSync: cloudSync,
+            onSyncNow: syncCloudNow
         )
     }
 
@@ -1085,12 +1261,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func handleScenePhaseChange(_ state: ScenePhase) {
         if state == .background {
             replySpeaker.stop()
-            isDraggingDrawer = false
-            drawerDragRejected = false
-            drawerDragOffset = 0
-            drawerDragAnchorX = 0
-            isDraggingTimestamps = false
-            timestampRevealOffset = 0
+            drawerMotion.reset()
+            timestampReveal.reset()
             cancelPendingHoldToTalk()
             if isVoiceActive {
                 finishVoiceCapture()
@@ -1103,13 +1275,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             handlePendingIntentAction()
             if live {
                 Task { await gateway.ensureFreshTokenSilently() }
+                Task { await performCloudSyncPullAndReconcile() }
             }
             if pendingSync && !isSending && !syncState.isSyncing {
                 pendingSync = false
                 needsSync = true
             }
-            if live && (needsSync || silentRetryPending) {
-                restore(silentRetrySessionID)
+            if live && (needsSync || silentRetryPending || pendingRestoreSessionID != nil) {
+                restore(pendingRestoreSessionID ?? silentRetrySessionID)
             }
             Task(priority: .utility) {
                 await contextBridge.refreshAllStatuses()
@@ -1124,10 +1297,25 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if state == .background && live {
             poll?.cancel()
             syncTask?.cancel()
+            syncTask = nil
+            syncTaskSessionID = nil
+            syncGeneration += 1
+            if syncState.isSyncing {
+                syncState = .idle
+            }
             queueDrainTask?.cancel()
             cancelSilentHistoryPrewarm()
-            needsSync = gateway.selected != nil
+            needsSync = activeSessionID != nil
             if !isSending { gateway.close() }
+            Task {
+                await cloudSync.flush(
+                    gateway: gateway,
+                    channels: channels,
+                    tasks: taskStore,
+                    memory: memoryStore,
+                    rhythm: lifeRhythm
+                )
+            }
         }
     }
 
@@ -1135,12 +1323,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         guard !isPreviewMode else { return }
         if live && phase == .active {
             gateway.networkChangedDuringOperation()
-            if gateway.selected != nil {
+            if activeSessionID != nil {
                 if isSending {
                     // Gateway grace period handles mid-stream transitions without premature teardown.
-                } else if silentRetryPending || needsSync {
+                } else if pendingRestoreSessionID != nil || silentRetryPending || needsSync {
                     if !gatewayBusy {
-                        restore(silentRetrySessionID)
+                        restore(pendingRestoreSessionID ?? silentRetrySessionID)
                     }
                 } else if !gatewayBusy {
                     // Probe quietly without blocking the user interface.
@@ -1174,24 +1362,28 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             }
         }
-        isDraggingDrawer = true
+        drawerMotion.isDragging = true
     }
 
     private func handleNativeDrawerPanChanged(_ translationX: CGFloat, width: CGFloat) {
         if !showHistory {
-            drawerDragOffset = min(width, max(0, translationX))
+            drawerMotion.dragOffset = min(width, max(0, translationX))
         } else {
-            drawerDragOffset = max(-width, min(0, translationX))
+            drawerMotion.dragOffset = max(-width, min(0, translationX))
         }
     }
 
+    private func handleNativeDrawerPanCancelled() {
+        drawerMotion.reset(animated: true, reduceMotion: reduceMotion)
+    }
+
     private func handleNativeDrawerPanEnded(translationX: CGFloat, velocityX: CGFloat, width: CGFloat) {
-        let wasDragging = isDraggingDrawer
-        isDraggingDrawer = false
-        drawerDragRejected = false
-        drawerDragAnchorX = 0
+        let wasDragging = drawerMotion.isDragging
+        drawerMotion.isDragging = false
+        drawerMotion.dragRejected = false
+        drawerMotion.dragAnchorX = 0
         guard wasDragging else {
-            drawerDragOffset = 0
+            drawerMotion.dragOffset = 0
             return
         }
 
@@ -1202,14 +1394,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 Haptics.soft()
                 UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
                     showHistory = true
-                    drawerDragOffset = 0
+                    drawerMotion.dragOffset = 0
                 }
                 if !isPreviewMode {
                     loadHistory(silent: !history.isEmpty)
                 }
             } else {
                 UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
-                    drawerDragOffset = 0
+                    drawerMotion.dragOffset = 0
                 }
             }
         } else {
@@ -1218,11 +1410,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 Haptics.soft()
                 UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
                     showHistory = false
-                    drawerDragOffset = 0
+                    drawerMotion.dragOffset = 0
                 }
             } else {
                 UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
-                    drawerDragOffset = 0
+                    drawerMotion.dragOffset = 0
                 }
             }
         }
@@ -1231,22 +1423,22 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func openDrawerGesture(width: CGFloat, height: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .named("ultron-root"))
             .onChanged { value in
-                guard live && !showHistory && !typing else { return }
+                guard live && !showHistory && !typing && !timestampReveal.isDragging else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
-                if !isDraggingDrawer {
-                    if drawerDragRejected { return }
+                if !drawerMotion.isDragging {
+                    if drawerMotion.dragRejected { return }
                     if shouldRestrictDrawerToLeftEdge && value.startLocation.x > 36 {
-                        drawerDragRejected = true
+                        drawerMotion.dragRejected = true
                         return
                     }
                     let inSafeVerticalBand = value.startLocation.y >= 54 && value.startLocation.y <= max(140, height - 76)
                     guard inSafeVerticalBand else {
-                        drawerDragRejected = true
+                        drawerMotion.dragRejected = true
                         return
                     }
                     if dx < -4 || (abs(dy) > 10 && abs(dy) * 1.35 >= abs(dx)) {
-                        drawerDragRejected = true
+                        drawerMotion.dragRejected = true
                         return
                     }
                     guard dx > 12 && abs(dx) > abs(dy) * 1.35 else { return }
@@ -1257,17 +1449,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             history = cached
                         }
                     }
-                    drawerDragAnchorX = dx
-                    isDraggingDrawer = true
+                    drawerMotion.dragAnchorX = dx
+                    drawerMotion.isDragging = true
                 }
-                drawerDragOffset = min(width, max(0, dx - drawerDragAnchorX))
+                drawerMotion.dragOffset = min(width, max(0, dx - drawerMotion.dragAnchorX))
             }
             .onEnded { value in
-                let wasDragging = isDraggingDrawer
-                let anchor = drawerDragAnchorX
-                isDraggingDrawer = false
-                drawerDragRejected = false
-                drawerDragAnchorX = 0
+                let wasDragging = drawerMotion.isDragging
+                let anchor = drawerMotion.dragAnchorX
+                drawerMotion.isDragging = false
+                drawerMotion.dragRejected = false
+                drawerMotion.dragAnchorX = 0
                 guard wasDragging else { return }
 
                 let dx = max(0, value.translation.width - anchor)
@@ -1277,14 +1469,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     Haptics.soft()
                     UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
                         showHistory = true
-                        drawerDragOffset = 0
+                        drawerMotion.dragOffset = 0
                     }
                     if !isPreviewMode {
                         loadHistory(silent: !history.isEmpty)
                     }
                 } else {
                     UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
-                        drawerDragOffset = 0
+                        drawerMotion.dragOffset = 0
                     }
                 }
             }
@@ -1296,17 +1488,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 guard showHistory else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
-                if !isDraggingDrawer {
-                    if drawerDragRejected { return }
+                if !drawerMotion.isDragging {
+                    if drawerMotion.dragRejected { return }
                     if abs(dy) > abs(dx) * 0.95 || dx > 4 {
-                        drawerDragRejected = true
+                        drawerMotion.dragRejected = true
                         return
                     }
                     guard dx < -6 && abs(dx) > abs(dy) * 1.2 else { return }
-                    drawerDragAnchorX = dx
-                    isDraggingDrawer = true
+                    drawerMotion.dragAnchorX = dx
+                    drawerMotion.isDragging = true
                 }
-                drawerDragOffset = max(-width, min(0, dx - drawerDragAnchorX))
+                drawerMotion.dragOffset = max(-width, min(0, dx - drawerMotion.dragAnchorX))
             }
             .onEnded { value in
                 finishCloseDrawerDrag(value: value, width: width)
@@ -1321,21 +1513,21 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 guard showHistory else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
-                if !isDraggingDrawer {
-                    if drawerDragRejected { return }
+                if !drawerMotion.isDragging {
+                    if drawerMotion.dragRejected { return }
                     guard value.startLocation.y < 118 else {
-                        drawerDragRejected = true
+                        drawerMotion.dragRejected = true
                         return
                     }
                     if abs(dy) > abs(dx) * 0.9 || dx > 4 {
-                        drawerDragRejected = true
+                        drawerMotion.dragRejected = true
                         return
                     }
                     guard dx < -8 && abs(dx) > abs(dy) * 1.35 else { return }
-                    drawerDragAnchorX = dx
-                    isDraggingDrawer = true
+                    drawerMotion.dragAnchorX = dx
+                    drawerMotion.isDragging = true
                 }
-                drawerDragOffset = max(-width, min(0, dx - drawerDragAnchorX))
+                drawerMotion.dragOffset = max(-width, min(0, dx - drawerMotion.dragAnchorX))
             }
             .onEnded { value in
                 finishCloseDrawerDrag(value: value, width: width)
@@ -1343,11 +1535,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func finishCloseDrawerDrag(value: DragGesture.Value, width: CGFloat) {
-        let wasDragging = isDraggingDrawer
-        let anchor = drawerDragAnchorX
-        isDraggingDrawer = false
-        drawerDragRejected = false
-        drawerDragAnchorX = 0
+        let wasDragging = drawerMotion.isDragging
+        let anchor = drawerMotion.dragAnchorX
+        drawerMotion.isDragging = false
+        drawerMotion.dragRejected = false
+        drawerMotion.dragAnchorX = 0
         guard wasDragging else { return }
 
         let dx = min(0, value.translation.width - anchor)
@@ -1357,11 +1549,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             Haptics.soft()
             UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
                 showHistory = false
-                drawerDragOffset = 0
+                drawerMotion.dragOffset = 0
             }
         } else {
             UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
-                drawerDragOffset = 0
+                drawerMotion.dragOffset = 0
             }
         }
     }
@@ -1443,7 +1635,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var hubTopTitlePill: some View {
-        Text(selectedTab.title)
+        Text(selectedTab.headerTitle)
             .font(.system(size: 15.5, weight: .semibold, design: .serif))
             .foregroundStyle(palette.ink)
             .contentTransition(.opacity)
@@ -1537,10 +1729,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .ultronGlassTransition(.matchedGeometry)
             .accessibilityLabel("当前频道：\(custom.name)")
             .accessibilityHint("轻点编辑频道设置")
-        } else if hasActiveConversation {
+        } else if live {
             Menu {
                 Section(centerMenuTitle) {
-                    if live && activeSessionID != nil {
+                    if activeSessionID != nil {
                         Button {
                             openEditCurrentChannel()
                         } label: {
@@ -1559,16 +1751,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             }
                             .disabled(isSending)
                         }
-                    } else if pendingChannel != nil {
-                        Button {
-                            openEditPendingChannel()
-                        } label: {
-                            Label("编辑频道", systemImage: "slider.horizontal.3")
-                        }
-                        .disabled(isSending)
-                    }
 
-                    if live && activeSessionID != nil {
                         Button {
                             if isPreviewMode {
                                 showToast("对话已是最新状态")
@@ -1579,17 +1762,24 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             Label("重新同步", systemImage: "arrow.clockwise")
                         }
                         .disabled(isSending)
+                    } else if pendingChannel != nil {
+                        Button {
+                            openEditPendingChannel()
+                        } label: {
+                            Label("编辑频道", systemImage: "slider.horizontal.3")
+                        }
+                        .disabled(isSending)
                     }
 
                     Button {
-                        compose()
+                        openCreateChannel()
                     } label: {
-                        Label("新建对话", systemImage: "square.and.pencil")
+                        Label("新建频道", systemImage: "folder.badge.plus")
                     }
                     .disabled(isSending)
                 }
 
-                if live && activeSessionID != nil {
+                if activeSessionID != nil && !lines.isEmpty {
                     Section {
                         Button(role: .destructive) {
                             confirmArchiveCurrent = true
@@ -1600,19 +1790,19 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
                 }
             } label: {
-                centerEmblemVisual
+                primaryChannelTopCapsule
             }
             #if os(macOS)
             .menuStyle(.button)
             .buttonStyle(.plain)
             #endif
             .ultronGlassID("top-center", in: headerGlassNS)
-            .accessibilityLabel("当前频道或对话：\(activeTitleText)")
+            .ultronGlassTransition(.matchedGeometry)
+            .accessibilityLabel("当前主频道：\(primaryCapsuleTitle)")
         } else {
             Button {
                 Haptics.soft()
-                if live && gateway.selected != nil { restore() }
-                else { settings = true }
+                settings = true
             } label: {
                 centerEmblemVisual
             }
@@ -1620,6 +1810,47 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .ultronGlassID("top-center", in: headerGlassNS)
             .accessibilityLabel("Ultron")
         }
+    }
+
+    private var primaryCapsuleTitle: String {
+        if activeChannelProfile?.isPrimary == true {
+            let customName = activeChannelProfile?.trimmedName ?? ""
+            return customName.isEmpty ? ChannelStore.primaryChannelName : customName
+        }
+        return ChannelStore.primaryChannelName
+    }
+
+    private var primaryChannelTopCapsule: some View {
+        HStack(spacing: 7.5) {
+            AssistantMark(mode: centerMarkMode)
+                .frame(width: 24, height: 24)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: primaryCapsuleTitle)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+
+                if let status = assistantActivityStatus {
+                    HStack(spacing: 4) {
+                        PulseDot(color: .vermilion, size: 3.5, active: true)
+                            .frame(width: 8, height: 8)
+                        Text(status)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.vermilion)
+                            .lineLimit(1)
+                            .contentTransition(.opacity)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 15)
+        .frame(height: 44)
+        .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
+        .contentShape(Capsule())
+        .frame(maxWidth: 152)
     }
 
     private func customChannelTopCapsule(_ custom: (name: String, icon: String, tint: ChannelTint)) -> some View {
@@ -1657,7 +1888,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         .padding(.leading, 7)
         .padding(.trailing, 13)
         .frame(height: 44)
-        .frame(maxWidth: 206)
         .ultronGlass(
             .regular,
             in: Capsule(),
@@ -1673,6 +1903,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .allowsHitTesting(false)
         }
         .contentShape(Capsule())
+        .frame(maxWidth: 154)
     }
 
     @ViewBuilder
@@ -1693,9 +1924,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     @ViewBuilder
     private var rightTopControlCluster: some View {
-        if hasActiveConversation {
+        if live && hasActiveConversation {
             HStack(spacing: 0) {
-                Button(action: compose) {
+                Button(action: openCreateChannel) {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 14.5, weight: .medium))
                         .foregroundStyle(palette.ink)
@@ -1705,7 +1936,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .buttonStyle(PressScaleStyle(scale: 0.90))
                 .disabled(isSending)
                 .opacity(isSending ? 0.45 : 1)
-                .accessibilityLabel("新建对话")
+                .accessibilityLabel("新建频道")
 
                 Rectangle()
                     .fill(palette.hairline)
@@ -1774,7 +2005,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
            let clean = Conversation.clean(first) {
             return String(clean.prefix(24))
         }
-        return "Ultron"
+        return live ? ChannelStore.primaryChannelName : "Ultron"
     }
 
     // MARK: - Main Multi-Tab Stage (Persistent Liquid Glass Top Bar & Scroll-Morphing Dock)
@@ -1798,7 +2029,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         capabilitiesShortcutsInitialExpanded = false
                         capabilitiesSheet = .bridge
                     },
-                    scrollDisabled: isDraggingDrawer,
+                    scrollDisabled: false,
                     onScrollMetricsChange: handleHubScrollMetrics,
                     isBusy: isSending || syncState.isSyncing || (historyLoading && !historyIsSilent),
                     taskStore: taskStore,
@@ -1822,11 +2053,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 MemoryHubView(
                     memory: memoryStore,
                     addRequestTrigger: memoryAddTrigger,
-                    scrollDisabled: isDraggingDrawer,
+                    scrollDisabled: false,
                     onScrollMetricsChange: handleHubScrollMetrics,
                     lifeRhythm: lifeRhythm,
                     onAskAboutMemory: askAboutMemoryFromHub,
-                    initialDisplayMode: resolvedMemoryDisplayMode
+                    initialDisplayMode: resolvedMemoryDisplayMode,
+                    cloudSync: cloudSync,
+                    onSyncNow: syncCloudNow
                 )
             }
         }
@@ -1858,9 +2091,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             finishVoiceCapture()
         }
         cancelPendingHoldToTalk()
-        dockLastOffsetY = nil
-        dockDeltaAccumulator = 0
-        dockMorphSuppressUntil = Date().addingTimeInterval(0.32)
+        scrollBox.dockLastOffsetY = nil
+        scrollBox.dockDeltaAccumulator = 0
+        scrollBox.dockMorphSuppressUntil = Date().addingTimeInterval(0.32)
         UltronMotion.perform(UltronMotion.dockTab, reduceMotion: reduceMotion) {
             selectedTab = tab
             dockCollapsedByScroll = false
@@ -1882,7 +2115,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     // MARK: - Full-Canvas Continuous Conversation Stage
 
     private var conversationStage: some View {
-        ScrollViewReader { scroll in
+        let lastLineID = lines.last?.id
+        let lastUserLineID = lines.last(where: { $0.mine })?.id
+
+        return ScrollViewReader { scroll in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
                     if lines.isEmpty {
@@ -1894,15 +2130,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 .transition(.opacity)
                         }
 
-                        ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
+                        ForEach(lines) { line in
                             VStack(alignment: .leading, spacing: 14) {
                                 if newReplyDividerBeforeLineID == line.id {
                                     newReplyWavyDivider
                                         .transition(.opacity)
                                 }
-                                messageRow(line, index: index)
+                                messageRow(line, lastLineID: lastLineID, lastUserLineID: lastUserLineID)
                             }
                             .id(line.id)
+                            .background(RowFrameObserver(lineID: line.id, registry: rowFrameRegistry))
                             .transition(messageRowTransition(mine: line.mine))
                         }
 
@@ -1934,46 +2171,26 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .padding(.top, 12)
                 .frame(maxWidth: .infinity)
             }
-            .scrollDisabled(isDraggingDrawer || isDraggingTimestamps)
             .ultronScrollEdgeSoft(.vertical)
-            .modifier(TimestampRevealPanModifier(
-                enabled: !showHistory && !lines.isEmpty && !isDraggingDrawer,
-                onChanged: { offset in
-                    isDraggingTimestamps = true
-                    timestampRevealOffset = offset
-                },
-                onEnded: {
-                    isDraggingTimestamps = false
-                    UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
-                        timestampRevealOffset = 0
+            .modifier(BottomSizeChangeScrollAnchorModifier())
+            .modifier(ConversationHorizontalPanModifier(
+                enabled: !showHistory && !lines.isEmpty,
+                reveal: timestampReveal,
+                drawerMotion: drawerMotion,
+                frameRegistry: rowFrameRegistry,
+                reduceMotion: reduceMotion,
+                onQuoteLineID: { lineID in
+                    if let target = lines.first(where: { $0.id == lineID }) {
+                        beginReplyQuote(for: target)
                     }
                 }
             ))
             .modifier(ScrollBottomTracker(
                 hasLines: !lines.isEmpty,
-                onUpdate: { metrics in
-                    let previousViewport = latestScrollMetrics.safeViewportBucket
-                    let viewportShrank = previousViewport > 0 && metrics.safeViewportBucket < previousViewport
-                    if viewportShrank && pinnedToBottom && !userDragging && !lines.isEmpty {
-                        latestScrollMetrics = metrics
-                        scrollDebounceTask?.cancel()
-                        scrollDebounceTask = nil
-                        programmaticScrollUntil = Date().addingTimeInterval(0.45)
-                        if showScrollToBottom {
-                            setScrollToBottomVisible(false)
-                        }
-                        DispatchQueue.main.async {
-                            if pinnedToBottom && !userDragging && !lines.isEmpty {
-                                scrollToBottom(scroll, animated: true)
-                            }
-                        }
-                        return
-                    }
-                    handleModernScrollGeometry(metrics)
-                },
+                onUpdate: handleModernScrollGeometry,
                 onUserDragChange: handleUserScrollDrag,
                 onScrollPhaseActiveChange: { active in
-                    scrollPhaseActive = active
+                    scrollBox.scrollPhaseActive = active
                 }
             ))
             #if os(iOS)
@@ -1986,7 +2203,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         Spacer()
                         Button {
                             Haptics.soft()
-                            pinnedToBottom = true
+                            scrollBox.pinnedToBottom = true
                             hasUnreadBelowBottom = false
                             setScrollToBottomVisible(false)
                             if dockCollapsedByScroll {
@@ -2028,22 +2245,23 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
             .onChange(of: lines.isEmpty) { _, empty in
                 if empty {
+                    rowFrameRegistry.clear()
                     resetScrollIndicators()
                 }
             }
             .onChange(of: lines.count) { _, _ in
-                if pinnedToBottom || (isSending && lines.last?.mine == true) {
+                if scrollBox.pinnedToBottom || (isSending && lines.last?.mine == true) {
                     scrollToBottom(scroll, animated: true)
-                } else if !latestScrollMetrics.isNearBottom && lines.last?.mine == false {
+                } else if !scrollBox.metrics.isNearBottom && lines.last?.mine == false {
                     UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
                         hasUnreadBelowBottom = true
                     }
                 }
             }
             .onChange(of: lines.last?.text) { _, _ in
-                if pinnedToBottom && !userDragging {
+                if scrollBox.pinnedToBottom && !scrollBox.userDragging {
                     scrollToBottom(scroll, animated: false)
-                } else if !latestScrollMetrics.isNearBottom && lines.last?.mine == false {
+                } else if !scrollBox.metrics.isNearBottom && lines.last?.mine == false {
                     if !hasUnreadBelowBottom {
                         UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
                             hasUnreadBelowBottom = true
@@ -2052,15 +2270,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             }
             .onChange(of: lines.last?.steps.count) { _, _ in
-                if pinnedToBottom && !userDragging {
+                if scrollBox.pinnedToBottom && !scrollBox.userDragging {
                     scrollToBottom(scroll, animated: true)
-                }
-            }
-            .onChange(of: typing) { _, focused in
-                if focused && !lines.isEmpty && pinnedToBottom {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                        scrollToBottom(scroll, animated: true)
-                    }
                 }
             }
             .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: showScrollToBottom)
@@ -2069,7 +2280,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
-        programmaticScrollUntil = Date().addingTimeInterval(animated ? 0.45 : 0.20)
+        scrollBox.programmaticScrollUntil = Date().addingTimeInterval(animated ? 0.45 : 0.20)
         if animated && !reduceMotion {
             withAnimation(UltronMotion.gentle) {
                 proxy.scrollTo("bottom-anchor", anchor: .bottom)
@@ -2081,16 +2292,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func handleModernScrollGeometry(_ metrics: ScrollBottomMetrics) {
         #if DEBUG
-        if PreviewScene.current == .v13GlassMorph && !userDragging && !scrollPhaseActive {
+        if PreviewScene.current == .v13GlassMorph && !scrollBox.userDragging && !scrollBox.scrollPhaseActive {
             return
         }
         #endif
-        latestScrollMetrics = metrics
+        scrollBox.metrics = metrics
 
-        if userDragging && !metrics.isNearBottom {
-            pinnedToBottom = false
-        } else if metrics.isNearBottom && !userDragging {
-            pinnedToBottom = true
+        if scrollBox.userDragging && !metrics.isNearBottom {
+            scrollBox.pinnedToBottom = false
+        } else if metrics.isNearBottom && !scrollBox.userDragging {
+            scrollBox.pinnedToBottom = true
         }
         if metrics.isNearBottom && hasUnreadBelowBottom {
             hasUnreadBelowBottom = false
@@ -2100,7 +2311,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             offsetY: CGFloat(metrics.offsetYBucket),
             distanceToBottom: CGFloat(metrics.distanceBucket),
             canScroll: metrics.canScroll,
-            isUserDriven: scrollPhaseActive && Date() >= programmaticScrollUntil,
+            isUserDriven: scrollBox.scrollPhaseActive && Date() >= scrollBox.programmaticScrollUntil,
             isChatTab: true
         )
 
@@ -2111,7 +2322,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 setScrollToBottomVisible(false)
             }
         } else if metrics.isFarFromBottom && !showScrollToBottom && scrollDebounceTask == nil {
-            if !userDragging && Date() < programmaticScrollUntil {
+            if !scrollBox.userDragging && Date() < scrollBox.programmaticScrollUntil {
                 return
             }
             scrollDebounceTask = Task {
@@ -2119,7 +2330,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     scrollDebounceTask = nil
-                    if !lines.isEmpty && latestScrollMetrics.canScroll && latestScrollMetrics.isFarFromBottom && (userDragging || Date() >= programmaticScrollUntil) {
+                    if !lines.isEmpty && scrollBox.metrics.canScroll && scrollBox.metrics.isFarFromBottom && (scrollBox.userDragging || Date() >= scrollBox.programmaticScrollUntil) {
                         setScrollToBottomVisible(true)
                     }
                 }
@@ -2148,14 +2359,21 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         isChatTab: Bool
     ) {
         #if DEBUG
-        if isPreviewMode && !userDragging && !scrollPhaseActive {
+        if isPreviewMode && !scrollBox.userDragging && !scrollBox.scrollPhaseActive {
             return
         }
         #endif
 
+        // Suspend dock scroll-morphing while keyboard focus is active.
+        if typing || typingTask {
+            scrollBox.dockLastOffsetY = offsetY
+            scrollBox.dockDeltaAccumulator = 0
+            return
+        }
+
         if !canScroll {
-            dockLastOffsetY = offsetY
-            dockDeltaAccumulator = 0
+            scrollBox.dockLastOffsetY = offsetY
+            scrollBox.dockDeltaAccumulator = 0
             if dockCollapsedByScroll {
                 setDockCollapsed(false)
             }
@@ -2163,22 +2381,22 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
 
         let now = Date()
-        if now < dockMorphSuppressUntil || !isUserDriven {
-            dockLastOffsetY = offsetY
-            dockDeltaAccumulator = 0
+        if now < scrollBox.dockMorphSuppressUntil || !isUserDriven {
+            scrollBox.dockLastOffsetY = offsetY
+            scrollBox.dockDeltaAccumulator = 0
             return
         }
 
-        guard let prevY = dockLastOffsetY else {
-            dockLastOffsetY = offsetY
+        guard let prevY = scrollBox.dockLastOffsetY else {
+            scrollBox.dockLastOffsetY = offsetY
             return
         }
         let delta = offsetY - prevY
-        dockLastOffsetY = offsetY
+        scrollBox.dockLastOffsetY = offsetY
 
         // Near very top: always expand back smoothly
         if offsetY <= 14 {
-            dockDeltaAccumulator = 0
+            scrollBox.dockDeltaAccumulator = 0
             if dockCollapsedByScroll {
                 setDockCollapsed(false)
             }
@@ -2186,8 +2404,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
 
         // Settled near very bottom: expand when pulling back or resting at bottom
-        if distanceToBottom <= 16 && (delta <= 0 || (!userDragging && isChatTab)) {
-            dockDeltaAccumulator = 0
+        if distanceToBottom <= 16 && (delta <= 0 || (!scrollBox.userDragging && isChatTab)) {
+            scrollBox.dockDeltaAccumulator = 0
             if dockCollapsedByScroll {
                 setDockCollapsed(false)
             }
@@ -2199,46 +2417,46 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             return
         }
 
-        if (delta > 0 && dockDeltaAccumulator < 0) || (delta < 0 && dockDeltaAccumulator > 0) {
-            dockDeltaAccumulator = 0
+        if (delta > 0 && scrollBox.dockDeltaAccumulator < 0) || (delta < 0 && scrollBox.dockDeltaAccumulator > 0) {
+            scrollBox.dockDeltaAccumulator = 0
         }
-        dockDeltaAccumulator += delta
+        scrollBox.dockDeltaAccumulator += delta
 
         // Scrolling down content (offsetY increasing > 28pt) -> liquid-collapse Dock
-        if !dockCollapsedByScroll && dockDeltaAccumulator >= 28 && offsetY > 24 {
-            dockDeltaAccumulator = 0
+        if !dockCollapsedByScroll && scrollBox.dockDeltaAccumulator >= 28 && offsetY > 24 {
+            scrollBox.dockDeltaAccumulator = 0
             setDockCollapsed(true)
         }
         // Pulling back up (offsetY decreasing < -18pt) -> liquid-expand Dock
-        else if dockCollapsedByScroll && dockDeltaAccumulator <= -18 {
-            dockDeltaAccumulator = 0
+        else if dockCollapsedByScroll && scrollBox.dockDeltaAccumulator <= -18 {
+            scrollBox.dockDeltaAccumulator = 0
             setDockCollapsed(false)
         }
     }
 
     private func setDockCollapsed(_ collapsed: Bool) {
         guard dockCollapsedByScroll != collapsed else { return }
-        dockMorphSuppressUntil = Date().addingTimeInterval(0.32)
+        scrollBox.dockMorphSuppressUntil = Date().addingTimeInterval(0.32)
         UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
             dockCollapsedByScroll = collapsed
         }
     }
 
     private func handleUserScrollDrag(_ dragging: Bool) {
-        userDragging = dragging
+        scrollBox.userDragging = dragging
         if dragging {
-            programmaticScrollUntil = .distantPast
+            scrollBox.programmaticScrollUntil = .distantPast
         }
-        if dragging && !latestScrollMetrics.isNearBottom {
-            pinnedToBottom = false
-        } else if !dragging && latestScrollMetrics.isNearBottom {
-            pinnedToBottom = true
+        if dragging && !scrollBox.metrics.isNearBottom {
+            scrollBox.pinnedToBottom = false
+        } else if !dragging && scrollBox.metrics.isNearBottom {
+            scrollBox.pinnedToBottom = true
         }
     }
 
     private func handleLegacyBottomAppear() {
         guard !usesModernScrollTracking else { return }
-        pinnedToBottom = true
+        scrollBox.pinnedToBottom = true
         hasUnreadBelowBottom = false
         scrollDebounceTask?.cancel()
         scrollDebounceTask = nil
@@ -2249,14 +2467,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func handleLegacyBottomDisappear() {
         guard !usesModernScrollTracking, !lines.isEmpty else { return }
-        pinnedToBottom = false
+        scrollBox.pinnedToBottom = false
         scrollDebounceTask?.cancel()
         scrollDebounceTask = Task {
             try? await Task.sleep(for: .milliseconds(140))
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 scrollDebounceTask = nil
-                if !pinnedToBottom && !lines.isEmpty {
+                if !scrollBox.pinnedToBottom && !lines.isEmpty {
                     setScrollToBottomVisible(true)
                 }
             }
@@ -2273,15 +2491,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func resetScrollIndicators() {
         scrollDebounceTask?.cancel()
         scrollDebounceTask = nil
-        pinnedToBottom = true
-        userDragging = false
-        scrollPhaseActive = false
+        scrollBox.reset()
         showScrollToBottom = false
         hasUnreadBelowBottom = false
-        dockLastOffsetY = nil
-        dockDeltaAccumulator = 0
-        timestampRevealOffset = 0
-        isDraggingTimestamps = false
+        timestampReveal.reset()
         if !isPreviewMode && dockCollapsedByScroll {
             setDockCollapsed(false)
         }
@@ -2289,12 +2502,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     // MARK: - Editorial Message Rows (Claude Duet Pure Paper Flow)
 
-    private func deliveryReceipt(for line: Line) -> DeliveryReceipt? {
-        guard line.mine, let lastUserID = lines.last(where: { $0.mine })?.id, line.id == lastUserID else {
+    private func deliveryReceipt(
+        for line: Line,
+        lastUserLineID: UUID?,
+        isLastLine: Bool
+    ) -> DeliveryReceipt? {
+        guard line.mine, let lastUserLineID, line.id == lastUserLineID else {
             return nil
         }
 
-        let isLastLine = (lines.last?.id == line.id)
         if isLastLine {
             if isSending && pendingUserLineID == line.id {
                 return .sending
@@ -2315,48 +2531,35 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     @ViewBuilder
-    private func messageRow(_ line: Line, index: Int) -> some View {
-        let timestampText = Self.shortTimeFormatter.string(from: timestampForLine(line, at: index))
-        let revealProgress = min(1.0, max(0.0, timestampRevealOffset / 28.0))
+    private func messageRow(_ line: Line, lastLineID: UUID?, lastUserLineID: UUID?) -> some View {
+        let timestampText = Self.shortTimeFormatter.string(from: timestampForLine(line))
+        let isLatestLine = (line.id == lastLineID)
 
-        SwipeableMessageRow(
-            enabled: !showHistory && !isDraggingDrawer && !isDraggingTimestamps,
-            palette: palette,
-            onQuote: { beginReplyQuote(for: line) }
-        ) {
-            ZStack(alignment: .trailing) {
-                Group {
-                    if line.mine {
-                        userMessageRow(line)
-                    } else {
-                        assistantMessageRow(line, isLatestLine: index == lines.count - 1)
-                    }
-                }
-                .offset(x: -timestampRevealOffset)
-
-                if timestampRevealOffset > 1 {
-                    Text(verbatim: timestampText)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(palette.tertiaryInk)
-                        .frame(width: 44, alignment: .trailing)
-                        .offset(x: 48 - min(48, timestampRevealOffset))
-                        .opacity(Double(revealProgress))
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
+        if line.mine {
+            TimestampAndQuoteRowLeaf(
+                lineID: line.id,
+                timestampText: timestampText,
+                reveal: timestampReveal,
+                palette: palette,
+                content: userMessageRow(line, lastUserLineID: lastUserLineID, isLastLine: isLatestLine)
+            )
+        } else {
+            TimestampAndQuoteRowLeaf(
+                lineID: line.id,
+                timestampText: timestampText,
+                reveal: timestampReveal,
+                palette: palette,
+                content: assistantMessageRow(line, isLatestLine: isLatestLine)
+            )
         }
     }
 
-    private func userMessageRow(_ line: Line) -> some View {
-        let receipt = deliveryReceipt(for: line)
-        let parsed = StructuredUserMessage.parse(line.text)
-        let split = Self.splitQuotedReply(from: parsed.displayText)
-        let quotedText = split.quote
-        let rawDisplayBody = split.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayBody = rawDisplayBody.isEmpty
-            ? (parsed.attachments.first?.title ?? parsed.previewTitle)
-            : rawDisplayBody
+    private func userMessageRow(_ line: Line, lastUserLineID: UUID?, isLastLine: Bool) -> some View {
+        let receipt = deliveryReceipt(for: line, lastUserLineID: lastUserLineID, isLastLine: isLastLine)
+        let memo = UltronMessageMemo.userPayload(for: line.text, splitQuote: Self.splitQuotedReply)
+        let parsed = memo.parsed
+        let quotedText = memo.quote
+        let displayBody = memo.displayBody
         let bubbleTint = activeChannelTint
         let bubbleFill = bubbleTint.userBubbleBackground(for: theme)
         let bubbleBorder = bubbleTint.userBubbleBorder(for: theme)
@@ -2583,21 +2786,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func assistantMessageRow(_ line: Line, isLatestLine: Bool) -> some View {
         let streamingThis = isSending && isLatestLine
         let hasSteps = !line.steps.isEmpty
-        let hasText = !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let showFollowUps = isLatestLine
             && !streamingThis
             && !isSending
             && trimmed.isEmpty
             && !typing
             && !isVoiceActive
-            && hasText
-        let followUps: [FollowUpChip] = showFollowUps
-            ? FollowUpEngine.suggestions(
-                for: line.text,
-                channelName: currentTitle,
-                hasTodaySchedule: hasTodayScheduleContext
-            )
-            : []
+            && cachedFollowUpLineID == line.id
+            && !cachedFollowUpChips.isEmpty
+        let followUps: [FollowUpChip] = showFollowUps ? cachedFollowUpChips : []
 
         VStack(alignment: .leading, spacing: 10) {
             if hasSteps {
@@ -2611,6 +2808,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     palette: palette,
                     showCopyFeedback: { showToast($0) }
                 )
+                .equatable()
                 .foregroundStyle(palette.ink)
                 .padding(.horizontal, 15)
                 .padding(.vertical, 12)
@@ -3037,7 +3235,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         .buttonStyle(PressScaleStyle())
 
                     case .network, .invalidResponse, .approvalUnsupported:
-                        if gateway.selected != nil {
+                        if activeSessionID != nil {
                             Button {
                                 Haptics.tap()
                                 restore()
@@ -3058,17 +3256,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         } label: {
                             Text("检查连接")
                                 .font(.subheadline.weight(.medium))
-                                .foregroundStyle(gateway.selected == nil ? Color.white : palette.ink)
+                                .foregroundStyle(activeSessionID == nil ? Color.white : palette.ink)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 11)
                                 .background(
-                                    gateway.selected == nil ? Color.vermilion : palette.surface,
+                                    activeSessionID == nil ? Color.vermilion : palette.surface,
                                     in: Capsule()
                                 )
                                 .overlay(
                                     Capsule()
                                         .stroke(
-                                            gateway.selected == nil ? Color.clear : palette.hairline,
+                                            activeSessionID == nil ? Color.clear : palette.hairline,
                                             lineWidth: 0.8
                                         )
                                 )
@@ -3078,7 +3276,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
                 .padding(.top, 4)
 
-                Button("或者开始一段新对话", action: compose)
+                Button("或者回到「全部」频道", action: selectPrimaryChannelFromDrawer)
                     .font(.footnote)
                     .foregroundStyle(palette.tertiaryInk)
                     .buttonStyle(.plain)
@@ -3129,8 +3327,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             }
             .frame(maxWidth: .infinity)
-            .padding(.top, typing ? 28 : 88)
-            .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+            .padding(.top, 56)
         } else {
             let starters = FollowUpEngine.starterChips(for: nil, isPrimary: true)
             VStack(alignment: .leading, spacing: 20) {
@@ -3157,8 +3354,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, typing ? 22 : 68)
-            .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+            .padding(.top, 44)
         }
     }
 
@@ -3335,8 +3531,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .padding(.top, 2)
         }
         .frame(maxWidth: .infinity)
-        .padding(.top, typing ? 24 : 74)
-        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+        .padding(.top, 48)
     }
 
     private var welcomeHomeView: some View {
@@ -3363,35 +3558,28 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .foregroundStyle(palette.secondaryInk)
                     .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.09, reduceMotion: reduceMotion))
             }
-            .padding(.top, typing ? 18 : 54)
-            .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+            .padding(.top, 36)
 
             if live && !primaryStarters.isEmpty {
                 starterChipsRow(primaryStarters, centered: false)
                     .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.105, reduceMotion: reduceMotion))
                     .opacity(typing ? 0.55 : 1.0)
-                    .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
             }
 
             if live, let snapshot = realTodaySnapshot {
                 todayBriefCard(snapshot)
                     .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.11, reduceMotion: reduceMotion))
                     .opacity(typing ? 0.62 : 1.0)
-                    .scaleEffect(typing && !reduceMotion ? 0.985 : 1.0, anchor: .top)
-                    .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
             }
 
             homeCardsSection
                 .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.14, reduceMotion: reduceMotion))
                 .opacity(typing ? 0.62 : 1.0)
-                .scaleEffect(typing && !reduceMotion ? 0.985 : 1.0, anchor: .top)
-                .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
 
             if shouldShowQuietCapabilitiesEntry {
                 quietCapabilitiesEntry
                     .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.17, reduceMotion: reduceMotion))
                     .opacity(typing ? 0.45 : 1.0)
-                    .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3744,103 +3932,69 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             }
 
-            // Unified Claude Duet Liquid Glass container morphing smoothly between 2-row expanded & 1-row droplet+composer
+            // Structurally stable bottom stage:
+            // `composer` (.chat) and `taskQuickComposer` (.today) NEVER change branch on focus or dock collapse.
+            // Liquid Glass matchedGeometry morphing is strictly restricted to non-editable navigation controls.
             UltronGlassContainer(spacing: 10) {
-                if isDockExpanded {
-                    VStack(spacing: 8) {
-                        if selectedTab == .chat {
-                            composer
-                                .ultronGlassID("ultron-composer", in: dockGlassNS)
-                                .ultronGlassTransition(.matchedGeometry)
-                                .padding(.horizontal, 16)
-                        } else if selectedTab == .today {
-                            taskQuickComposer
-                                .ultronGlassID("ultron-composer", in: dockGlassNS)
-                                .ultronGlassTransition(.matchedGeometry)
-                                .padding(.horizontal, 16)
+                VStack(spacing: 8) {
+                    if selectedTab == .chat || selectedTab == .today {
+                        HStack(alignment: .bottom, spacing: 10) {
+                            if showsCollapsedDroplet {
+                                collapsedDockDropletButton
+                                    .transition(
+                                        reduceMotion
+                                            ? .opacity
+                                            : .scale(scale: 0.78).combined(with: .opacity)
+                                    )
+                            }
+                            if selectedTab == .chat {
+                                composer
+                                    .frame(maxWidth: .infinity)
+                            } else if selectedTab == .today {
+                                taskQuickComposer
+                                    .frame(maxWidth: .infinity)
+                            }
                         }
+                        .padding(.horizontal, 16)
+                    }
 
+                    if showsExpandedDockRow {
                         expandedDockRow
-                    }
-                } else if isChatScrollCollapsedMorph {
-                    HStack(alignment: .bottom, spacing: 10) {
-                        collapsedDockDropletButton
-
-                        composer
-                            .frame(maxWidth: .infinity)
-                            .ultronGlassID("ultron-composer", in: dockGlassNS)
-                            .ultronGlassTransition(.matchedGeometry)
-                    }
-                    .padding(.horizontal, 16)
-                } else if isTaskScrollCollapsedMorph {
-                    HStack(alignment: .bottom, spacing: 10) {
-                        collapsedDockDropletButton
-
-                        taskQuickComposer
-                            .frame(maxWidth: .infinity)
-                            .ultronGlassID("ultron-composer", in: dockGlassNS)
-                            .ultronGlassTransition(.matchedGeometry)
-                    }
-                    .padding(.horizontal, 16)
-                } else if selectedTab == .chat {
-                    composer
-                        .ultronGlassID("ultron-composer", in: dockGlassNS)
-                        .ultronGlassTransition(.matchedGeometry)
+                            .transition(dockRowTransition)
+                    } else if selectedTab == .memory {
+                        HStack {
+                            collapsedDockDropletButton
+                            Spacer(minLength: 0)
+                        }
                         .padding(.horizontal, 16)
-                } else if selectedTab == .today {
-                    taskQuickComposer
-                        .ultronGlassID("ultron-composer", in: dockGlassNS)
-                        .ultronGlassTransition(.matchedGeometry)
-                        .padding(.horizontal, 16)
-                } else {
-                    HStack {
-                        collapsedDockDropletButton
-                        Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 16)
                 }
             }
         }
         .padding(.top, (selectedTab == .chat || selectedTab == .today) ? 6 : 4)
         .padding(.bottom, 8)
-        .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: selectedTab)
-        .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: isDockExpanded)
-        .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: isChatScrollCollapsedMorph)
-        .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: isTaskScrollCollapsedMorph)
-        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: syncState)
-        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: activeApprovalNotice)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: pendingMemoryCandidate)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: activeReplyQuote)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: queuedPrompts)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: replySpeaker.isSpeaking)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: isEveningUnloadMode)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: displayedToneOverride)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: isHoldToTalkActive)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: holdToTalkCancelTriggered)
-        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: isVoiceActive)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: hasActiveContextChips)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: attachLocalSchedule)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: attachPersonalMemory)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: taskStore.hasPendingBadge)
     }
 
     private var expandedDockRow: some View {
         HStack(spacing: 10) {
-            // 1) Continuous single Liquid Glass segmented capsule (Duet restrained monochrome ink)
+            // 1) Continuous single 58pt Liquid Glass segmented capsule (Claude Duet flagship roundness)
             HStack(spacing: 2) {
                 ForEach(MainTab.allCases) { tab in
                     dockTabButton(tab)
                 }
             }
-            .padding(4)
-            .frame(height: 48)
+            .padding(UltronDockMetrics.barInnerPadding)
+            .frame(height: UltronDockMetrics.barHeight)
             .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
             .ultronGlassID("ultron-dock-tabs", in: dockGlassNS)
             .ultronGlassTransition(.matchedGeometry)
 
-            // 2) Equal-height standalone circular Liquid Glass quick button
+            // 2) Equal-height 58×58 standalone circular Liquid Glass quick action button
             dockTrailingActionButton
-                .frame(width: 48, height: 48)
+                .frame(
+                    width: UltronDockMetrics.trailingButtonSize,
+                    height: UltronDockMetrics.trailingButtonSize
+                )
                 .ultronGlass(.regular, in: Circle(), interactive: true, palette: palette)
                 .ultronGlassID("ultron-dock-action", in: dockGlassNS)
                 .ultronGlassTransition(.matchedGeometry)
@@ -3859,10 +4013,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             setDockCollapsed(false)
         } label: {
             Image(systemName: selectedTab.activeIcon)
-                .font(.system(size: 16.5, weight: .semibold))
+                .font(.system(size: UltronDockMetrics.dropletIconSize, weight: .semibold))
                 .foregroundStyle(palette.ink)
                 .contentTransition(.symbolEffect(.replace))
-                .frame(width: 48, height: 48)
+                .frame(
+                    width: UltronDockMetrics.dropletSize,
+                    height: UltronDockMetrics.dropletSize
+                )
                 .contentShape(Circle())
         }
         .buttonStyle(PressScaleStyle(scale: 0.92))
@@ -3890,17 +4047,25 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: isSelected ? tab.activeIcon : tab.icon)
-                    .font(.system(size: showAccessibilityText ? 14.5 : 17.5, weight: isSelected ? .semibold : .regular))
+                    .font(.system(
+                        size: showAccessibilityText
+                            ? UltronDockMetrics.tabAccessibilityIconSize
+                            : UltronDockMetrics.tabIconSize,
+                        weight: isSelected ? .semibold : .medium
+                    ))
                     .foregroundStyle(isSelected ? palette.ink : palette.secondaryInk)
                     .contentTransition(.symbolEffect(.replace))
                     .overlay(alignment: .topTrailing) {
                         if showDot {
                             Circle()
                                 .fill(Color.vermilion)
-                                .frame(width: 5.5, height: 5.5)
-                                .padding(1)
+                                .frame(
+                                    width: UltronDockMetrics.badgeDotSize,
+                                    height: UltronDockMetrics.badgeDotSize
+                                )
+                                .padding(1.2)
                                 .background(palette.paper, in: Circle())
-                                .offset(x: 4.5, y: -2.5)
+                                .offset(x: 5, y: -3)
                                 .transition(.scale.combined(with: .opacity))
                         }
                     }
@@ -3914,14 +4079,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             }
             .padding(.horizontal, 6)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity)
+            .frame(height: UltronDockMetrics.activePillHeight)
             .background {
                 if isSelected {
                     Capsule()
                         .fill(palette.dockActivePillFill)
                         .overlay {
                             Capsule()
-                                .stroke(palette.dockActivePillStroke, lineWidth: 0.65)
+                                .stroke(palette.dockActivePillStroke, lineWidth: 0.75)
                         }
                         .matchedGeometryEffect(id: "dock-active-segment", in: dockSegmentNS)
                 }
@@ -4007,7 +4173,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
-    // MARK: - Tasks Tab Floating "添加任务..." Bar (Claude Duet 09:51)
+    // MARK: - Tasks Tab Floating "添加任务..." Bar (Claude Duet 52pt Full-Round Capsule)
 
     private var taskQuickComposer: some View {
         Group {
@@ -4023,11 +4189,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .transition(.opacity)
             }
         }
-        .frame(minHeight: 48)
+        .frame(minHeight: UltronDockMetrics.composerMinHeight)
         .ultronGlass(
             .regular,
-            in: RoundedRectangle(cornerRadius: 24, style: .continuous),
-            interactive: true,
+            in: RoundedRectangle(cornerRadius: UltronDockMetrics.composerCornerRadius, style: .continuous),
+            interactive: false,
             palette: palette
         )
         .overlay {
@@ -4035,7 +4201,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 active: isTaskVoiceActive,
                 isCancelling: holdToTalkCancelTriggered && voiceCaptureTarget == .task,
                 isFocused: typingTask,
-                cornerRadius: 24,
+                cornerRadius: UltronDockMetrics.composerCornerRadius,
                 palette: palette
             )
         }
@@ -4045,24 +4211,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             x: 0,
             y: 2
         )
-        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: typingTask)
-        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: isTaskVoiceActive)
-        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: taskDraft)
-        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: taskDispatchToUltron)
     }
 
     private var standardTaskQuickComposer: some View {
         let hasText = !trimmedTaskDraft.isEmpty
         let holdingTaskMic = isHoldToTalkActive && voiceCaptureTarget == .task
 
-        return HStack(alignment: .center, spacing: 6) {
+        return HStack(alignment: .center, spacing: 7) {
             if holdingTaskMic {
                 HStack(spacing: 8) {
-                    VoiceWaveformBarsView(
-                        level: voiceEngine.audioLevel,
-                        active: voiceEngine.isListening,
-                        palette: palette
-                    )
+                    VoiceLiveWaveformLeaf(engine: voiceEngine, palette: palette)
 
                     if hasText {
                         Text(verbatim: taskDraft)
@@ -4075,10 +4233,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
-                    Text(voiceEngine.formattedElapsed)
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.secondaryInk)
-                        .contentTransition(.numericText(value: Double(voiceEngine.elapsedSeconds)))
+                    VoiceLiveElapsedLeaf(engine: voiceEngine, palette: palette)
                 }
                 .padding(.leading, 8)
                 .padding(.vertical, 6)
@@ -4089,8 +4244,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .lineLimit(1)
                     .textFieldStyle(.plain)
                     .focused($typingTask)
-                    .padding(.leading, 10)
-                    .padding(.vertical, 8)
+                    .padding(.leading, 12)
+                    .padding(.vertical, 9)
                     #if os(iOS)
                     .submitLabel(.done)
                     #endif
@@ -4106,7 +4261,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "sparkles")
-                            .font(.system(size: 13, weight: taskDispatchToUltron ? .semibold : .regular))
+                            .font(.system(size: 13.5, weight: taskDispatchToUltron ? .semibold : .regular))
                         if taskDispatchToUltron {
                             Text("交 Ultron")
                                 .font(.caption2.weight(.semibold))
@@ -4115,8 +4270,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         }
                     }
                     .foregroundStyle(taskDispatchToUltron ? Color.vermilion : palette.tertiaryInk)
-                    .padding(.horizontal, taskDispatchToUltron ? 9 : 0)
-                    .frame(minWidth: 30, minHeight: 30)
+                    .padding(.horizontal, taskDispatchToUltron ? 9.5 : 0)
+                    .frame(minWidth: 32, minHeight: 32)
                     .background(
                         taskDispatchToUltron ? palette.vermilionWash : Color.clear,
                         in: Capsule()
@@ -4137,10 +4292,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             if hasText && !holdingTaskMic {
                 Button(action: submitQuickTask) {
                     Image(systemName: "arrow.up")
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(palette.isDark ? palette.paper : Color.white)
-                        .frame(width: 34, height: 34)
-                        .background(palette.ink, in: Circle())
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(palette.composerActionForeground)
+                        .frame(
+                            width: UltronDockMetrics.composerActionSize,
+                            height: UltronDockMetrics.composerActionSize
+                        )
+                        .background(palette.composerActionFill, in: Circle())
                         .contentTransition(.symbolEffect(.replace.downUp))
                 }
                 .buttonStyle(PressScaleStyle(scale: 0.90))
@@ -4148,15 +4306,18 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             } else {
                 let micCircleFill: Color = holdingTaskMic
                     ? (holdToTalkCancelTriggered ? palette.surfaceSoft : Color.vermilion)
-                    : palette.ink
+                    : palette.composerActionFill
                 let micIconColor: Color = holdingTaskMic
                     ? (holdToTalkCancelTriggered ? Color.vermilion : Color.white)
-                    : (palette.isDark ? palette.paper : Color.white)
+                    : palette.composerActionForeground
 
                 Image(systemName: holdToTalkCancelTriggered && holdingTaskMic ? "mic.slash.fill" : "mic.fill")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 15.5, weight: .semibold))
                     .foregroundStyle(micIconColor)
-                    .frame(width: 34, height: 34)
+                    .frame(
+                        width: UltronDockMetrics.composerActionSize,
+                        height: UltronDockMetrics.composerActionSize
+                    )
                     .background(micCircleFill, in: Circle())
                     .scaleEffect(holdingTaskMic && !reduceMotion ? 1.08 : 1.0)
                     .contentShape(Circle())
@@ -4167,13 +4328,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
         }
         .padding(.horizontal, 7)
-        .padding(.vertical, 6)
+        .padding(.vertical, 7)
     }
 
     private var taskVoiceListeningComposer: some View {
         VStack(alignment: .leading, spacing: 9) {
             Group {
-                if voiceEngine.state == .requesting {
+                if voiceCaptureState == .requesting {
                     ShimmerText("正在准备端侧语音听写…", font: .subheadline)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else if !trimmedTaskDraft.isEmpty {
@@ -4196,9 +4357,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     cancelVoiceCapture()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(palette.secondaryInk)
-                        .frame(width: 34, height: 34)
+                        .frame(
+                            width: UltronDockMetrics.composerActionSize,
+                            height: UltronDockMetrics.composerActionSize
+                        )
                         .background(palette.surfaceSoft.opacity(palette.isDark ? 0.78 : 0.90), in: Circle())
                 }
                 .buttonStyle(PressScaleStyle(scale: 0.90))
@@ -4206,21 +4370,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
                 Spacer(minLength: 4)
 
-                HStack(spacing: 10) {
-                    VoiceWaveformBarsView(
-                        level: voiceEngine.audioLevel,
-                        active: voiceEngine.isListening,
-                        palette: palette
-                    )
-
-                    Text(voiceEngine.formattedElapsed)
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.secondaryInk)
-                        .contentTransition(.numericText(value: Double(voiceEngine.elapsedSeconds)))
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6.5)
-                .background(palette.surfaceSoft.opacity(palette.isDark ? 0.55 : 0.75), in: Capsule())
+                VoiceLiveMeterCapsuleLeaf(engine: voiceEngine, palette: palette)
 
                 Spacer(minLength: 4)
 
@@ -4228,9 +4378,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     finishVoiceCapture()
                 } label: {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(Color.white)
-                        .frame(width: 34, height: 34)
+                        .frame(
+                            width: UltronDockMetrics.composerActionSize,
+                            height: UltronDockMetrics.composerActionSize
+                        )
                         .background(Color.vermilion, in: Circle())
                 }
                 .buttonStyle(PressScaleStyle(scale: 0.90))
@@ -4245,9 +4398,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private var dockTrailingActionButton: some View {
         switch selectedTab {
         case .chat:
-            Button(action: compose) {
+            Button(action: openCreateChannel) {
                 Image(systemName: "square.and.pencil")
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: UltronDockMetrics.trailingIconSize, weight: .medium))
                     .foregroundStyle(palette.ink)
                     .contentTransition(.symbolEffect(.replace))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -4256,14 +4409,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .buttonStyle(PressScaleStyle(scale: 0.90))
             .disabled(isSending)
             .opacity(isSending ? 0.45 : 1)
-            .accessibilityLabel("新建对话")
+            .accessibilityLabel("新建频道")
 
         case .today:
             Button {
                 triggerMorningBriefFromHub()
             } label: {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: UltronDockMetrics.trailingIconSize, weight: .semibold))
                     .foregroundStyle(palette.ink)
                     .contentTransition(.symbolEffect(.replace))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -4280,14 +4433,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 memoryAddTrigger += 1
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: UltronDockMetrics.trailingIconSize, weight: .semibold))
                     .foregroundStyle(palette.ink)
                     .contentTransition(.symbolEffect(.replace))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Circle())
             }
             .buttonStyle(PressScaleStyle(scale: 0.90))
-            .accessibilityLabel("添加偏好")
+            .accessibilityLabel("添加记忆或规则")
         }
     }
 
@@ -4842,7 +4995,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .buttonStyle(PressScaleStyle(scale: 0.94))
 
             case .network, .invalidResponse:
-                if gateway.selected != nil {
+                if activeSessionID != nil {
                     Button("同步核对") {
                         Haptics.tap()
                         restore()
@@ -4911,13 +5064,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private var composerQuickMenu: some View {
         Menu {
             Section {
-                Button {
-                    compose()
-                } label: {
-                    Label("新建对话", systemImage: "square.and.pencil")
-                }
-                .disabled(isSending)
-
                 if live {
                     Button {
                         openCreateChannel()
@@ -4925,6 +5071,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         Label("新建频道", systemImage: "folder.badge.plus")
                     }
                     .disabled(isSending)
+
+                    if activeCustomChannelAppearance != nil || pendingChannel != nil {
+                        Button {
+                            selectPrimaryChannelFromDrawer()
+                        } label: {
+                            Label("回到「全部」主频道", systemImage: "sparkles")
+                        }
+                        .disabled(isSending)
+                    }
                 }
             }
 
@@ -5017,14 +5172,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 14.5, weight: .medium))
+                .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(palette.secondaryInk)
-                .frame(width: 30, height: 30)
+                .frame(width: 34, height: 34)
                 .background(
                     palette.surfaceSoft.opacity(palette.isDark ? 0.50 : 0.72),
                     in: Circle()
                 )
-                .frame(width: 34, height: 34)
+                .frame(
+                    width: UltronDockMetrics.composerActionSize,
+                    height: UltronDockMetrics.composerActionSize
+                )
                 .contentShape(Circle())
         }
         #if os(macOS)
@@ -5046,10 +5204,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private var primaryComposerIconColor: Color {
         switch composerActionState {
-        case .ready, .queueReady, .needsSync, .sending:
+        case .ready, .queueReady, .voice:
+            return palette.composerActionForeground
+        case .needsSync, .sending:
             return Color.white
-        case .voice:
-            return palette.ink.opacity(0.86)
         case .empty:
             return palette.tertiaryInk
         }
@@ -5080,11 +5238,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .transition(.opacity)
             }
         }
-        .frame(minHeight: 48)
+        .frame(minHeight: UltronDockMetrics.composerMinHeight)
         .ultronGlass(
             .regular,
-            in: RoundedRectangle(cornerRadius: 24, style: .continuous),
-            interactive: true,
+            in: RoundedRectangle(cornerRadius: UltronDockMetrics.composerCornerRadius, style: .continuous),
+            interactive: false,
             palette: palette
         )
         .overlay {
@@ -5092,28 +5250,20 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 active: isChatVoiceActive,
                 isCancelling: holdToTalkCancelTriggered && voiceCaptureTarget == .chat,
                 isFocused: typing,
-                cornerRadius: 24,
+                cornerRadius: UltronDockMetrics.composerCornerRadius,
                 palette: palette
             )
         }
         .shadow(color: (typing || isChatVoiceActive) ? palette.focusGlow : .clear, radius: 12, x: 0, y: 2)
-        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: typing)
-        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: isChatVoiceActive)
-        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: draft)
-        .animation(UltronMotion.resolve(UltronMotion.pop, reduceMotion: reduceMotion), value: composerActionState)
     }
 
     private var standardComposer: some View {
         let holdingChatMic = isHoldToTalkActive && voiceCaptureTarget == .chat
 
-        return HStack(alignment: .bottom, spacing: 6) {
+        return HStack(alignment: .bottom, spacing: 7) {
             if holdingChatMic {
                 HStack(spacing: 8) {
-                    VoiceWaveformBarsView(
-                        level: voiceEngine.audioLevel,
-                        active: voiceEngine.isListening,
-                        palette: palette
-                    )
+                    VoiceLiveWaveformLeaf(engine: voiceEngine, palette: palette)
 
                     if !trimmed.isEmpty {
                         Text(verbatim: draft)
@@ -5126,10 +5276,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
-                    Text(voiceEngine.formattedElapsed)
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.secondaryInk)
-                        .contentTransition(.numericText(value: Double(voiceEngine.elapsedSeconds)))
+                    VoiceLiveElapsedLeaf(engine: voiceEngine, palette: palette)
                 }
                 .padding(.leading, 8)
                 .padding(.vertical, 6)
@@ -5147,7 +5294,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .textFieldStyle(.plain)
                 .focused($typing)
                 .padding(.leading, 2)
-                .padding(.vertical, 7.5)
+                .padding(.vertical, 8.5)
                 #if os(macOS)
                 .onSubmit { handlePrimaryComposerAction() }
                 #endif
@@ -5162,10 +5309,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     : primaryComposerIconColor
 
                 Image(systemName: (holdingChatMic && holdToTalkCancelTriggered) ? "mic.slash.fill" : "mic.fill")
-                    .font(.system(size: 14.5, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(micFg)
                     .contentTransition(.symbolEffect(.replace.downUp))
-                    .frame(width: 34, height: 34)
+                    .frame(
+                        width: UltronDockMetrics.composerActionSize,
+                        height: UltronDockMetrics.composerActionSize
+                    )
                     .background(micFill, in: Circle())
                     .scaleEffect(holdingChatMic && !reduceMotion ? 1.08 : sendPopScale)
                     .contentShape(Circle())
@@ -5177,23 +5327,27 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 Button(action: handlePrimaryComposerAction) {
                     ZStack {
                         if composerActionState == .sending {
-                            PulseDot(color: .white, size: 6, active: true)
+                            PulseDot(color: .white, size: 6.5, active: true)
                                 .transition(.scale(scale: 0.55).combined(with: .opacity))
                         } else {
                             Image(systemName: primaryComposerSymbolName)
-                                .font(.system(size: composerActionState == .needsSync ? 13.5 : 14.5, weight: .semibold))
+                                .font(.system(size: composerActionState == .needsSync ? 15 : 16, weight: .semibold))
                                 .foregroundStyle(primaryComposerIconColor)
                                 .contentTransition(.symbolEffect(.replace.downUp))
                                 .transition(.scale(scale: 0.6).combined(with: .opacity))
                         }
                     }
-                    .frame(width: 34, height: 34)
+                    .frame(
+                        width: UltronDockMetrics.composerActionSize,
+                        height: UltronDockMetrics.composerActionSize
+                    )
                     .background(sendButtonBackground, in: Circle())
                     .scaleEffect(sendPopScale)
                 }
                 .buttonStyle(PressScaleStyle(scale: 0.90))
                 .disabled(composerActionState == .empty || composerActionState == .sending)
                 .accessibilityLabel(primaryComposerAccessibilityLabel)
+                .animation(UltronMotion.resolve(UltronMotion.pop, reduceMotion: reduceMotion), value: composerActionState)
                 .onChange(of: composerActionState) { oldState, newState in
                     if (oldState == .empty || oldState == .voice || oldState == .sending)
                         && (newState == .ready || newState == .queueReady || newState == .needsSync) {
@@ -5209,14 +5363,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
         }
         .padding(.horizontal, 7)
-        .padding(.vertical, 6)
+        .padding(.vertical, 7)
     }
 
     private var voiceListeningComposer: some View {
         VStack(alignment: .leading, spacing: 10) {
             if isEveningUnloadMode {
                 HStack(spacing: 5.5) {
-                    PulseDot(color: .vermilion, size: 4.5, active: voiceEngine.isListening)
+                    PulseDot(color: .vermilion, size: 4.5, active: voiceCaptureState == .listening)
                         .frame(width: 10, height: 10)
                     Text("晚间 60 秒语音卸载 · 自由口述今日收尾")
                         .font(.caption2.weight(.semibold))
@@ -5229,7 +5383,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
 
             Group {
-                if voiceEngine.state == .requesting {
+                if voiceCaptureState == .requesting {
                     ShimmerText("正在准备端侧语音听写…", font: .subheadline)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else if !trimmed.isEmpty {
@@ -5258,9 +5412,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     cancelVoiceCapture()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(palette.secondaryInk)
-                        .frame(width: 34, height: 34)
+                        .frame(
+                            width: UltronDockMetrics.composerActionSize,
+                            height: UltronDockMetrics.composerActionSize
+                        )
                         .background(palette.surfaceSoft.opacity(palette.isDark ? 0.78 : 0.90), in: Circle())
                 }
                 .buttonStyle(PressScaleStyle(scale: 0.90))
@@ -5268,21 +5425,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
                 Spacer(minLength: 4)
 
-                HStack(spacing: 10) {
-                    VoiceWaveformBarsView(
-                        level: voiceEngine.audioLevel,
-                        active: voiceEngine.isListening,
-                        palette: palette
-                    )
-
-                    Text(voiceEngine.formattedElapsed)
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.secondaryInk)
-                        .contentTransition(.numericText(value: Double(voiceEngine.elapsedSeconds)))
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6.5)
-                .background(palette.surfaceSoft.opacity(palette.isDark ? 0.55 : 0.75), in: Capsule())
+                VoiceLiveMeterCapsuleLeaf(engine: voiceEngine, palette: palette)
 
                 Spacer(minLength: 4)
 
@@ -5290,9 +5433,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     finishVoiceCapture()
                 } label: {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(Color.white)
-                        .frame(width: 34, height: 34)
+                        .frame(
+                            width: UltronDockMetrics.composerActionSize,
+                            height: UltronDockMetrics.composerActionSize
+                        )
                         .background(Color.vermilion, in: Circle())
                         .shadow(
                             color: Color.vermilion.opacity(palette.isDark ? 0.30 : 0.22),
@@ -5311,11 +5457,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private var sendButtonBackground: Color {
         switch composerActionState {
-        case .sending: return Color.vermilion.opacity(0.85)
+        case .sending: return Color.vermilion.opacity(0.88)
         case .needsSync: return Color.amberWarm
-        case .ready: return Color.vermilion
-        case .queueReady: return palette.ink
-        case .voice: return palette.surfaceSoft.opacity(palette.isDark ? 0.85 : 0.92)
+        case .ready, .queueReady, .voice: return palette.composerActionFill
         case .empty: return palette.surfaceSoft.opacity(palette.isDark ? 0.82 : 0.88)
         }
     }
@@ -5366,13 +5510,54 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         return formatter
     }()
 
-    private func timestampForLine(_ line: Line, at index: Int) -> Date {
+    private func timestampForLine(_ line: Line) -> Date {
         if let exact = lineTimestamps[line.id] {
             return exact
         }
-        let anchor = resolvedConversationDate ?? Date()
-        let stepsFromEnd = max(0, lines.count - 1 - index)
-        return anchor.addingTimeInterval(Double(-stepsFromEnd) * 75)
+        return resolvedConversationDate ?? Date()
+    }
+
+    private func backfillLineTimestamps(anchor: Date? = nil) {
+        guard !lines.isEmpty else { return }
+        let base = anchor ?? resolvedConversationDate ?? Date()
+        let total = lines.count
+        for (idx, line) in lines.enumerated() where lineTimestamps[line.id] == nil {
+            let stepsFromEnd = max(0, total - 1 - idx)
+            lineTimestamps[line.id] = base.addingTimeInterval(Double(-stepsFromEnd) * 75)
+        }
+    }
+
+    private func refreshCachedFollowUpSuggestions() {
+        guard !isSending,
+              let last = lines.last,
+              !last.mine,
+              !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            cachedFollowUpLineID = nil
+            cachedFollowUpChips = []
+            return
+        }
+        cachedFollowUpLineID = last.id
+        cachedFollowUpChips = FollowUpEngine.suggestions(
+            for: last.text,
+            channelName: currentTitle,
+            hasTodaySchedule: hasTodayScheduleContext
+        )
+    }
+
+    private func focusChatComposerDeferred() {
+        Task { @MainActor in
+            await Task.yield()
+            guard selectedTab == .chat, !showHistory, !settings, channelEditorTarget == nil else { return }
+            typing = true
+        }
+    }
+
+    private func focusTaskComposerDeferred() {
+        Task { @MainActor in
+            await Task.yield()
+            guard selectedTab == .today, !showHistory, !settings else { return }
+            typingTask = true
+        }
     }
 
     private static func splitQuotedReply(from text: String) -> (quote: String?, body: String) {
@@ -5432,7 +5617,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 previewText: preview
             )
         }
-        typing = true
+        focusChatComposerDeferred()
     }
 
     private func openSettings(destination: SettingsView.InitialDestination = .root) {
@@ -5506,7 +5691,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             return requiresClientCertInConfig ? "补齐 HTTPS 端点与客户端证书后即可直连。" : "填写合法 HTTPS 端点后即可直连。"
         case .invalidResponse: return "并非断网，请核对服务端状态或查看诊断。"
         case .network:
-            return gateway.selected == nil
+            return activeSessionID == nil
                 ? "未建立新会话，可恢复草稿或检查连接设置。"
                 : "不会重复发送消息，请核对后重试。"
         case .approvalUnsupported: return "当前版本暂不支持操作审批。"
@@ -5558,21 +5743,36 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         #endif
 
         live = gateway.hasCredentials
+        cloudSync.configureNamespace(resolvedCloudSyncNamespace(authenticated: live))
+        cloudSync.attach(
+            gateway: gateway,
+            channels: channels,
+            tasks: taskStore,
+            memory: memoryStore,
+            rhythm: lifeRhythm
+        )
+
         if live {
             Task { await gateway.ensureFreshTokenSilently() }
+            Task { await performCloudSyncPullAndReconcile() }
             // 0ms instant hydration of cached history list
             let cachedHistory = snapshotCache.loadConversations()
             if !cachedHistory.isEmpty {
                 history = cachedHistory
             }
 
-            // Primary-channel priority: enter primary channel first, else last active session, else latest cached active conversation
+            // Primary-channel priority: enter「全部」primary channel first, else last active session,
+            // else quietly stay on「全部」welcome canvas without forcing a blank session.
             let launchSessionID = resolveColdLaunchSessionID(cachedHistory: cachedHistory)
             if let targetID = launchSessionID {
+                isComposingInUnboundPrimaryChannel = false
+                pendingRestoreSessionID = targetID
                 hydrateCachedConversationIfAvailable(for: targetID, historySource: cachedHistory)
                 restore(targetID)
             } else {
-                // Quietly pre-warm history so the home screen can offer 1-tap resume cards.
+                currentTitle = ChannelStore.primaryChannelName
+                isComposingInUnboundPrimaryChannel = (channels.primaryProfile() == nil)
+                // Quietly pre-warm history so the channel drawer is ready on first swipe.
                 loadHistory(silent: !history.isEmpty)
             }
         }
@@ -5589,36 +5789,128 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
+    private func syncCloudNow() {
+        #if DEBUG
+        if isPreviewMode {
+            cloudSync.seedPreview(status: .synced(Date()), revision: max(4, cloudSync.revision + 1))
+            showToast("已同步至 VPS", icon: "checkmark.icloud", iconColor: .jade)
+            return
+        }
+        #endif
+        guard live else {
+            openSettings(destination: .accountAndNetwork)
+            return
+        }
+        Task {
+            await cloudSync.flush(
+                gateway: gateway,
+                channels: channels,
+                tasks: taskStore,
+                memory: memoryStore,
+                rhythm: lifeRhythm
+            )
+            await performCloudSyncPullAndReconcile()
+            if case .synced = cloudSync.status, !cloudSync.hasPendingChanges {
+                showToast("已同步至 VPS", icon: "checkmark.icloud", iconColor: .jade)
+            }
+        }
+    }
+
+    private func resolvedCloudSyncNamespace(authenticated: Bool? = nil) -> String {
+        let isAuthenticated = authenticated ?? live
+        let endpointURL = MTLSConfigStore.normalizedEndpoint(MTLSConfigStore.load().endpoint)
+            ?? URL(string: Gateway.effectiveAuthRoot)
+        let hostPart: String = {
+            guard let url = endpointURL, let host = url.host?.lowercased(), !host.isEmpty else {
+                return ""
+            }
+            if let port = url.port {
+                return "\(host):\(port)"
+            }
+            return host
+        }()
+        guard !hostPart.isEmpty else { return "" }
+        return isAuthenticated ? "\(hostPart)#auth" : hostPart
+    }
+
+    private func performCloudSyncPullAndReconcile() async {
+        guard live, !isPreviewMode else { return }
+        await cloudSync.pull(
+            gateway: gateway,
+            channels: channels,
+            tasks: taskStore,
+            memory: memoryStore,
+            rhythm: lifeRhythm
+        )
+        // If this device launched into empty「全部」and the VPS already has a bound primary channel, load it smoothly.
+        let archivedIDs = Set(trashHistory.map(\.id))
+        if lines.isEmpty,
+           activeSessionID == nil,
+           pendingChannel == nil,
+           !isSending,
+           !syncState.isSyncing {
+            if let syncedPrimary = channels.primaryProfile(),
+               !syncedPrimary.id.isEmpty,
+               !archivedIDs.contains(syncedPrimary.id),
+               (history.isEmpty || history.contains(where: { $0.id == syncedPrimary.id })) {
+                isComposingInUnboundPrimaryChannel = false
+                pendingRestoreSessionID = syncedPrimary.id
+                hydrateCachedConversationIfAvailable(for: syncedPrimary.id, historySource: history)
+                restore(syncedPrimary.id)
+            } else if channels.primaryProfile() == nil {
+                isComposingInUnboundPrimaryChannel = true
+            }
+        }
+    }
+
     private func handleTransportConfigChanged() {
         guard !isPreviewMode else { return }
         directLatencyMs = nil
         transportConfigRevision += 1
         gateway.reloadTransport()
+        cloudSync.configureNamespace(resolvedCloudSyncNamespace(authenticated: live))
         if live && phase == .active {
             Task { await gateway.ensureFreshTokenSilently() }
         }
     }
 
     private func resolveColdLaunchSessionID(cachedHistory: [Conversation]) -> String? {
-        if let primary = channels.primaryProfile(), !primary.id.isEmpty {
-            // If cached history is available and contains items, prefer primary if it's still active or if cache is empty
-            if cachedHistory.isEmpty || cachedHistory.contains(where: { $0.id == primary.id }) {
-                return primary.id
-            }
+        let archivedIDs = Set(trashHistory.map(\.id))
+        let hasCachedList = !cachedHistory.isEmpty
+        let activeCachedIDs = Set(cachedHistory.map(\.id))
+
+        func isValidLaunchTarget(_ id: String) -> Bool {
+            guard !id.isEmpty, !archivedIDs.contains(id) else { return false }
+            // Never auto-resume an archived or absent session once an active conversation list is cached.
+            return !hasCachedList || activeCachedIDs.contains(id)
         }
-        if let selected = gateway.selected, !selected.isEmpty {
-            return selected
-        }
-        if let primary = channels.primaryProfile(), !primary.id.isEmpty {
+
+        if let primary = channels.primaryProfile(), isValidLaunchTarget(primary.id) {
             return primary.id
         }
-        return cachedHistory.first(where: { !$0.isEmpty })?.id
+        if let selected = gateway.selected, isValidLaunchTarget(selected) {
+            return selected
+        }
+        return cachedHistory.first(where: { !$0.isEmpty && !archivedIDs.contains($0.id) })?.id
     }
 
     private func hydrateCachedConversationIfAvailable(for sessionID: String, historySource: [Conversation]) {
-        guard let cachedLines = snapshotCache.loadLines(for: sessionID), !cachedLines.isEmpty else {
+        if snapshotCache.isHot(sessionID),
+           let cachedLines = snapshotCache.loadLines(for: sessionID),
+           !cachedLines.isEmpty {
+            applyHydratedCachedLines(cachedLines, for: sessionID, historySource: historySource)
             return
         }
+        // Offload cold disk decode from main actor via `loadLinesAsync(for:)`.
+        Task {
+            guard let cachedLines = await snapshotCache.loadLinesAsync(for: sessionID),
+                  !cachedLines.isEmpty else { return }
+            guard !Task.isCancelled, pendingChannel == nil, activeSessionID == sessionID, lines.isEmpty else { return }
+            applyHydratedCachedLines(cachedLines, for: sessionID, historySource: historySource)
+        }
+    }
+
+    private func applyHydratedCachedLines(_ cachedLines: [Line], for sessionID: String, historySource: [Conversation]) {
         lines = cachedLines
         confirmedEmpty = false
         if let profile = channels.profile(for: sessionID), !profile.trimmedName.isEmpty {
@@ -5629,6 +5921,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if let match = historySource.first(where: { $0.id == sessionID }) {
             currentSessionDate = match.date
         }
+        backfillLineTimestamps()
+        refreshCachedFollowUpSuggestions()
     }
 
     private func mergeSyncedLines(existing: [Line], incoming: [Line]) -> [Line] {
@@ -5685,10 +5979,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             taskStore.seedPreview([])
             lifeRhythm.seedPreview(schedule: SleepSchedule(), signals: [], focusName: nil)
             voiceEngine.seedPreview(listening: false, transcript: "", audioLevel: 0, elapsedSeconds: 0)
+            voiceCaptureState = .idle
+            cloudSync.seedPreview(status: .synced(Date()), revision: 4)
             selectedTab = .chat
             dockCollapsedByScroll = false
-            dockLastOffsetY = nil
-            dockDeltaAccumulator = 0
+            scrollBox.reset()
             attachLocalSchedule = false
             attachPersonalMemory = false
             sessionToneOverride = nil
@@ -5719,8 +6014,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             pendingNewReplyDividerForSessionID = nil
             showScrollToBottom = false
             hasUnreadBelowBottom = false
-            timestampRevealOffset = 0
+            timestampReveal.reset()
+            drawerMotion.reset()
+            rowFrameRegistry.clear()
+            cachedFollowUpLineID = nil
+            cachedFollowUpChips = []
             pendingChannel = nil
+            isComposingInUnboundPrimaryChannel = (scene == .home)
+            pendingRestoreSessionID = nil
+            switchingToSessionID = nil
+            syncTaskSessionID = nil
+            pendingTrashReload = false
             channelEditorTarget = nil
             channelEditorInitialExpanded = false
             channelEditorInitialFocusInstructions = false
@@ -5805,7 +6109,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 currentSessionDate = Date()
                 draft = "帮我把 11:00 的专注写作往前挪 15 分钟"
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    typing = true
+                    focusChatComposerDeferred()
                 }
             case .channelEditor:
                 lines = []
@@ -5967,6 +6271,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     audioLevel: 0.64,
                     elapsedSeconds: 14
                 )
+                voiceCaptureState = .listening
                 syncState = .idle
             case .v12MemoryChip:
                 selectedTab = .chat
@@ -6151,7 +6456,80 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 lines = []
                 currentTitle = nil
                 syncState = .idle
+            case .v200DuetChat:
+                selectedTab = .chat
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV15History
+                trashHistory = PreviewScene.sampleTrash
+                channels.seedPreview(PreviewScene.sampleV15Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV15Tasks)
+                cloudSync.seedPreview(status: .synced(Date()), revision: 4)
+                previewSessionID = PreviewScene.primarySessionID
+                lines = PreviewScene.sampleV15ChatLines
+                currentTitle = ChannelStore.primaryChannelName
+                currentSessionDate = Date()
+                syncState = .idle
+            case .v200DuetDrawer:
+                selectedTab = .chat
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV15History
+                trashHistory = PreviewScene.sampleTrash
+                channels.seedPreview(PreviewScene.sampleV15Channels, unreadIDs: ["demo-1"])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV15Tasks)
+                cloudSync.seedPreview(status: .synced(Date()), revision: 4)
+                previewSessionID = PreviewScene.primarySessionID
+                lines = PreviewScene.sampleV15ChatLines
+                currentTitle = ChannelStore.primaryChannelName
+                currentSessionDate = Date()
+                showHistory = true
+                syncState = .idle
+            case .v200CloudMemory:
+                selectedTab = .memory
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV15History
+                channels.seedPreview(PreviewScene.sampleV15Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV15Tasks)
+                cloudSync.seedPreview(status: .synced(Date()), revision: 4)
+                lifeRhythm.seedPreview(
+                    schedule: PreviewScene.sampleSleepSchedule,
+                    signals: PreviewScene.samplePanoramicLifeSignals,
+                    focusName: "深度工作"
+                )
+                previewMemoryDisplayMode = .chronicle
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+            case .v200DuetTasks:
+                selectedTab = .today
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV15History
+                channels.seedPreview(PreviewScene.sampleV15Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV15Tasks)
+                cloudSync.seedPreview(status: .synced(Date()), revision: 4)
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    health: .authorized,
+                    notification: .authorized,
+                    contacts: .authorized,
+                    location: .authorized,
+                    snapshot: PreviewScene.sampleV15TodayPulseSnapshot
+                )
+                lifeRhythm.seedPreview(
+                    schedule: PreviewScene.sampleSleepSchedule,
+                    signals: PreviewScene.samplePanoramicLifeSignals,
+                    focusName: "深度工作"
+                )
+                lines = []
+                currentTitle = nil
+                syncState = .idle
             }
+            backfillLineTimestamps()
+            refreshCachedFollowUpSuggestions()
         }
     }
     #endif
@@ -6416,7 +6794,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func sendInPrimaryOrActiveChannel(prompt: String, titleHint: String, fromVoice: Bool = false) {
-        sendInChannel(targetID: gateway.selected ?? channels.primaryProfile()?.id, prompt: prompt, titleHint: titleHint, fromVoice: fromVoice)
+        sendInChannel(targetID: activeSessionID ?? channels.primaryProfile()?.id, prompt: prompt, titleHint: titleHint, fromVoice: fromVoice)
     }
 
     private func sendInChannel(
@@ -6427,11 +6805,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     ) {
         if historyLoading && historyIsSilent {
             cancelSilentHistoryPrewarm()
-        }
-        if syncState.isSilentSyncing {
-            syncTask?.cancel()
-            syncGeneration += 1
-            syncState = .idle
         }
         guard !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else { return }
         UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
@@ -6472,13 +6845,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
 
         // Route into specified channel, current active channel, or Primary Channel (avoiding scattered one-off sessions)
-        let targetID: String? = explicitTargetID ?? gateway.selected ?? channels.primaryProfile()?.id
+        let targetID: String? = explicitTargetID ?? activeSessionID ?? channels.primaryProfile()?.id
         guard let targetID, !targetID.isEmpty else {
+            if pendingChannel == nil && activeSessionID == nil && channels.primaryProfile() == nil {
+                isComposingInUnboundPrimaryChannel = true
+            }
             send(overrideText: prompt, attachContextChips: false, titleHint: titleHint, fromVoice: fromVoice)
             return
         }
 
-        if gateway.selected == targetID && !requiresExplicitSyncBeforeSend {
+        if gateway.selected == targetID && pendingRestoreSessionID == nil && !syncState.isSilentSyncing && !requiresExplicitSyncBeforeSend {
+            isComposingInUnboundPrimaryChannel = false
             send(overrideText: prompt, attachContextChips: false, titleHint: nil, fromVoice: fromVoice)
             return
         }
@@ -6489,13 +6866,18 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         syncGeneration += 1
         let gen = syncGeneration
 
-        if activeSessionID != targetID {
+        isComposingInUnboundPrimaryChannel = false
+        let previousActiveID = activeSessionID
+        pendingRestoreSessionID = targetID
+        switchingToSessionID = targetID
+        syncTaskSessionID = targetID
+
+        if previousActiveID != targetID {
             saveCurrentDraft()
-            let cachedLines = snapshotCache.loadLines(for: targetID)
+            let hotCachedLines = snapshotCache.isHot(targetID) ? snapshotCache.loadLines(for: targetID) : nil
             UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                 pendingChannel = nil
-                switchingToSessionID = targetID
-                lines = (cachedLines?.isEmpty == false) ? (cachedLines ?? []) : []
+                lines = (hotCachedLines?.isEmpty == false) ? (hotCachedLines ?? []) : []
                 confirmedEmpty = false
                 if let profile = channels.profile(for: targetID), !profile.trimmedName.isEmpty {
                     currentTitle = profile.trimmedName
@@ -6513,7 +6895,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 expandedLineageLineIDs.removeAll()
                 expandedContextLineIDs.removeAll()
                 newReplyDividerBeforeLineID = nil
+                cachedFollowUpLineID = nil
+                cachedFollowUpChips = []
             }
+            backfillLineTimestamps()
             channels.clearUnread(targetID)
             resetScrollIndicators()
         } else if lines.isEmpty {
@@ -6523,14 +6908,46 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let silent = !lines.isEmpty
         needsSync = true
         syncState = .syncing(silent: silent)
+        let predecessor = cleanupHistoryTask
 
         syncTask = Task {
-            await waitForCancelledHistoryCleanup()
+            defer {
+                if gen == syncGeneration {
+                    if syncTaskSessionID == targetID {
+                        syncTask = nil
+                        syncTaskSessionID = nil
+                    }
+                    switchingToSessionID = nil
+                }
+            }
+            guard !Task.isCancelled && gen == syncGeneration else { return }
+            if let predecessor {
+                await predecessor.value
+                if cleanupHistoryTask == predecessor {
+                    cleanupHistoryTask = nil
+                }
+            }
+            guard !Task.isCancelled && gen == syncGeneration else { return }
+            if lines.isEmpty {
+                let asyncCached = await snapshotCache.loadLinesAsync(for: targetID)
+                guard !Task.isCancelled && gen == syncGeneration else { return }
+                if let asyncCached, !asyncCached.isEmpty {
+                    lines = asyncCached
+                    backfillLineTimestamps()
+                    syncState = .syncing(silent: true)
+                }
+            }
             guard !Task.isCancelled && gen == syncGeneration else { return }
             do {
                 let resumed = try await gateway.resume(targetID)
                 guard !Task.isCancelled && gen == syncGeneration else { return }
+                guard resumed.stored == targetID && gateway.selected == targetID else {
+                    throw GateError.invalid
+                }
+                pendingRestoreSessionID = nil
+                switchingToSessionID = nil
                 silentRetryPending = false
+                silentRetrySessionID = nil
                 snapshotCache.saveLines(resumed.lines, for: resumed.stored)
                 let merged = mergeSyncedLines(existing: lines, incoming: resumed.lines)
                 if merged != lines {
@@ -6541,13 +6958,18 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } else {
                     confirmedEmpty = merged.isEmpty && !resumed.running
                 }
-                switchingToSessionID = nil
+                backfillLineTimestamps()
+                refreshCachedFollowUpSuggestions()
                 needsSync = resumed.running
                 if resumed.running {
                     syncState = .serverRunning
                     showToast("主频道仍在生成回复，稍后再试")
                     scheduleSync(1)
                 } else {
+                    if syncTaskSessionID == targetID {
+                        syncTask = nil
+                        syncTaskSessionID = nil
+                    }
                     syncState = .idle
                     send(overrideText: prompt, attachContextChips: false, titleHint: nil, fromVoice: fromVoice)
                 }
@@ -6555,19 +6977,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 return
             } catch GateError.denied {
                 guard gen == syncGeneration else { return }
-                switchingToSessionID = nil
                 syncState = .failed(.authExpired)
             } catch GateError.mtlsNotConfigured {
                 guard gen == syncGeneration else { return }
-                switchingToSessionID = nil
                 syncState = .failed(.mtlsNotConfigured)
             } catch GateError.invalid {
                 guard gen == syncGeneration else { return }
-                switchingToSessionID = nil
                 syncState = .failed(.invalidResponse)
             } catch {
                 guard !Task.isCancelled && gen == syncGeneration else { return }
-                switchingToSessionID = nil
                 syncState = .failed(.network("请求未能发出"))
             }
         }
@@ -6700,7 +7118,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         case .prefillInput(let prefix):
             Haptics.soft()
             draft = prefix
-            typing = true
+            focusChatComposerDeferred()
         }
     }
 
@@ -7018,7 +7436,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 sendInPrimaryOrActiveChannel(prompt: cleaned, titleHint: String(cleaned.prefix(24)))
             } else {
                 draft = cleaned
-                typing = true
+                focusChatComposerDeferred()
             }
 
         case .openMorningBrief:
@@ -7118,6 +7536,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     draftsBySession.removeValue(forKey: previousKey)
                     pendingChannel = nil
                     currentTitle = nil
+                    isComposingInUnboundPrimaryChannel = (activeSessionID == nil && channels.primaryProfile() == nil)
                     restoreDraft(for: "home:new")
                     showToast("已取消新建频道")
                 }
@@ -7302,6 +7721,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
                 previewSessionID = nil
                 pendingChannel = pending
+                isComposingInUnboundPrimaryChannel = false
                 lines = []
                 currentTitle = pending.name
                 currentSessionDate = nil
@@ -7324,9 +7744,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         do {
             syncGeneration += 1
             syncTask?.cancel()
+            syncTask = nil
+            syncTaskSessionID = nil
             poll?.cancel()
             cancelSilentHistoryPrewarm()
+            pendingRestoreSessionID = nil
             switchingToSessionID = nil
+            isComposingInUnboundPrimaryChannel = false
             if live { try gateway.newChat() }
             UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
                 pendingChannel = pending
@@ -7419,6 +7843,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         guard item.id != activeSessionID else { return }
 
+        isComposingInUnboundPrimaryChannel = false
         let wasUnread = channels.isUnread(item.id)
         channels.clearUnread(item.id)
         replySpeaker.stop()
@@ -7459,6 +7884,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 newReplyDividerBeforeLineID = wasUnread ? lines.last(where: { !$0.mine })?.id : nil
                 restoreDraft(for: "session:\(item.id)")
             }
+            backfillLineTimestamps()
+            refreshCachedFollowUpSuggestions()
             resetScrollIndicators()
             return
         }
@@ -7471,6 +7898,116 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         currentTitle = channels.displayName(for: item)
         currentSessionDate = item.date
         restore(item.id)
+    }
+
+    private func selectPrimaryChannelFromDrawer() {
+        closeDrawer()
+        if selectedTab != .chat {
+            selectTab(.chat)
+        }
+        let archivedIDs = Set(trashHistory.map(\.id))
+        if let primary = channels.primaryProfile(),
+           !primary.id.isEmpty,
+           !archivedIDs.contains(primary.id) {
+            if let matched = history.first(where: { $0.id == primary.id }) {
+                selectConversation(matched)
+                return
+            }
+            if history.isEmpty && (historyLoading || !historyError.isEmpty) {
+                let stub = Conversation(
+                    id: primary.id,
+                    title: primary.trimmedName.isEmpty ? ChannelStore.primaryChannelName : primary.trimmedName,
+                    opening: nil,
+                    answer: nil,
+                    date: primary.updatedAt,
+                    count: 0
+                )
+                selectConversation(stub)
+                return
+            }
+            if !history.isEmpty {
+                channels.detachSession(primary.id)
+            }
+        }
+        enterEmptyPrimaryChannel()
+    }
+
+    private func enterEmptyPrimaryChannel() {
+        replySpeaker.stop()
+        queueDrainTask?.cancel()
+        queuedPrompts.removeAll()
+        activeReplyQuote = nil
+        lastFailedNewChatDraft = nil
+        silentRetryPending = false
+        silentRetrySessionID = nil
+        newReplyDividerBeforeLineID = nil
+        pendingNewReplyDividerForSessionID = nil
+        draftUsedVoiceCapture = false
+        sessionToneOverride = nil
+        pendingMemoryCandidate = nil
+        pendingMemoryCandidateSourceSnippet = nil
+        cancelPendingHoldToTalk()
+        if isVoiceActive {
+            cancelVoiceCapture()
+        }
+        saveCurrentDraft()
+
+        #if DEBUG
+        if isPreviewMode {
+            previewSessionID = nil
+            pendingChannel = nil
+            isComposingInUnboundPrimaryChannel = (channels.primaryProfile() == nil)
+            lines = []
+            currentTitle = ChannelStore.primaryChannelName
+            currentSessionDate = nil
+            confirmedEmpty = false
+            syncState = .idle
+            needsSync = false
+            pendingUserLineID = nil
+            acknowledgedUserLineID = nil
+            activeApprovalNotice = nil
+            isEveningUnloadMode = false
+            expandedLineageLineIDs.removeAll()
+            expandedContextLineIDs.removeAll()
+            cachedFollowUpLineID = nil
+            cachedFollowUpChips = []
+            restoreDraft(for: "home:new")
+            resetScrollIndicators()
+            return
+        }
+        #endif
+
+        syncGeneration += 1
+        syncTask?.cancel()
+        syncTask = nil
+        syncTaskSessionID = nil
+        poll?.cancel()
+        cancelSilentHistoryPrewarm()
+        pendingRestoreSessionID = nil
+        switchingToSessionID = nil
+        if live && gateway.selected != nil {
+            try? gateway.newChat()
+        }
+        pendingChannel = nil
+        isComposingInUnboundPrimaryChannel = (channels.primaryProfile() == nil)
+        lines = []
+        currentTitle = ChannelStore.primaryChannelName
+        currentSessionDate = nil
+        confirmedEmpty = false
+        restoreDraft(for: "home:new")
+        syncState = .idle
+        deltas = nil
+        needsSync = false
+        pendingSync = false
+        pendingUserLineID = nil
+        acknowledgedUserLineID = nil
+        activeApprovalNotice = nil
+        isEveningUnloadMode = false
+        expandedLineageLineIDs.removeAll()
+        expandedContextLineIDs.removeAll()
+        cachedFollowUpLineID = nil
+        cachedFollowUpChips = []
+        resetScrollIndicators()
     }
 
     // MARK: - Actions & Non-Blocking State Machine
@@ -7488,12 +8025,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     history = cached
                 }
             }
+            drawerMotion.reset()
             UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
                 showHistory = true
-                drawerDragOffset = 0
-                drawerDragAnchorX = 0
-                isDraggingDrawer = false
-                drawerDragRejected = false
             }
             if !isPreviewMode {
                 loadHistory(silent: !history.isEmpty)
@@ -7504,14 +8038,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func closeDrawer() {
-        guard showHistory || drawerDragOffset != 0 else { return }
+        guard showHistory || drawerMotion.dragOffset != 0 else { return }
         Haptics.soft()
+        drawerMotion.isDragging = false
+        drawerMotion.dragAnchorX = 0
+        drawerMotion.dragRejected = false
         UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
             showHistory = false
-            drawerDragOffset = 0
-            drawerDragAnchorX = 0
-            isDraggingDrawer = false
-            drawerDragRejected = false
+            drawerMotion.dragOffset = 0
         }
     }
 
@@ -7545,28 +8079,29 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
         #if DEBUG
         if isPreviewMode {
-            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
-                previewSessionID = nil
-                pendingChannel = nil
-                lines = []
-                currentTitle = nil
-                currentSessionDate = nil
-                confirmedEmpty = false
-                syncState = .idle
-                needsSync = false
-                pendingUserLineID = nil
-                acknowledgedUserLineID = nil
-                activeApprovalNotice = nil
-                pendingMemoryCandidate = nil
-                isEveningUnloadMode = false
-                expandedLineageLineIDs.removeAll()
-                expandedContextLineIDs.removeAll()
-                if !wasHomeNew {
-                    restoreDraft(for: "home:new")
-                }
+            previewSessionID = nil
+            pendingChannel = nil
+            isComposingInUnboundPrimaryChannel = (channels.primaryProfile() == nil)
+            lines = []
+            currentTitle = ChannelStore.primaryChannelName
+            currentSessionDate = nil
+            confirmedEmpty = false
+            syncState = .idle
+            needsSync = false
+            pendingUserLineID = nil
+            acknowledgedUserLineID = nil
+            activeApprovalNotice = nil
+            pendingMemoryCandidate = nil
+            isEveningUnloadMode = false
+            expandedLineageLineIDs.removeAll()
+            expandedContextLineIDs.removeAll()
+            cachedFollowUpLineID = nil
+            cachedFollowUpChips = []
+            if !wasHomeNew {
+                restoreDraft(for: "home:new")
             }
             resetScrollIndicators()
-            typing = true
+            focusChatComposerDeferred()
             return
         }
         #endif
@@ -7574,33 +8109,37 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         do {
             syncGeneration += 1
             syncTask?.cancel()
+            syncTask = nil
+            syncTaskSessionID = nil
             poll?.cancel()
             cancelSilentHistoryPrewarm()
+            pendingRestoreSessionID = nil
             switchingToSessionID = nil
             if live { try gateway.newChat() }
-            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
-                pendingChannel = nil
-                lines = []
-                currentTitle = nil
-                currentSessionDate = nil
-                confirmedEmpty = false
-                if !wasHomeNew {
-                    restoreDraft(for: "home:new")
-                }
-                syncState = .idle
-                deltas = nil
-                needsSync = false
-                pendingSync = false
-                pendingUserLineID = nil
-                acknowledgedUserLineID = nil
-                activeApprovalNotice = nil
-                pendingMemoryCandidate = nil
-                isEveningUnloadMode = false
-                expandedLineageLineIDs.removeAll()
-                expandedContextLineIDs.removeAll()
+            pendingChannel = nil
+            isComposingInUnboundPrimaryChannel = (channels.primaryProfile() == nil)
+            lines = []
+            currentTitle = ChannelStore.primaryChannelName
+            currentSessionDate = nil
+            confirmedEmpty = false
+            if !wasHomeNew {
+                restoreDraft(for: "home:new")
             }
+            syncState = .idle
+            deltas = nil
+            needsSync = false
+            pendingSync = false
+            pendingUserLineID = nil
+            acknowledgedUserLineID = nil
+            activeApprovalNotice = nil
+            pendingMemoryCandidate = nil
+            isEveningUnloadMode = false
+            expandedLineageLineIDs.removeAll()
+            expandedContextLineIDs.removeAll()
+            cachedFollowUpLineID = nil
+            cachedFollowUpChips = []
             resetScrollIndicators()
-            typing = true
+            focusChatComposerDeferred()
             if live && history.isEmpty && !gatewayBusy {
                 loadHistory(silent: true)
             }
@@ -7615,7 +8154,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             startVoiceCapture(eveningUnload: false)
         case .needsSync:
             Haptics.tap()
-            if gateway.selected != nil {
+            if activeSessionID != nil {
                 restore()
             } else {
                 openSettings(destination: .accountAndNetwork)
@@ -7681,7 +8220,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             syncState = .idle
             needsSync = false
         }
-        typing = true
+        focusChatComposerDeferred()
     }
 
     private func cancelSilentHistoryPrewarm() {
@@ -7696,10 +8235,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         cleanupHistoryTask = task
     }
 
-    private func waitForCancelledHistoryCleanup() async {
-        guard let task = cleanupHistoryTask else { return }
-        await task.value
-        if cleanupHistoryTask == task {
+    private func awaitCleanupPredecessor(_ predecessor: Task<Void, Never>?) async {
+        guard let predecessor else { return }
+        await predecessor.value
+        if cleanupHistoryTask == predecessor {
             cleanupHistoryTask = nil
         }
     }
@@ -7711,11 +8250,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         fromVoice: Bool = false
     ) {
         let raw = (overrideText ?? trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
-        if syncState.isSilentSyncing {
-            syncTask?.cancel()
-            syncGeneration += 1
-            syncState = .idle
-        }
         guard !raw.isEmpty && !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading else { return }
         if requiresExplicitSyncBeforeSend { return }
 
@@ -7745,6 +8279,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         draftUsedVoiceCapture = false
 
         cancelSilentHistoryPrewarm()
+        poll?.cancel()
         recordNightActiveAnchorIfNeeded(label: "夜间与 Ultron 对话")
 
         let detectedMemoryCandidate: MemoryCandidate? = (overrideText == nil)
@@ -7752,6 +8287,29 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             : nil
 
         let stagedChannel = pendingChannel
+        // Lock the intended session target before any state changes so a cached channel switch can never route into the old session.
+        let targetSessionID: String? = (stagedChannel == nil) ? activeSessionID : nil
+        let shouldBindUnboundPrimary = isComposingInUnboundPrimaryChannel
+            && stagedChannel == nil
+            && targetSessionID == nil
+            && channels.primaryProfile() == nil
+
+        let inFlightRestoreTask: Task<Void, Never>?
+        if let targetSessionID, let existingSync = syncTask, syncTaskSessionID == targetSessionID {
+            // Preserve the in-flight attachment to the displayed channel and await confirmation before submitting.
+            inFlightRestoreTask = existingSync
+        } else {
+            inFlightRestoreTask = nil
+            if syncState.isSilentSyncing || syncTask != nil {
+                syncTask?.cancel()
+                syncTask = nil
+                syncTaskSessionID = nil
+                syncGeneration += 1
+                if syncState.isSilentSyncing {
+                    syncState = .idle
+                }
+            }
+        }
         let quoteForSend = (overrideText == nil) ? activeReplyQuote : nil
         let leadUserText = formatQuotedUserBody(raw, quote: quoteForSend)
 
@@ -7827,8 +8385,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         silentRetryPending = false
         silentRetrySessionID = nil
         currentSessionDate = sendNow
-        pinnedToBottom = true
+        scrollBox.pinnedToBottom = true
         hasUnreadBelowBottom = false
+        cachedFollowUpLineID = nil
+        cachedFollowUpChips = []
         setScrollToBottomVisible(false)
 
         if live || isPreviewMode {
@@ -7888,6 +8448,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 pendingUserLineID = nil
                 lines.append(demoReply)
             }
+            refreshCachedFollowUpSuggestions()
             return
         }
         #endif
@@ -7909,6 +8470,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
                 lines.append(demoReply)
             }
+            refreshCachedFollowUpSuggestions()
             return
         }
 
@@ -7916,35 +8478,189 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             isSending = true
         }
         deltas = nil
-        let replyIndex = lines.count
+        let predecessor = cleanupHistoryTask
 
         Task {
-            defer { finishSendOrSync() }
-            await waitForCancelledHistoryCleanup()
+            var replyIndex = lines.count
+            var pendingStreamText: String? = nil
+            var lastStreamPublish: ContinuousClock.Instant? = nil
+            var streamFlushTask: Task<Void, Never>? = nil
+            var didStartTurn = false
+            var didBindPendingChannel = (stagedChannel == nil)
+            var didBindUnboundPrimary = !shouldBindUnboundPrimary
+
+            @MainActor func rollbackUnsentUserLine() {
+                lines.removeAll { $0.id == userLine.id }
+                lineTimestamps.removeValue(forKey: userLine.id)
+                pendingUserLineID = nil
+                acknowledgedUserLineID = nil
+                if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    draft = raw
+                }
+            }
+
+            @MainActor func bindSessionIdentityOnceIfNeeded(replyPreview: String? = nil) {
+                if !didBindPendingChannel {
+                    if let realID = gateway.selected, !realID.isEmpty {
+                        didBindPendingChannel = true
+                        bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s, replyPreview: replyPreview)
+                    }
+                }
+                if !didBindUnboundPrimary {
+                    if let realID = gateway.selected, !realID.isEmpty {
+                        didBindUnboundPrimary = true
+                        isComposingInUnboundPrimaryChannel = false
+                        if let ensured = channels.ensurePrimaryChannel(binding: realID), ensured.id == realID {
+                            let resolvedName = ensured.trimmedName.isEmpty ? ChannelStore.primaryChannelName : ensured.trimmedName
+                            if currentTitle != resolvedName {
+                                currentTitle = resolvedName
+                            }
+                        }
+                    }
+                }
+            }
+
+            @MainActor func applyStreamTextNow(_ text: String) {
+                streamFlushTask?.cancel()
+                streamFlushTask = nil
+                pendingStreamText = nil
+                lastStreamPublish = ContinuousClock.now
+                if lines.count == replyIndex {
+                    let replyLine = Line(mine: false, text: text)
+                    lineTimestamps[replyLine.id] = Date()
+                    UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
+                        acknowledgedUserLineID = userLine.id
+                        pendingUserLineID = nil
+                        lines.append(replyLine)
+                    }
+                } else if lines.indices.contains(replyIndex) {
+                    lines[replyIndex].text = text
+                }
+            }
+
+            @MainActor func flushPendingStreamText() {
+                streamFlushTask?.cancel()
+                streamFlushTask = nil
+                if let pending = pendingStreamText {
+                    pendingStreamText = nil
+                    lastStreamPublish = ContinuousClock.now
+                    if lines.count == replyIndex {
+                        let replyLine = Line(mine: false, text: pending)
+                        lineTimestamps[replyLine.id] = Date()
+                        acknowledgedUserLineID = userLine.id
+                        pendingUserLineID = nil
+                        lines.append(replyLine)
+                    } else if lines.indices.contains(replyIndex) {
+                        lines[replyIndex].text = pending
+                    }
+                }
+            }
+
+            @MainActor func scheduleThrottledStreamText(_ text: String) {
+                let now = ContinuousClock.now
+                let shouldPublishImmediately = (lines.count == replyIndex)
+                    || lastStreamPublish == nil
+                    || (now - lastStreamPublish! >= .milliseconds(35))
+                if shouldPublishImmediately {
+                    applyStreamTextNow(text)
+                    return
+                }
+                pendingStreamText = text
+                guard streamFlushTask == nil else { return }
+                streamFlushTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(35))
+                    guard !Task.isCancelled else { return }
+                    flushPendingStreamText()
+                }
+            }
+
+            defer {
+                flushPendingStreamText()
+                finishSendOrSync()
+            }
+            await awaitCleanupPredecessor(predecessor)
             var didTriggerFirstDeltaHaptic = false
             do {
+                // Guarantee the gateway is attached to the displayed target session before submitting any prompt.
+                if let targetSessionID {
+                    if let inFlightRestoreTask {
+                        await inFlightRestoreTask.value
+                        if syncState == .serverRunning {
+                            rollbackUnsentUserLine()
+                            showToast("当前频道仍在生成回复，稍后再试")
+                            return
+                        }
+                        if case .failed = syncState,
+                           gateway.selected != targetSessionID || pendingRestoreSessionID != nil {
+                            rollbackUnsentUserLine()
+                            return
+                        }
+                    }
+
+                    if gateway.selected != targetSessionID || pendingRestoreSessionID != nil {
+                        poll?.cancel()
+                        let resumed = try await gateway.resume(targetSessionID)
+                        guard resumed.stored == targetSessionID, gateway.selected == targetSessionID else {
+                            throw GateError.invalid
+                        }
+                        pendingRestoreSessionID = nil
+                        switchingToSessionID = nil
+                        silentRetryPending = false
+                        silentRetrySessionID = nil
+                        snapshotCache.saveLines(resumed.lines, for: resumed.stored)
+
+                        let existingWithoutPending = lines.filter { $0.id != userLine.id }
+                        if resumed.running {
+                            let merged = mergeSyncedLines(existing: existingWithoutPending, incoming: resumed.lines)
+                            lines = merged
+                            confirmedEmpty = false
+                            backfillLineTimestamps()
+                            lineTimestamps.removeValue(forKey: userLine.id)
+                            pendingUserLineID = nil
+                            acknowledgedUserLineID = nil
+                            if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                draft = raw
+                            }
+                            needsSync = true
+                            syncState = .serverRunning
+                            showToast("当前频道仍在生成回复，稍后再试")
+                            scheduleSync(1)
+                            return
+                        } else {
+                            var merged = mergeSyncedLines(existing: existingWithoutPending, incoming: resumed.lines)
+                            merged.append(userLine)
+                            lines = merged
+                            confirmedEmpty = false
+                            backfillLineTimestamps()
+                        }
+                    }
+
+                    guard gateway.selected == targetSessionID, pendingRestoreSessionID == nil else {
+                        throw GateError.invalid
+                    }
+                } else if gateway.selected != nil {
+                    try gateway.newChat()
+                }
+
+                replyIndex = lines.count
+                didStartTurn = true
+
                 try await gateway.turn(
                     s,
                     update: { text in
-                        bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s, replyPreview: text)
+                        if !didBindPendingChannel || !didBindUnboundPrimary {
+                            bindSessionIdentityOnceIfNeeded(replyPreview: text)
+                        }
                         if !didTriggerFirstDeltaHaptic && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             didTriggerFirstDeltaHaptic = true
                             Haptics.selection()
                         }
-                        if lines.count == replyIndex {
-                            let replyLine = Line(mine: false, text: text)
-                            lineTimestamps[replyLine.id] = Date()
-                            UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
-                                acknowledgedUserLineID = userLine.id
-                                pendingUserLineID = nil
-                                lines.append(replyLine)
-                            }
-                        } else {
-                            lines[replyIndex].text = text
-                        }
+                        scheduleThrottledStreamText(text)
                     },
                     onActivity: { step in
-                        bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
+                        if !didBindPendingChannel || !didBindUnboundPrimary {
+                            bindSessionIdentityOnceIfNeeded()
+                        }
                         if lines.count == replyIndex {
                             let replyLine = Line(mine: false, text: "", steps: [step])
                             lineTimestamps[replyLine.id] = Date()
@@ -7953,7 +8669,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 pendingUserLineID = nil
                                 lines.append(replyLine)
                             }
-                        } else {
+                        } else if lines.indices.contains(replyIndex) {
                             UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                                 if let existingIdx = lines[replyIndex].steps.firstIndex(where: { $0.id == step.id }) {
                                     lines[replyIndex].steps[existingIdx] = step
@@ -7964,7 +8680,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         }
                     },
                     onApproval: { notice in
-                        let sessionID = gateway.selected ?? activeSessionID
+                        let sessionID = targetSessionID ?? gateway.selected ?? activeSessionID
                         let channelLabel = activeChannelDisplayName
                         taskStore.addTask(
                             title: notice.title,
@@ -7979,6 +8695,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         }
                     }
                 )
+                flushPendingStreamText()
                 if lines.indices.contains(replyIndex), !lines[replyIndex].steps.isEmpty {
                     for idx in lines[replyIndex].steps.indices where lines[replyIndex].steps[idx].state == .running {
                         lines[replyIndex].steps[idx].state = .done
@@ -7987,12 +8704,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 let finalReplyText = lines.indices.contains(replyIndex)
                     ? lines[replyIndex].text
                     : (lines.last(where: { !$0.mine })?.text ?? "")
-                bindPendingChannelIfNeeded(
-                    stagedChannel,
-                    firstPrompt: s,
-                    replyPreview: finalReplyText
-                )
-                if let realID = gateway.selected {
+                bindSessionIdentityOnceIfNeeded(replyPreview: finalReplyText)
+                let verifiedSessionID: String? = {
+                    if let targetSessionID {
+                        return (gateway.selected == targetSessionID) ? targetSessionID : nil
+                    }
+                    return gateway.selected
+                }()
+                if let realID = verifiedSessionID, !realID.isEmpty {
                     let now = Date()
                     if let idx = history.firstIndex(where: { $0.id == realID }) {
                         let old = history[idx]
@@ -8003,6 +8722,18 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             answer: Conversation.clean(finalReplyText) ?? old.answer,
                             date: now,
                             count: max(old.count, lines.count)
+                        )
+                    } else {
+                        history.insert(
+                            Conversation(
+                                id: realID,
+                                title: currentTitle ?? ChannelStore.primaryChannelName,
+                                opening: Conversation.clean(s),
+                                answer: Conversation.clean(finalReplyText),
+                                date: now,
+                                count: lines.count
+                            ),
+                            at: 0
                         )
                     }
                     lastSeenSessionUpdatedAt[realID] = now
@@ -8021,6 +8752,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 silentRetryPending = false
                 silentRetrySessionID = nil
                 syncState = .idle
+                backfillLineTimestamps()
+                if let last = lines.last, !last.mine, !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    cachedFollowUpLineID = last.id
+                    cachedFollowUpChips = FollowUpEngine.suggestions(
+                        for: last.text,
+                        channelName: currentTitle,
+                        hasTodaySchedule: hasTodayScheduleContext
+                    )
+                }
                 Haptics.soft()
 
                 if shouldSpeakReply && speakReplies && phase == .active && !finalReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -8038,24 +8778,45 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
                 }
             } catch GateError.denied {
-                bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
-                pendingUserLineID = nil
-                if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                if !didStartTurn {
+                    rollbackUnsentUserLine()
+                    if let targetSessionID { pendingRestoreSessionID = targetSessionID }
+                } else {
+                    bindSessionIdentityOnceIfNeeded()
+                    pendingUserLineID = nil
+                    if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                }
                 syncState = .failed(.authExpired)
             } catch GateError.mtlsNotConfigured {
-                bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
-                pendingUserLineID = nil
-                if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                if !didStartTurn {
+                    rollbackUnsentUserLine()
+                    if let targetSessionID { pendingRestoreSessionID = targetSessionID }
+                } else {
+                    bindSessionIdentityOnceIfNeeded()
+                    pendingUserLineID = nil
+                    if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                }
                 syncState = .failed(.mtlsNotConfigured)
             } catch GateError.invalid {
-                bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
-                pendingUserLineID = nil
-                needsSync = gateway.selected != nil
-                if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                if !didStartTurn {
+                    rollbackUnsentUserLine()
+                    if let targetSessionID { pendingRestoreSessionID = targetSessionID }
+                    needsSync = targetSessionID != nil
+                } else {
+                    bindSessionIdentityOnceIfNeeded()
+                    pendingUserLineID = nil
+                    needsSync = gateway.selected != nil
+                    if gateway.selected == nil { lastFailedNewChatDraft = raw }
+                }
                 syncState = .failed(.invalidResponse)
             } catch GateError.cancelled {
-                bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
-                pendingUserLineID = nil
+                if !didStartTurn {
+                    rollbackUnsentUserLine()
+                    if let targetSessionID { pendingRestoreSessionID = targetSessionID }
+                } else {
+                    bindSessionIdentityOnceIfNeeded()
+                    pendingUserLineID = nil
+                }
                 if activeApprovalNotice == nil {
                     activeApprovalNotice = ApprovalNotice(
                         kind: .approval,
@@ -8065,15 +8826,24 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
                 syncState = .failed(.approvalUnsupported)
             } catch {
-                bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
-                pendingUserLineID = nil
-                needsSync = gateway.selected != nil
-                if gateway.selected == nil {
-                    lastFailedNewChatDraft = raw
-                }
-                syncState = .failed(.network("请求中断"))
-                if needsSync && !pendingSync {
-                    scheduleSync(1)
+                if !didStartTurn {
+                    rollbackUnsentUserLine()
+                    if let targetSessionID {
+                        pendingRestoreSessionID = targetSessionID
+                        needsSync = true
+                    }
+                    syncState = .failed(.network("暂时无法切换到该频道，消息未发出"))
+                } else {
+                    bindSessionIdentityOnceIfNeeded()
+                    pendingUserLineID = nil
+                    needsSync = gateway.selected != nil
+                    if gateway.selected == nil {
+                        lastFailedNewChatDraft = raw
+                    }
+                    syncState = .failed(.network("请求中断"))
+                    if needsSync && !pendingSync {
+                        scheduleSync(1)
+                    }
                 }
             }
         }
@@ -8081,7 +8851,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func restore(_ choice: String? = nil, attempt: Int = 0) {
         guard !isPreviewMode else { return }
-        guard live, let id = choice ?? gateway.selected else { return }
+        guard live, let id = choice ?? pendingRestoreSessionID ?? gateway.selected else { return }
         guard !isSending && !probing && !(historyLoading && !historyIsSilent) && !trashLoading else {
             pendingSync = true
             if let choice { pendingChoice = choice }
@@ -8096,8 +8866,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         syncGeneration += 1
         let gen = syncGeneration
 
-        let cachedLines = snapshotCache.loadLines(for: id)
-        let switching = (choice != nil && choice != activeSessionID)
+        isComposingInUnboundPrimaryChannel = false
+        let hotCachedLines = snapshotCache.isHot(id) ? snapshotCache.loadLines(for: id) : nil
+        let previousActiveID = activeSessionID
+        let switching = (choice != nil && choice != previousActiveID)
+        pendingRestoreSessionID = id
+        syncTaskSessionID = id
         if switching {
             saveCurrentDraft()
             replySpeaker.stop()
@@ -8111,8 +8885,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                 pendingChannel = nil
                 switchingToSessionID = id
-                if let cachedLines, !cachedLines.isEmpty {
-                    lines = cachedLines
+                if let hotCachedLines, !hotCachedLines.isEmpty {
+                    lines = hotCachedLines
                 } else {
                     lines = []
                 }
@@ -8135,15 +8909,19 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 isEveningUnloadMode = false
                 expandedLineageLineIDs.removeAll()
                 expandedContextLineIDs.removeAll()
+                cachedFollowUpLineID = nil
+                cachedFollowUpChips = []
                 if pendingNewReplyDividerForSessionID == id {
                     newReplyDividerBeforeLineID = lines.last(where: { !$0.mine })?.id
                 } else {
                     newReplyDividerBeforeLineID = nil
                 }
             }
+            backfillLineTimestamps()
+            refreshCachedFollowUpSuggestions()
             resetScrollIndicators()
-        } else if lines.isEmpty, let cachedLines, !cachedLines.isEmpty {
-            lines = cachedLines
+        } else if lines.isEmpty, let hotCachedLines, !hotCachedLines.isEmpty {
+            lines = hotCachedLines
             confirmedEmpty = false
             if let profile = channels.profile(for: id), !profile.trimmedName.isEmpty {
                 currentTitle = profile.trimmedName
@@ -8151,32 +8929,70 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 currentTitle = channels.displayName(for: matched)
                 currentSessionDate = matched.date
             }
+            backfillLineTimestamps()
+            refreshCachedFollowUpSuggestions()
         }
 
         // Silent sync whenever messages are already displayed (in-memory or 0ms cache); only cold uncached sessions show skeleton
-        let silent = !lines.isEmpty
+        var isSilentSync = !lines.isEmpty
         needsSync = true
-        syncState = .syncing(silent: silent)
+        syncState = .syncing(silent: isSilentSync)
+        let predecessor = cleanupHistoryTask
 
         syncTask = Task {
             defer {
                 if gen == syncGeneration {
+                    if syncTaskSessionID == id {
+                        syncTask = nil
+                        syncTaskSessionID = nil
+                    }
                     switchingToSessionID = nil
-                    finishSendOrSync()
+                    finishSyncAfterRestore()
                 }
             }
-            await waitForCancelledHistoryCleanup()
+            guard !Task.isCancelled && gen == syncGeneration else { return }
+            await awaitCleanupPredecessor(predecessor)
+            guard !Task.isCancelled && gen == syncGeneration else { return }
+            if lines.isEmpty {
+                let asyncCached = await snapshotCache.loadLinesAsync(for: id)
+                guard !Task.isCancelled && gen == syncGeneration else { return }
+                if let asyncCached, !asyncCached.isEmpty {
+                    lines = asyncCached
+                    confirmedEmpty = false
+                    if pendingNewReplyDividerForSessionID == id {
+                        newReplyDividerBeforeLineID = asyncCached.last(where: { !$0.mine })?.id
+                    }
+                    backfillLineTimestamps()
+                    refreshCachedFollowUpSuggestions()
+                    isSilentSync = true
+                    syncState = .syncing(silent: true)
+                }
+            }
             guard !Task.isCancelled && gen == syncGeneration else { return }
             do {
                 let snapshot = try await gateway.resume(id)
                 guard !Task.isCancelled && gen == syncGeneration else { return }
+                guard snapshot.stored == id && gateway.selected == id else {
+                    throw GateError.invalid
+                }
+                pendingRestoreSessionID = nil
+                switchingToSessionID = nil
                 silentRetryPending = false
                 silentRetrySessionID = nil
                 snapshotCache.saveLines(snapshot.lines, for: snapshot.stored)
-                pendingUserLineID = nil
-                acknowledgedUserLineID = nil
-                activeApprovalNotice = nil
-                let merged = mergeSyncedLines(existing: lines, incoming: snapshot.lines)
+                let pendingLine: Line? = isSending
+                    ? pendingUserLineID.flatMap { pid in lines.first(where: { $0.id == pid }) }
+                    : nil
+                if !isSending {
+                    pendingUserLineID = nil
+                    acknowledgedUserLineID = nil
+                    activeApprovalNotice = nil
+                }
+                let baseLines = pendingLine == nil ? lines : lines.filter { $0.id != pendingLine?.id }
+                var merged = mergeSyncedLines(existing: baseLines, incoming: snapshot.lines)
+                if let pendingLine, !snapshot.running {
+                    merged.append(pendingLine)
+                }
                 if merged != lines {
                     UltronMotion.perform(UltronMotion.crossfade, reduceMotion: reduceMotion) {
                         lines = merged
@@ -8213,6 +9029,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } else {
                     syncState = .idle
                 }
+                backfillLineTimestamps()
+                refreshCachedFollowUpSuggestions()
             } catch is CancellationError {
                 return
             } catch GateError.denied {
@@ -8226,15 +9044,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             } catch GateError.invalid {
                 guard !Task.isCancelled && gen == syncGeneration else { return }
                 silentRetryPending = false
-                if silent {
+                if isSilentSync {
                     syncState = .idle
                 } else {
                     syncState = .failed(.invalidResponse)
                 }
             } catch {
                 guard !Task.isCancelled && gen == syncGeneration else { return }
-                if silent {
+                if isSilentSync {
                     // Zero-noise background recovery: never flash red/yellow warnings over cached messages.
+                    // Keep `pendingRestoreSessionID = id` so sending still confirms attachment to `id`.
                     syncState = .idle
                     silentRetryPending = true
                     silentRetrySessionID = id
@@ -8285,13 +9104,32 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         if phase == .background && live {
             gateway.close()
-            needsSync = gateway.selected != nil
+            needsSync = activeSessionID != nil
         }
         if pendingSync && phase == .active && !syncState.isSyncing {
             pendingSync = false
             let next = pendingChoice
             pendingChoice = nil
             restore(next)
+        } else if pendingTrashReload && phase == .active && !gatewayBusy {
+            pendingTrashReload = false
+            loadTrash()
+        }
+    }
+
+    private func finishSyncAfterRestore() {
+        if phase == .background && live && !isSending {
+            gateway.close()
+            needsSync = activeSessionID != nil
+        }
+        if !isSending && pendingSync && phase == .active && !syncState.isSyncing {
+            pendingSync = false
+            let next = pendingChoice
+            pendingChoice = nil
+            restore(next)
+        } else if pendingTrashReload && phase == .active && !gatewayBusy {
+            pendingTrashReload = false
+            loadTrash()
         }
     }
 
@@ -8312,6 +9150,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         historyLoading = true
         historyIsSilent = silent
         if !silent { historyError = "" }
+        // Capture predecessor BEFORE creating the new task to prevent cancelled-before-start self-await deadlock.
+        let predecessor = cleanupHistoryTask
 
         historyTask = Task {
             defer {
@@ -8324,10 +9164,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         let next = pendingChoice
                         pendingChoice = nil
                         restore(next)
+                    } else if pendingTrashReload && phase == .active && !gatewayBusy {
+                        pendingTrashReload = false
+                        loadTrash()
                     }
                 }
             }
-            await waitForCancelledHistoryCleanup()
+            guard !Task.isCancelled && gen == historyTaskGeneration else { return }
+            await awaitCleanupPredecessor(predecessor)
             guard !Task.isCancelled && gen == historyTaskGeneration else { return }
             do {
                 let rows = try await gateway.list(archived: false)
@@ -8353,7 +9197,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 history = rows
                 historyError = ""
                 snapshotCache.saveConversations(rows)
-                if let sid = gateway.selected,
+                snapshotCache.prefetchLines(for: rows.prefix(6).map(\.id))
+                if let sid = activeSessionID,
                    let match = rows.first(where: { $0.id == sid }) {
                     currentTitle = channels.displayName(for: match)
                     currentSessionDate = match.date
@@ -8371,7 +9216,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func loadTrash() {
         guard !isPreviewMode else { return }
-        guard !gatewayBusy else { return }
+        guard !trashLoading else { return }
+        if gatewayBusy {
+            // Queue instead of silently dropping when colliding with history prewarm or pull-to-refresh.
+            pendingTrashReload = true
+            return
+        }
+        pendingTrashReload = false
         trashLoading = true
         trashError = ""
 
@@ -8383,10 +9234,18 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     let next = pendingChoice
                     pendingChoice = nil
                     restore(next)
+                } else if pendingTrashReload && phase == .active && !gatewayBusy {
+                    pendingTrashReload = false
+                    loadTrash()
                 }
             }
             do {
-                trashHistory = try await gateway.list(archived: true)
+                let archivedRows = try await gateway.list(archived: true)
+                trashHistory = archivedRows
+                if let primary = channels.primaryProfile(),
+                   archivedRows.contains(where: { $0.id == primary.id }) {
+                    channels.detachSession(primary.id)
+                }
             } catch {
                 trashError = "暂时无法读取垃圾桶，请稍后再试。"
             }
@@ -8401,11 +9260,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 trashHistory.insert(item, at: 0)
                 draftsBySession.removeValue(forKey: "session:\(item.id)")
                 channels.clearUnread(item.id)
+                channels.detachSession(item.id)
                 if previewSessionID == item.id {
                     previewSessionID = nil
                     pendingChannel = nil
+                    isComposingInUnboundPrimaryChannel = (channels.primaryProfile() == nil)
                     lines = []
-                    currentTitle = nil
+                    currentTitle = ChannelStore.primaryChannelName
                     currentSessionDate = nil
                     pendingUserLineID = nil
                     acknowledgedUserLineID = nil
@@ -8437,26 +9298,39 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             defer {
                 historyLoading = false
                 trashLoading = false
+                if pendingTrashReload && phase == .active && !gatewayBusy {
+                    pendingTrashReload = false
+                    loadTrash()
+                }
             }
             do {
                 try await gateway.setArchived(item.id, archived)
                 if archived {
                     draftsBySession.removeValue(forKey: "session:\(item.id)")
                     channels.clearUnread(item.id)
+                    channels.detachSession(item.id)
                 }
                 if isCurrent && archived {
                     poll?.cancel()
                     syncTask?.cancel()
+                    syncTask = nil
+                    syncTaskSessionID = nil
+                    syncGeneration += 1
                     queueDrainTask?.cancel()
                     replySpeaker.stop()
+                    pendingRestoreSessionID = nil
                     switchingToSessionID = nil
+                    if live && gateway.selected != nil {
+                        try? gateway.newChat()
+                    }
                     pendingChannel = nil
+                    isComposingInUnboundPrimaryChannel = (channels.primaryProfile() == nil)
                     pendingSync = false
                     needsSync = false
                     silentRetryPending = false
                     silentRetrySessionID = nil
                     lines = []
-                    currentTitle = nil
+                    currentTitle = ChannelStore.primaryChannelName
                     currentSessionDate = nil
                     confirmedEmpty = false
                     syncState = .idle
@@ -8469,6 +9343,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     expandedLineageLineIDs.removeAll()
                     expandedContextLineIDs.removeAll()
                     newReplyDividerBeforeLineID = nil
+                    cachedFollowUpLineID = nil
+                    cachedFollowUpChips = []
                     restoreDraft(for: "home:new")
                     resetScrollIndicators()
                 }
@@ -8479,6 +9355,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     if history.contains(where: { $0.id == item.id }) {
                         historyError = "列表尚未同步，请下拉刷新核对。"
                     } else {
+                        if !trashHistory.contains(where: { $0.id == item.id }) {
+                            trashHistory.insert(item, at: 0)
+                        }
                         showToast("已移入垃圾桶", icon: "archivebox", iconColor: .jade, duration: 4.5, actionTitle: "撤销") {
                             archiveConversation(item, false)
                         }
@@ -8522,20 +9401,25 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 queuedPrompts.removeAll()
                 lines = []
                 lineTimestamps.removeAll()
-                currentTitle = nil
+                currentTitle = ChannelStore.primaryChannelName
                 currentSessionDate = nil
+                pendingRestoreSessionID = nil
                 switchingToSessionID = nil
+                syncTaskSessionID = nil
                 pendingChannel = nil
+                pendingTrashReload = false
                 confirmedEmpty = false
                 draft = ""
                 draftsBySession.removeAll()
                 live = true
+                cloudSync.configureNamespace(resolvedCloudSyncNamespace(authenticated: true))
                 settings = false
                 showHistory = false
-                drawerDragOffset = 0
-                drawerDragAnchorX = 0
-                isDraggingDrawer = false
-                drawerDragRejected = false
+                drawerMotion.reset()
+                timestampReveal.reset()
+                rowFrameRegistry.clear()
+                cachedFollowUpLineID = nil
+                cachedFollowUpChips = []
                 needsSync = false
                 silentRetryPending = false
                 silentRetrySessionID = nil
@@ -8563,10 +9447,22 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 if isVoiceActive { voiceEngine.cancel() }
                 resetScrollIndicators()
                 Haptics.success()
-                if let targetID = resolveColdLaunchSessionID(cachedHistory: []) {
-                    restore(targetID)
-                } else {
-                    loadHistory(silent: true)
+                isComposingInUnboundPrimaryChannel = (channels.primaryProfile() == nil)
+                Task {
+                    await performCloudSyncPullAndReconcile()
+                    guard live,
+                          activeSessionID == nil,
+                          pendingChannel == nil,
+                          !isSending,
+                          !syncState.isSyncing else { return }
+                    if let targetID = resolveColdLaunchSessionID(cachedHistory: history) {
+                        isComposingInUnboundPrimaryChannel = false
+                        pendingRestoreSessionID = targetID
+                        restore(targetID)
+                    } else {
+                        isComposingInUnboundPrimaryChannel = (channels.primaryProfile() == nil)
+                        loadHistory(silent: true)
+                    }
                 }
             } catch GateError.mtlsNotConfigured {
                 authStatus = MTLSConfigStore.load().requireClientCertificate
@@ -8585,6 +9481,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             syncGeneration += 1
             poll?.cancel()
             syncTask?.cancel()
+            syncTask = nil
+            syncTaskSessionID = nil
             queueDrainTask?.cancel()
             replySpeaker.stop()
             historyTaskGeneration += 1
@@ -8592,6 +9490,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             historyTask = nil
             historyLoading = false
             historyIsSilent = false
+            pendingTrashReload = false
             oldHistory?.cancel()
             cleanupHistoryTask = oldHistory
             history = []
@@ -8600,6 +9499,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             lastSeenSessionCount.removeAll()
             channels.clearAllUnread()
             snapshotCache.purgeAll()
+            cloudSync.reset()
             needsSync = false
             pendingSync = false
             silentRetryPending = false
@@ -8611,8 +9511,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             lineTimestamps.removeAll()
             currentTitle = nil
             currentSessionDate = nil
+            pendingRestoreSessionID = nil
             switchingToSessionID = nil
             pendingChannel = nil
+            isComposingInUnboundPrimaryChannel = false
             confirmedEmpty = false
             draft = ""
             draftsBySession.removeAll()
@@ -8626,6 +9528,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             expandedContextLineIDs.removeAll()
             newReplyDividerBeforeLineID = nil
             pendingNewReplyDividerForSessionID = nil
+            cachedFollowUpLineID = nil
+            cachedFollowUpChips = []
+            rowFrameRegistry.clear()
             attachLocalSchedule = false
             attachPersonalMemory = false
             capabilitiesSheet = nil
@@ -8643,16 +9548,64 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             selectedTab = .chat
             dockCollapsedByScroll = false
             showHistory = false
-            drawerDragOffset = 0
-            drawerDragAnchorX = 0
-            isDraggingDrawer = false
-            drawerDragRejected = false
+            drawerMotion.reset()
+            timestampReveal.reset()
             resetScrollIndicators()
             settings = false
             showToast("已清除本机登录与缓存")
         } else {
             authStatus = "无法移除本机凭据。"
         }
+    }
+}
+
+// MARK: - Isolated On-Device Voice Leaf Views (Zero Home.body Invalidation During Capture)
+
+private struct VoiceLiveWaveformLeaf: View {
+    @ObservedObject var engine: VoiceCaptureEngine
+    let palette: UltronPalette
+
+    var body: some View {
+        VoiceWaveformBarsView(
+            level: engine.audioLevel,
+            active: engine.isListening,
+            palette: palette
+        )
+    }
+}
+
+private struct VoiceLiveElapsedLeaf: View {
+    @ObservedObject var engine: VoiceCaptureEngine
+    let palette: UltronPalette
+
+    var body: some View {
+        Text(engine.formattedElapsed)
+            .font(.caption.weight(.semibold).monospacedDigit())
+            .foregroundStyle(palette.secondaryInk)
+            .contentTransition(.numericText(value: Double(engine.elapsedSeconds)))
+    }
+}
+
+private struct VoiceLiveMeterCapsuleLeaf: View {
+    @ObservedObject var engine: VoiceCaptureEngine
+    let palette: UltronPalette
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VoiceWaveformBarsView(
+                level: engine.audioLevel,
+                active: engine.isListening,
+                palette: palette
+            )
+
+            Text(engine.formattedElapsed)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(palette.secondaryInk)
+                .contentTransition(.numericText(value: Double(engine.elapsedSeconds)))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6.5)
+        .background(palette.surfaceSoft.opacity(palette.isDark ? 0.55 : 0.75), in: Capsule())
     }
 }
 
@@ -8832,15 +9785,137 @@ private struct ScrollBottomTracker: ViewModifier {
     }
 }
 
+// MARK: - Bottom Size-Change Scroll Anchor (iOS 18+ / macOS 15+)
+
+private struct BottomSizeChangeScrollAnchorModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content.defaultScrollAnchor(.bottom, for: .sizeChanges)
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Isolated Drawer Motion Leaf Views (Zero Home.body Invalidation + Zero Steady-State Offscreen Mask/Shadow)
+
+private struct DrawerSidebarContainerView<HeaderGesture: Gesture, Content: View>: View {
+    let drawerMotion: DrawerMotionModel
+    let showHistory: Bool
+    let live: Bool
+    let drawerWidth: CGFloat
+    let reduceMotion: Bool
+    let headerCloseGesture: HeaderGesture
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let rawOffset = (showHistory ? drawerWidth : 0) + drawerMotion.dragOffset
+        let drawerOffset = min(drawerWidth, max(0, rawOffset))
+        let progress = drawerWidth > 0 ? drawerOffset / drawerWidth : 0
+        let drawerActive = showHistory || progress > 0.002
+
+        if live && drawerActive {
+            content()
+                .frame(width: drawerWidth)
+                .offset(x: reduceMotion ? 0 : (-drawerWidth * 0.24 * (1 - progress)))
+                .opacity(0.35 + 0.65 * progress)
+                .allowsHitTesting(showHistory && !drawerMotion.isDragging)
+                .accessibilityHidden(!showHistory)
+                .simultaneousGesture(headerCloseGesture)
+        }
+    }
+}
+
+private struct DrawerDimScrimOverlayView<CloseGesture: Gesture>: View {
+    let drawerMotion: DrawerMotionModel
+    let showHistory: Bool
+    let drawerWidth: CGFloat
+    let palette: UltronPalette
+    let onTap: () -> Void
+    let legacyCloseGesture: CloseGesture
+
+    var body: some View {
+        let rawOffset = (showHistory ? drawerWidth : 0) + drawerMotion.dragOffset
+        let drawerOffset = min(drawerWidth, max(0, rawOffset))
+        let progress = drawerWidth > 0 ? drawerOffset / drawerWidth : 0
+
+        Color.black
+            .opacity((palette.isDark ? 0.28 : 0.10) * progress)
+            .ignoresSafeArea()
+            .contentShape(Rectangle())
+            .allowsHitTesting(showHistory)
+            .accessibilityHidden(!showHistory)
+            .onTapGesture(perform: onTap)
+            .modifier(LegacyCloseDrawerScrimModifier(closeGesture: legacyCloseGesture))
+    }
+}
+
+private struct DrawerMainStageTransformModifier: ViewModifier {
+    let drawerMotion: DrawerMotionModel
+    let showHistory: Bool
+    let drawerWidth: CGFloat
+    let palette: UltronPalette
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        let rawOffset = (showHistory ? drawerWidth : 0) + drawerMotion.dragOffset
+        let drawerOffset = min(drawerWidth, max(0, rawOffset))
+        let progress = drawerWidth > 0 ? drawerOffset / drawerWidth : 0
+        let isTransformed = progress > 0.001
+        let stageRadius: CGFloat = (reduceMotion || !isTransformed) ? 0 : (28 * progress)
+        let shadowColor: Color = isTransformed
+            ? (palette.isDark
+                ? Color.black.opacity(0.45 * progress)
+                : Color(red: 0.18, green: 0.13, blue: 0.10).opacity(0.14 * progress))
+            : .clear
+
+        // Single structural branch preserves `mainStage` identity across drawer open/close
+        // while avoiding offscreen `.mask` and keeping shadow radius 0 in steady state (`progress == 0`).
+        content
+            .background {
+                if isTransformed {
+                    RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
+                        .fill(palette.paper)
+                        .ignoresSafeArea()
+                } else {
+                    palette.paper.ignoresSafeArea()
+                }
+            }
+            .overlay {
+                if isTransformed {
+                    RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
+                        .stroke(palette.hairline.opacity(0.75 * progress), lineWidth: 0.7)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+            }
+            .shadow(
+                color: shadowColor,
+                radius: isTransformed ? (22 * progress) : 0,
+                x: isTransformed ? -4 : 0,
+                y: 0
+            )
+            .offset(x: drawerOffset)
+            .animation(
+                drawerMotion.isDragging
+                    ? nil
+                    : UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion),
+                value: showHistory
+            )
+    }
+}
+
 // MARK: - Full-Screen Swipe Drawer Gesture (iOS 18+ Native UIPan + iOS 17/macOS Fallback)
 
 private struct DrawerStagePanModifier<LegacyGesture: Gesture>: ViewModifier {
     let canOpen: Bool
     let isOpen: Bool
     let restrictToLeftEdge: Bool
+    let timestampReveal: TimestampRevealModel
     let onBegan: () -> Void
     let onChanged: (CGFloat) -> Void
     let onEnded: (_ translationX: CGFloat, _ velocityX: CGFloat) -> Void
+    let onCancelled: () -> Void
     let legacyOpenGesture: LegacyGesture
 
     func body(content: Content) -> some View {
@@ -8852,9 +9927,11 @@ private struct DrawerStagePanModifier<LegacyGesture: Gesture>: ViewModifier {
                         canOpen: canOpen,
                         isOpen: isOpen,
                         restrictToLeftEdge: restrictToLeftEdge,
+                        timestampReveal: timestampReveal,
                         onBegan: onBegan,
                         onChanged: onChanged,
-                        onEnded: onEnded
+                        onEnded: onEnded,
+                        onCancelled: onCancelled
                     )
                 )
         } else {
@@ -8889,9 +9966,11 @@ private struct FullScreenDrawerPanGesture: UIGestureRecognizerRepresentable {
     var canOpen: Bool
     var isOpen: Bool
     var restrictToLeftEdge: Bool
+    var timestampReveal: TimestampRevealModel
     var onBegan: () -> Void
     var onChanged: (CGFloat) -> Void
     var onEnded: (_ translationX: CGFloat, _ velocityX: CGFloat) -> Void
+    var onCancelled: () -> Void
 
     func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
         Coordinator()
@@ -8908,6 +9987,7 @@ private struct FullScreenDrawerPanGesture: UIGestureRecognizerRepresentable {
         context.coordinator.canOpen = canOpen
         context.coordinator.isOpen = isOpen
         context.coordinator.restrictToLeftEdge = restrictToLeftEdge
+        context.coordinator.timestampReveal = timestampReveal
     }
 
     func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
@@ -8919,9 +9999,11 @@ private struct FullScreenDrawerPanGesture: UIGestureRecognizerRepresentable {
             onChanged(translationX)
         case .changed:
             onChanged(translationX)
-        case .ended, .cancelled, .failed:
+        case .ended:
             let velocityX = recognizer.velocity(in: referenceView).x
             onEnded(translationX, velocityX)
+        case .cancelled, .failed:
+            onCancelled()
         default:
             break
         }
@@ -8932,10 +10014,15 @@ private struct FullScreenDrawerPanGesture: UIGestureRecognizerRepresentable {
         var canOpen = false
         var isOpen = false
         var restrictToLeftEdge = false
+        weak var timestampReveal: TimestampRevealModel?
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let view = pan.view else { return false }
+
+            if timestampReveal?.isDragging == true {
+                return false
+            }
 
             let referenceView = view.window ?? view.superview ?? view
             let velocity = pan.velocity(in: referenceView)
@@ -8986,255 +10073,135 @@ private struct FullScreenDrawerPanGesture: UIGestureRecognizerRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            guard let scrollView = otherGestureRecognizer.view as? UIScrollView else { return false }
-            let isHorizontallyScrollable = scrollView.contentSize.width > scrollView.bounds.width + 2
-            return !isHorizontallyScrollable
+            guard let sv = otherGestureRecognizer.view as? UIScrollView,
+                  !(sv is UITextView),
+                  otherGestureRecognizer === sv.panGestureRecognizer else {
+                return false
+            }
+            return sv.contentSize.width <= sv.bounds.width + 2
         }
     }
 }
 #endif
 
-// MARK: - Left-Drag Timestamp Reveal Gesture (Strict Horizontal Lock > 1.6x, Zero Scroll Interference)
+// MARK: - Unified List-Level Conversation Horizontal Pan (Left: Timestamp Reveal, Right: Hit-Tested Quote Reply)
 
-private struct TimestampRevealPanModifier: ViewModifier {
-    let enabled: Bool
-    let onChanged: (CGFloat) -> Void
-    let onEnded: () -> Void
-
-    @State private var isLocked = false
-    @State private var isRejected = false
-
-    func body(content: Content) -> some View {
-        #if os(iOS)
-        if #available(iOS 18.0, *) {
-            content
-                .gesture(
-                    TimestampRevealPanGesture(
-                        enabled: enabled,
-                        onChanged: onChanged,
-                        onEnded: onEnded
-                    )
-                )
-        } else {
-            content.simultaneousGesture(fallbackGesture)
-        }
-        #else
-        content.simultaneousGesture(fallbackGesture)
-        #endif
-    }
-
-    private var fallbackGesture: some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .local)
-            .onChanged { value in
-                guard enabled else { return }
-                let dx = value.translation.width
-                let dy = value.translation.height
-                if !isLocked {
-                    if isRejected { return }
-                    if dx > 4 || (abs(dy) > 8 && abs(dx) <= abs(dy) * 1.6) {
-                        isRejected = true
-                        return
-                    }
-                    guard dx < -12 && abs(dx) > abs(dy) * 1.6 else { return }
-                    isLocked = true
-                }
-                let raw = max(0, -dx - 10) * 0.72
-                let damped = min(56, raw)
-                onChanged(damped)
-            }
-            .onEnded { _ in
-                let wasLocked = isLocked
-                isLocked = false
-                isRejected = false
-                if wasLocked {
-                    onEnded()
-                }
-            }
-    }
-}
-
-#if os(iOS)
-@available(iOS 18.0, *)
-private struct TimestampRevealPanGesture: UIGestureRecognizerRepresentable {
-    var enabled: Bool
-    var onChanged: (CGFloat) -> Void
-    var onEnded: () -> Void
-
-    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
-        let pan = UIPanGestureRecognizer()
-        pan.maximumNumberOfTouches = 1
-        pan.delegate = context.coordinator
-        return pan
-    }
-
-    func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
-        context.coordinator.enabled = enabled
-    }
-
-    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
-        let referenceView = recognizer.view?.window ?? recognizer.view?.superview ?? recognizer.view
-        let dx = recognizer.translation(in: referenceView).x
-        switch recognizer.state {
-        case .began, .changed:
-            let raw = max(0, -dx) * 0.75
-            let clamped = raw <= 52 ? raw : 52 + (raw - 52) * 0.18
-            onChanged(min(58, clamped))
-        case .ended, .cancelled, .failed:
-            onEnded()
-        default:
-            break
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var enabled = false
-
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard enabled,
-                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
-                  let view = pan.view else { return false }
-
-            let referenceView = view.window ?? view.superview ?? view
-            let velocity = pan.velocity(in: referenceView)
-            let translation = pan.translation(in: referenceView)
-            let vx = velocity.x
-            let vy = velocity.y
-            let dx = translation.x
-            let dy = translation.y
-
-            let velocityDominant = vx < -22 && abs(vx) > abs(vy) * 1.6
-            let translationDominant = dx < -10 && abs(dx) > abs(dy) * 1.6
-            guard velocityDominant || translationDominant else { return false }
-
-            // Yield to horizontally scrollable code blocks / tables when they can still scroll right.
-            let loc = pan.location(in: view)
-            if let hit = view.hitTest(loc, with: nil) {
-                var cursor: UIView? = hit
-                while let current = cursor {
-                    if let scrollView = current as? UIScrollView,
-                       scrollView.isScrollEnabled,
-                       scrollView.contentSize.width > scrollView.bounds.width + 2 {
-                        let maxOffsetX = scrollView.contentSize.width - scrollView.bounds.width + scrollView.adjustedContentInset.right
-                        if scrollView.contentOffset.x < maxOffsetX - 2 {
-                            return false
-                        }
-                    }
-                    cursor = current.superview
-                }
-            }
-            return true
-        }
-
-        func gestureRecognizer(
-            _ gestureRecognizer: UIGestureRecognizer,
-            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
-        ) -> Bool {
-            guard let scrollView = otherGestureRecognizer.view as? UIScrollView else { return false }
-            let isHorizontallyScrollable = scrollView.contentSize.width > scrollView.bounds.width + 2
-            return !isHorizontallyScrollable
-        }
-    }
-}
-#endif
-
-// MARK: - Per-Row Right-Swipe Focused Quote Reply (Arbitrated with Left-Edge 36pt Drawer)
-
-private struct SwipeableMessageRow<Content: View>: View {
-    let enabled: Bool
-    let palette: UltronPalette
-    let onQuote: () -> Void
-    @ViewBuilder let content: () -> Content
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dragOffset: CGFloat = 0
-    @State private var didCrossThreshold = false
-    @State private var isLocked = false
-    @State private var isRejected = false
-
-    private let triggerThreshold: CGFloat = 46
+private struct RowFrameObserver: View {
+    let lineID: UUID
+    let registry: MessageRowFrameRegistry
 
     var body: some View {
-        let progress = min(1.0, max(0.0, dragOffset / triggerThreshold))
+        if #available(iOS 18.0, macOS 15.0, *) {
+            Color.clear
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { rect in
+                    registry.setFrame(rect, for: lineID)
+                }
+                .onDisappear {
+                    registry.removeFrame(for: lineID)
+                }
+        } else {
+            GeometryReader { geo in
+                let rect = geo.frame(in: .global)
+                Color.clear
+                    .onAppear { registry.setFrame(rect, for: lineID) }
+                    .onChange(of: rect) { _, next in registry.setFrame(next, for: lineID) }
+                    .onDisappear { registry.removeFrame(for: lineID) }
+            }
+        }
+    }
+}
+
+private struct TimestampAndQuoteRowLeaf<Content: View>: View {
+    let lineID: UUID
+    let timestampText: String
+    let reveal: TimestampRevealModel
+    let palette: UltronPalette
+    let content: Content
+
+    private var quoteTriggerThreshold: CGFloat { 46 }
+
+    var body: some View {
+        let tsOffset = reveal.offset
+        let isQuoteTarget = (reveal.quoteLineID == lineID)
+        let quoteOffset = isQuoteTarget ? reveal.quoteOffset : 0
+        let quoteProgress = min(1.0, max(0.0, quoteOffset / quoteTriggerThreshold))
+        let crossed = isQuoteTarget && reveal.quoteDidCrossThreshold
+        let revealProgress = min(1.0, max(0.0, tsOffset / 28.0))
 
         ZStack(alignment: .leading) {
-            if dragOffset > 2 {
-                Image(systemName: "arrowshape.turn.up.left.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(didCrossThreshold ? Color.vermilion : palette.secondaryInk)
-                    .frame(width: 30, height: 30)
-                    .background(
-                        didCrossThreshold ? palette.vermilionWash : palette.surfaceSoft,
-                        in: Circle()
-                    )
-                    .overlay(
-                        Circle()
-                            .stroke(
-                                didCrossThreshold ? Color.vermilion.opacity(0.35) : palette.hairline,
-                                lineWidth: 0.7
-                            )
-                    )
-                    .scaleEffect(0.65 + 0.35 * progress)
-                    .opacity(Double(progress))
-                    .offset(x: min(10, dragOffset * 0.22))
+            // Pre-mounted quote reply indicator (zero tree insertion/removal during swipe)
+            Image(systemName: "arrowshape.turn.up.left.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(crossed ? Color.vermilion : palette.secondaryInk)
+                .frame(width: 30, height: 30)
+                .background(
+                    crossed ? palette.vermilionWash : palette.surfaceSoft,
+                    in: Circle()
+                )
+                .overlay(
+                    Circle()
+                        .stroke(
+                            crossed ? Color.vermilion.opacity(0.35) : palette.hairline,
+                            lineWidth: 0.7
+                        )
+                )
+                .scaleEffect(0.65 + 0.35 * quoteProgress)
+                .opacity(quoteOffset > 2 ? Double(quoteProgress) : 0)
+                .offset(x: min(10, quoteOffset * 0.22))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
+            ZStack(alignment: .trailing) {
+                content
+                    .offset(x: quoteOffset - tsOffset)
+
+                // Pre-mounted timestamp label (changes only offset & opacity; zero tree churn)
+                Text(verbatim: timestampText)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(palette.tertiaryInk)
+                    .frame(width: 44, alignment: .trailing)
+                    .offset(x: 48 - min(48, tsOffset))
+                    .opacity(tsOffset > 1 ? Double(revealProgress) : 0)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
-
-            content()
-                .offset(x: dragOffset)
         }
-        .modifier(RowQuoteSwipeModifier(
-            enabled: enabled,
-            onChanged: { tx in
-                let raw = max(0, tx) * 0.78
-                let damped = raw <= 54 ? raw : 54 + (raw - 54) * 0.22
-                let clamped = min(68, damped)
-                dragOffset = clamped
-                let crossed = clamped >= triggerThreshold
-                if crossed && !didCrossThreshold {
-                    didCrossThreshold = true
-                    Haptics.soft()
-                } else if !crossed && didCrossThreshold {
-                    didCrossThreshold = false
-                }
-            },
-            onEnded: {
-                let shouldTrigger = dragOffset >= triggerThreshold
-                didCrossThreshold = false
-                UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
-                    dragOffset = 0
-                }
-                if shouldTrigger {
-                    onQuote()
-                }
-            },
-            isLocked: $isLocked,
-            isRejected: $isRejected
-        ))
     }
 }
 
-private struct RowQuoteSwipeModifier: ViewModifier {
+private struct ConversationHorizontalPanModifier: ViewModifier {
     let enabled: Bool
-    let onChanged: (CGFloat) -> Void
-    let onEnded: () -> Void
-    @Binding var isLocked: Bool
-    @Binding var isRejected: Bool
+    let reveal: TimestampRevealModel
+    let drawerMotion: DrawerMotionModel
+    let frameRegistry: MessageRowFrameRegistry
+    let reduceMotion: Bool
+    let onQuoteLineID: (UUID) -> Void
+
+    @State private var fallbackMode: FallbackHorizontalMode = .none
+    @State private var fallbackRejected = false
+
+    private enum FallbackHorizontalMode {
+        case none
+        case timestampReveal
+        case quote(UUID)
+    }
+
+    private static let quoteTriggerThreshold: CGFloat = 46
 
     func body(content: Content) -> some View {
         #if os(iOS)
         if #available(iOS 18.0, *) {
             content
                 .gesture(
-                    RowQuoteSwipePanGesture(
+                    ConversationHorizontalPanGesture(
                         enabled: enabled,
-                        onChanged: onChanged,
-                        onEnded: onEnded
+                        reveal: reveal,
+                        drawerMotion: drawerMotion,
+                        frameRegistry: frameRegistry,
+                        reduceMotion: reduceMotion,
+                        onQuoteLineID: onQuoteLineID
                     )
                 )
         } else {
@@ -9246,32 +10213,71 @@ private struct RowQuoteSwipeModifier: ViewModifier {
     }
 
     private var fallbackGesture: some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .named("ultron-root"))
+        DragGesture(minimumDistance: 14, coordinateSpace: .global)
             .onChanged { value in
-                guard enabled else { return }
+                guard enabled && !drawerMotion.isDragging else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
-                if !isLocked {
-                    if isRejected { return }
-                    guard value.startLocation.x > 36 else {
-                        isRejected = true
+
+                if case .none = fallbackMode {
+                    if fallbackRejected { return }
+                    if abs(dy) > 8 && abs(dx) <= abs(dy) * 1.6 {
+                        fallbackRejected = true
                         return
                     }
-                    if dx < -4 || (abs(dy) > 8 && abs(dx) <= abs(dy) * 1.6) {
-                        isRejected = true
+                    if dx < -12 && abs(dx) > abs(dy) * 1.6 {
+                        fallbackMode = .timestampReveal
+                        reveal.isDragging = true
+                    } else if dx > 12 && abs(dx) > abs(dy) * 1.6 {
+                        guard value.startLocation.x > 36,
+                              let hitID = frameRegistry.hitTestLineID(atGlobalPoint: value.startLocation) else {
+                            fallbackRejected = true
+                            return
+                        }
+                        fallbackMode = .quote(hitID)
+                        reveal.isDragging = true
+                        reveal.quoteLineID = hitID
+                    } else {
                         return
                     }
-                    guard dx > 12 && abs(dx) > abs(dy) * 1.6 else { return }
-                    isLocked = true
                 }
-                onChanged(max(0, dx - 10))
+
+                switch fallbackMode {
+                case .none:
+                    break
+                case .timestampReveal:
+                    let raw = max(0, -dx - 10) * 0.72
+                    reveal.offset = min(56, raw)
+                case .quote(let lineID):
+                    let raw = max(0, dx - 10) * 0.78
+                    let damped = raw <= 54 ? raw : 54 + (raw - 54) * 0.22
+                    let clamped = min(68, damped)
+                    reveal.quoteLineID = lineID
+                    reveal.quoteOffset = clamped
+                    let crossed = clamped >= Self.quoteTriggerThreshold
+                    if crossed && !reveal.quoteDidCrossThreshold {
+                        reveal.quoteDidCrossThreshold = true
+                        Haptics.soft()
+                    } else if !crossed && reveal.quoteDidCrossThreshold {
+                        reveal.quoteDidCrossThreshold = false
+                    }
+                }
             }
             .onEnded { _ in
-                let wasLocked = isLocked
-                isLocked = false
-                isRejected = false
-                if wasLocked {
-                    onEnded()
+                let mode = fallbackMode
+                fallbackMode = .none
+                fallbackRejected = false
+                switch mode {
+                case .none:
+                    break
+                case .timestampReveal:
+                    reveal.reset(animated: true, reduceMotion: reduceMotion)
+                case .quote(let lineID):
+                    let shouldTrigger = reveal.quoteOffset >= Self.quoteTriggerThreshold
+                    reveal.reset(animated: true, reduceMotion: reduceMotion)
+                    if shouldTrigger {
+                        onQuoteLineID(lineID)
+                    }
                 }
             }
     }
@@ -9279,10 +10285,15 @@ private struct RowQuoteSwipeModifier: ViewModifier {
 
 #if os(iOS)
 @available(iOS 18.0, *)
-private struct RowQuoteSwipePanGesture: UIGestureRecognizerRepresentable {
+private struct ConversationHorizontalPanGesture: UIGestureRecognizerRepresentable {
     var enabled: Bool
-    var onChanged: (CGFloat) -> Void
-    var onEnded: () -> Void
+    var reveal: TimestampRevealModel
+    var drawerMotion: DrawerMotionModel
+    var frameRegistry: MessageRowFrameRegistry
+    var reduceMotion: Bool
+    var onQuoteLineID: (UUID) -> Void
+
+    private static let quoteTriggerThreshold: CGFloat = 46
 
     func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
         Coordinator()
@@ -9297,16 +10308,65 @@ private struct RowQuoteSwipePanGesture: UIGestureRecognizerRepresentable {
 
     func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
         context.coordinator.enabled = enabled
+        context.coordinator.drawerMotion = drawerMotion
+        context.coordinator.frameRegistry = frameRegistry
     }
 
     func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
         let referenceView = recognizer.view?.window ?? recognizer.view?.superview ?? recognizer.view
         let dx = recognizer.translation(in: referenceView).x
+        let mode = context.coordinator.activeMode
+
         switch recognizer.state {
         case .began, .changed:
-            onChanged(max(0, dx))
-        case .ended, .cancelled, .failed:
-            onEnded()
+            switch mode {
+            case .none:
+                break
+            case .timestampReveal:
+                if !reveal.isDragging {
+                    reveal.isDragging = true
+                }
+                let raw = max(0, -dx) * 0.75
+                let clamped = raw <= 52 ? raw : 52 + (raw - 52) * 0.18
+                reveal.offset = min(58, clamped)
+            case .quote(let lineID):
+                if !reveal.isDragging {
+                    reveal.isDragging = true
+                }
+                let raw = max(0, dx) * 0.78
+                let damped = raw <= 54 ? raw : 54 + (raw - 54) * 0.22
+                let clamped = min(68, damped)
+                reveal.quoteLineID = lineID
+                reveal.quoteOffset = clamped
+                let crossed = clamped >= Self.quoteTriggerThreshold
+                if crossed && !reveal.quoteDidCrossThreshold {
+                    reveal.quoteDidCrossThreshold = true
+                    Haptics.soft()
+                } else if !crossed && reveal.quoteDidCrossThreshold {
+                    reveal.quoteDidCrossThreshold = false
+                }
+            }
+
+        case .ended:
+            context.coordinator.activeMode = .none
+            switch mode {
+            case .none:
+                reveal.reset(animated: true, reduceMotion: reduceMotion)
+            case .timestampReveal:
+                reveal.reset(animated: true, reduceMotion: reduceMotion)
+            case .quote(let lineID):
+                let shouldTrigger = reveal.quoteOffset >= Self.quoteTriggerThreshold
+                reveal.reset(animated: true, reduceMotion: reduceMotion)
+                if shouldTrigger {
+                    onQuoteLineID(lineID)
+                }
+            }
+
+        case .cancelled, .failed:
+            // Strict cancellation hygiene: cleanly reset offset without ever firing quote or focus.
+            context.coordinator.activeMode = .none
+            reveal.reset(animated: true, reduceMotion: reduceMotion)
+
         default:
             break
         }
@@ -9314,18 +10374,25 @@ private struct RowQuoteSwipePanGesture: UIGestureRecognizerRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        enum PanMode {
+            case none
+            case timestampReveal
+            case quote(UUID)
+        }
+
         var enabled = false
+        weak var drawerMotion: DrawerMotionModel?
+        weak var frameRegistry: MessageRowFrameRegistry?
+        var activeMode: PanMode = .none
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            activeMode = .none
             guard enabled,
+                  drawerMotion?.isDragging != true,
                   let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let view = pan.view else { return false }
 
             let referenceView = view.window ?? view.superview ?? view
-            let rootLoc = pan.location(in: referenceView)
-            // Keep leading 36pt edge strictly reserved for the channel drawer.
-            guard rootLoc.x > 36 else { return false }
-
             let velocity = pan.velocity(in: referenceView)
             let translation = pan.translation(in: referenceView)
             let vx = velocity.x
@@ -9333,12 +10400,34 @@ private struct RowQuoteSwipePanGesture: UIGestureRecognizerRepresentable {
             let dx = translation.x
             let dy = translation.y
 
-            let velocityDominant = vx > 22 && abs(vx) > abs(vy) * 1.6
-            let translationDominant = dx > 10 && abs(dx) > abs(dy) * 1.6
-            guard velocityDominant || translationDominant else { return false }
+            let isLeftSwipe = (vx < -22 && abs(vx) > abs(vy) * 1.6) || (dx < -10 && abs(dx) > abs(dy) * 1.6)
+            let isRightSwipe = (vx > 22 && abs(vx) > abs(vy) * 1.6) || (dx > 10 && abs(dx) > abs(dy) * 1.6)
+            guard isLeftSwipe || isRightSwipe else { return false }
 
-            // Yield to horizontally scrollable code blocks / tables when they are scrolled right.
             let localLoc = pan.location(in: view)
+            if isLeftSwipe {
+                // Yield to horizontally scrollable code blocks / tables when they can still scroll right.
+                if let hit = view.hitTest(localLoc, with: nil) {
+                    var cursor: UIView? = hit
+                    while let current = cursor {
+                        if let scrollView = current as? UIScrollView,
+                           scrollView.isScrollEnabled,
+                           scrollView.contentSize.width > scrollView.bounds.width + 2 {
+                            let maxOffsetX = scrollView.contentSize.width - scrollView.bounds.width + scrollView.adjustedContentInset.right
+                            if scrollView.contentOffset.x < maxOffsetX - 2 {
+                                return false
+                            }
+                        }
+                        cursor = current.superview
+                    }
+                }
+                activeMode = .timestampReveal
+                return true
+            }
+
+            // Right swipe -> hit-test a single message row, keeping leading 36pt edge reserved for the drawer.
+            let windowPoint = pan.location(in: referenceView)
+            guard windowPoint.x > 36 else { return false }
             if let hit = view.hitTest(localLoc, with: nil) {
                 var cursor: UIView? = hit
                 while let current = cursor {
@@ -9353,6 +10442,10 @@ private struct RowQuoteSwipePanGesture: UIGestureRecognizerRepresentable {
                     cursor = current.superview
                 }
             }
+            guard let targetLineID = frameRegistry?.hitTestLineID(atGlobalPoint: windowPoint) else {
+                return false
+            }
+            activeMode = .quote(targetLineID)
             return true
         }
 
@@ -9360,9 +10453,12 @@ private struct RowQuoteSwipePanGesture: UIGestureRecognizerRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            guard let scrollView = otherGestureRecognizer.view as? UIScrollView else { return false }
-            let isHorizontallyScrollable = scrollView.contentSize.width > scrollView.bounds.width + 2
-            return !isHorizontallyScrollable
+            guard let sv = otherGestureRecognizer.view as? UIScrollView,
+                  !(sv is UITextView),
+                  otherGestureRecognizer === sv.panGestureRecognizer else {
+                return false
+            }
+            return sv.contentSize.width <= sv.bounds.width + 2
         }
     }
 }
@@ -9433,15 +10529,19 @@ private final class ReplySpeechSpeaker: NSObject, ObservableObject {
         }
     }
 
+    private static let speechCodeFenceRegex = try? NSRegularExpression(pattern: "```[\\s\\S]*?```")
+    private static let speechMarkdownLinkRegex = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]\\([^)]+\\)")
+
     private static func cleanForSpeech(_ raw: String) -> String {
-        var text = raw
+        // Bound input length before regex work so huge replies never stall speech setup.
+        var text = String(raw.prefix(4000))
         // Strip fenced code blocks so speech reads natural prose only.
-        if let codeRegex = try? NSRegularExpression(pattern: "```[\\s\\S]*?```") {
+        if let codeRegex = speechCodeFenceRegex {
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             text = codeRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "（代码片段略）")
         }
         // Convert markdown links [label](url) -> label.
-        if let linkRegex = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]\\([^)]+\\)") {
+        if let linkRegex = speechMarkdownLinkRegex {
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             text = linkRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1")
         }
@@ -9534,22 +10634,46 @@ private struct FlowChipLayout: Layout {
     var horizontalSpacing: CGFloat = 8
     var verticalSpacing: CGFloat = 8
 
+    struct Cache {
+        var measuredWidth: CGFloat = -1
+        var sizes: [CGSize] = []
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.measuredWidth = -1
+        cache.sizes.removeAll(keepingCapacity: true)
+    }
+
+    private func resolvedSizes(for subviews: Subviews, maxWidth: CGFloat, cache: inout Cache) -> [CGSize] {
+        let keyWidth = maxWidth.isFinite ? maxWidth : .greatestFiniteMagnitude
+        if cache.sizes.count == subviews.count && abs(cache.measuredWidth - keyWidth) < 0.5 {
+            return cache.sizes
+        }
+        let proposal = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
+        let measured = subviews.map { $0.sizeThatFits(proposal) }
+        cache.measuredWidth = keyWidth
+        cache.sizes = measured
+        return measured
+    }
+
     func sizeThatFits(
         proposal: ProposedViewSize,
         subviews: Subviews,
-        cache: inout ()
+        cache: inout Cache
     ) -> CGSize {
         let maxWidth = proposal.width ?? .infinity
+        let sizes = resolvedSizes(for: subviews, maxWidth: maxWidth, cache: &cache)
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var rowHeight: CGFloat = 0
         var totalWidth: CGFloat = 0
 
-        for subview in subviews {
-            let size = subview.sizeThatFits(
-                ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
-            )
-            if currentX > 0 && currentX + size.width > maxWidth {
+        for size in sizes {
+            if currentX > 0 && currentX + size.width > maxWidth + 0.5 {
                 currentY += rowHeight + verticalSpacing
                 currentX = 0
                 rowHeight = 0
@@ -9568,15 +10692,16 @@ private struct FlowChipLayout: Layout {
         in bounds: CGRect,
         proposal: ProposedViewSize,
         subviews: Subviews,
-        cache: inout ()
+        cache: inout Cache
     ) {
         let maxWidth = bounds.width
+        let sizes = resolvedSizes(for: subviews, maxWidth: maxWidth, cache: &cache)
         var currentX = bounds.minX
         var currentY = bounds.minY
         var rowHeight: CGFloat = 0
 
-        for subview in subviews {
-            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+        for (index, subview) in subviews.enumerated() {
+            let size = sizes[index]
             if currentX > bounds.minX && currentX + size.width > bounds.maxX + 0.5 {
                 currentY += rowHeight + verticalSpacing
                 currentX = bounds.minX
@@ -9646,98 +10771,18 @@ private struct VoiceWarmGlowRing: View {
     }
 }
 
-// MARK: - Warm-Stone AI Bubble Markdown Content (Single Outer ContextMenu Surface)
+// MARK: - Warm-Stone AI Bubble Markdown Content (Cached via MarkdownRenderCache, Equatable, Single Outer ContextMenu)
 
-private enum AssistantProseBlock: Equatable {
-    case heading(Int, String)
-    case quote(String)
-    case bullet(String)
-    case numbered(String, String)
-    case rule
-    case text(String)
-
-    static func split(_ block: String) -> [Self] {
-        let lines = block.components(separatedBy: "\n")
-        var result = [Self]()
-        var buffer = [String]()
-
-        func flushText() {
-            let joined = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !joined.isEmpty { result.append(.text(joined)) }
-            buffer = []
-        }
-
-        var i = 0
-        while i < lines.count {
-            let raw = lines[i]
-            let trimmed = raw.trimmingCharacters(in: .whitespaces)
-
-            if trimmed.isEmpty {
-                flushText()
-                i += 1
-                continue
-            }
-
-            if trimmed.range(of: "^([-*_]\\s*){3,}$", options: .regularExpression) != nil {
-                flushText()
-                result.append(.rule)
-                i += 1
-                continue
-            }
-
-            if let match = trimmed.range(of: "^(#{1,4})\\s+(.+)$", options: .regularExpression) {
-                flushText()
-                let hashes = trimmed.prefix { $0 == "#" }.count
-                let content = String(trimmed[match]).dropFirst(hashes).trimmingCharacters(in: .whitespaces)
-                result.append(.heading(hashes, content))
-                i += 1
-                continue
-            }
-
-            if trimmed.hasPrefix(">") {
-                flushText()
-                var quotes = [String]()
-                while i < lines.count {
-                    let t = lines[i].trimmingCharacters(in: .whitespaces)
-                    guard t.hasPrefix(">") else { break }
-                    var content = String(t.dropFirst())
-                    if content.hasPrefix(" ") { content.removeFirst() }
-                    quotes.append(content)
-                    i += 1
-                }
-                result.append(.quote(quotes.joined(separator: "\n")))
-                continue
-            }
-
-            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
-                flushText()
-                result.append(.bullet(String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)))
-                i += 1
-                continue
-            }
-
-            if let numRange = trimmed.range(of: "^\\d{1,3}\\.\\s+", options: .regularExpression) {
-                flushText()
-                let prefix = String(trimmed[numRange]).trimmingCharacters(in: .whitespaces)
-                let content = String(trimmed[numRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-                result.append(.numbered(prefix, content))
-                i += 1
-                continue
-            }
-
-            buffer.append(raw)
-            i += 1
-        }
-        flushText()
-        return result
-    }
-}
-
-private struct AssistantBubbleContent: View {
+private struct AssistantBubbleContent: View, Equatable {
     let text: String
     let plain: Bool
     let palette: UltronPalette
     var showCopyFeedback: ((String) -> Void)? = nil
+
+    /// Ignore copy-feedback closure so SwiftUI skips unchanged message bubbles via `.equatable()`.
+    static func == (lhs: AssistantBubbleContent, rhs: AssistantBubbleContent) -> Bool {
+        lhs.plain == rhs.plain && lhs.palette == rhs.palette && lhs.text == rhs.text
+    }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -9758,18 +10803,10 @@ private struct AssistantBubbleContent: View {
     }
 
     private func inline(_ raw: String) -> Text {
-        guard var parsed = try? AttributedString(
-            markdown: raw,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) else {
-            return Text(verbatim: raw)
+        if let attributed = MarkdownRenderCache.inlineAttributed(raw) {
+            return Text(attributed)
         }
-        for run in parsed.runs where run.link != nil {
-            if !["https", "http"].contains(run.link?.scheme ?? "") {
-                parsed[run.range].link = nil
-            }
-        }
-        return Text(parsed)
+        return Text(verbatim: raw)
     }
 
     var body: some View {
@@ -9811,7 +10848,7 @@ private struct AssistantBubbleContent: View {
 
     @ViewBuilder
     private func proseView(_ value: String) -> some View {
-        let blocks = AssistantProseBlock.split(value)
+        let blocks = ProseBlock.split(value)
         VStack(alignment: .leading, spacing: 8.5) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
                 switch block {
@@ -9881,34 +10918,63 @@ private struct AssistantBubbleContent: View {
 
     private func tableView(_ rows: [[String]]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 0) {
-                ForEach(rows.indices, id: \.self) { i in
-                    GridRow {
-                        ForEach(rows[i].indices, id: \.self) { j in
-                            inline(rows[i][j])
-                                .font(i == 0 ? .footnote.weight(.semibold) : .subheadline)
-                                .foregroundStyle(i == 0 ? palette.ink : palette.ink.opacity(0.90))
-                                .lineSpacing(3.5)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: 220, alignment: .leading)
-                                .padding(.vertical, i == 0 ? 9 : 8.5)
+            if rows.count > 24 {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(rows.indices, id: \.self) { i in
+                        HStack(alignment: .top, spacing: 10) {
+                            ForEach(rows[i].indices, id: \.self) { j in
+                                inline(rows[i][j])
+                                    .font(i == 0 ? .footnote.weight(.semibold) : .subheadline)
+                                    .foregroundStyle(i == 0 ? palette.ink : palette.ink.opacity(0.90))
+                                    .lineSpacing(3.5)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(width: 148, alignment: .leading)
+                                    .padding(.vertical, i == 0 ? 9 : 8.5)
+                            }
+                        }
+                        if i == 0 {
+                            Rectangle()
+                                .fill(strongHairline)
+                                .frame(height: 0.85)
+                        } else if i < rows.count - 1 {
+                            Rectangle()
+                                .fill(palette.hairline.opacity(0.65))
+                                .frame(height: 0.5)
                         }
                     }
-                    if i == 0 {
-                        Rectangle()
-                            .fill(strongHairline)
-                            .frame(height: 0.85)
-                            .gridCellUnsizedAxes(.horizontal)
-                    } else if i < rows.count - 1 {
-                        Rectangle()
-                            .fill(palette.hairline.opacity(0.65))
-                            .frame(height: 0.5)
-                            .gridCellUnsizedAxes(.horizontal)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 2)
+            } else {
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 0) {
+                    ForEach(rows.indices, id: \.self) { i in
+                        GridRow {
+                            ForEach(rows[i].indices, id: \.self) { j in
+                                inline(rows[i][j])
+                                    .font(i == 0 ? .footnote.weight(.semibold) : .subheadline)
+                                    .foregroundStyle(i == 0 ? palette.ink : palette.ink.opacity(0.90))
+                                    .lineSpacing(3.5)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: 220, alignment: .leading)
+                                    .padding(.vertical, i == 0 ? 9 : 8.5)
+                            }
+                        }
+                        if i == 0 {
+                            Rectangle()
+                                .fill(strongHairline)
+                                .frame(height: 0.85)
+                                .gridCellUnsizedAxes(.horizontal)
+                        } else if i < rows.count - 1 {
+                            Rectangle()
+                                .fill(palette.hairline.opacity(0.65))
+                                .frame(height: 0.5)
+                                .gridCellUnsizedAxes(.horizontal)
+                        }
                     }
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 2)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 2)
         }
         .background {
             ZStack(alignment: .top) {

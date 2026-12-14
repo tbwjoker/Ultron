@@ -5,12 +5,95 @@ import UIKit
 import AppKit
 #endif
 
+// MARK: - Shared Markdown Render Cache (thread-safe, precompiled patterns)
+
+/// Thread-safe memo for Markdown block splitting, prose splitting and inline `AttributedString` construction.
+/// Re-rendering an unchanged message performs zero parsing, zero regex evaluation and zero attributed-string building.
+enum MarkdownRenderCache {
+    final class Box<Value> {
+        let value: Value
+        init(_ value: Value) { self.value = value }
+    }
+
+    fileprivate static let parts: NSCache<NSString, Box<[MarkdownPart]>> = makeCache(countLimit: 512)
+    fileprivate static let prose: NSCache<NSString, Box<[ProseBlock]>> = makeCache(countLimit: 1024)
+    fileprivate static let inline: NSCache<NSString, Box<AttributedString?>> = makeCache(countLimit: 4096)
+
+    private static func makeCache<V>(countLimit: Int) -> NSCache<NSString, Box<V>> {
+        let cache = NSCache<NSString, Box<V>>()
+        cache.countLimit = countLimit
+        cache.totalCostLimit = 8 << 20
+        return cache
+    }
+
+    /// Cached inline Markdown (`inlineOnlyPreservingWhitespace`) with non-HTTP(S) links stripped. `nil` means render verbatim.
+    static func inlineAttributed(_ text: String) -> AttributedString? {
+        let key = text as NSString
+        if let hit = inline.object(forKey: key) {
+            return hit.value
+        }
+        var result: AttributedString?
+        if var parsed = try? AttributedString(
+            markdown: text,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            for run in parsed.runs where run.link != nil {
+                if !["https", "http"].contains(run.link?.scheme ?? "") {
+                    parsed[run.range].link = nil
+                }
+            }
+            result = parsed
+        }
+        inline.setObject(Box(result), forKey: key, cost: text.utf8.count)
+        return result
+    }
+
+    /// Cached `Text` for inline Markdown.
+    static func inlineText(_ text: String) -> Text {
+        if let attributed = inlineAttributed(text) {
+            return Text(attributed)
+        }
+        return Text(verbatim: text)
+    }
+
+    /// Drops every cached parse (memory pressure / tests).
+    static func purge() {
+        parts.removeAllObjects()
+        prose.removeAllObjects()
+        inline.removeAllObjects()
+    }
+
+    // Precompiled patterns (compiled exactly once per process).
+    static let tableSeparatorCell = try! NSRegularExpression(pattern: "^:?-{3,}:?$")
+    static let horizontalRule = try! NSRegularExpression(pattern: "^([-*_]\\s*){3,}$")
+    static let heading = try! NSRegularExpression(pattern: "^(#{1,4})\\s+(.+)$")
+    static let numberedPrefix = try! NSRegularExpression(pattern: "^\\d{1,3}\\.\\s+")
+
+    static func firstMatch(_ regex: NSRegularExpression, in text: String) -> Range<String.Index>? {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: range),
+              let swiftRange = Range(match.range, in: text) else { return nil }
+        return swiftRange
+    }
+}
+
 enum MarkdownPart: Equatable {
     case paragraph(String)
     case code(String, String)
     case table([[String]])
 
+    /// Cached block split (code fences, tables, prose paragraphs).
     static func parse(_ text: String) -> [Self] {
+        let key = text as NSString
+        if let hit = MarkdownRenderCache.parts.object(forKey: key) {
+            return hit.value
+        }
+        let parsed = parseUncached(text)
+        MarkdownRenderCache.parts.setObject(MarkdownRenderCache.Box(parsed), forKey: key, cost: text.utf8.count)
+        return parsed
+    }
+
+    static func parseUncached(_ text: String) -> [Self] {
         let lines = text.components(separatedBy: "\n")
         var i = 0, parts = [Self](), plain = [String]()
         func flush() {
@@ -24,6 +107,9 @@ enum MarkdownPart: Equatable {
             if s.last == "|" { s.removeLast() }
             return s.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
         }
+        func isSeparatorRow(_ row: [String]) -> Bool {
+            row.allSatisfy { MarkdownRenderCache.firstMatch(MarkdownRenderCache.tableSeparatorCell, in: $0) != nil }
+        }
         while i < lines.count {
             let line = lines[i]
             if line.hasPrefix("```") {
@@ -33,17 +119,24 @@ enum MarkdownPart: Equatable {
                 while i < lines.count && !lines[i].hasPrefix("```") { i += 1 }
                 parts.append(.code(String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces), lines[start..<i].joined(separator: "\n")))
                 i += 1
-            } else if line.contains("|"), i + 1 < lines.count, lines[i + 1].contains("|"),
-                      cells(lines[i + 1]).count == cells(line).count,
-                      cells(lines[i + 1]).allSatisfy({ $0.range(of: "^:?-{3,}:?$", options: .regularExpression) != nil }) {
-                flush()
-                var rows = [cells(line)]
-                i += 2
-                while i < lines.count && lines[i].contains("|") && cells(lines[i]).count == rows[0].count {
-                    rows.append(cells(lines[i]))
+            } else if line.contains("|"), i + 1 < lines.count, lines[i + 1].contains("|") {
+                let header = cells(line)
+                let separator = cells(lines[i + 1])
+                if separator.count == header.count, isSeparatorRow(separator) {
+                    flush()
+                    var rows = [header]
+                    i += 2
+                    while i < lines.count && lines[i].contains("|") {
+                        let row = cells(lines[i])
+                        guard row.count == header.count else { break }
+                        rows.append(row)
+                        i += 1
+                    }
+                    parts.append(.table(rows))
+                } else {
+                    plain.append(line)
                     i += 1
                 }
-                parts.append(.table(rows))
             } else {
                 plain.append(line)
                 i += 1
@@ -54,7 +147,7 @@ enum MarkdownPart: Equatable {
     }
 }
 
-private enum ProseBlock: Equatable {
+enum ProseBlock: Equatable {
     case heading(Int, String)
     case quote(String)
     case bullet(String)
@@ -62,7 +155,18 @@ private enum ProseBlock: Equatable {
     case rule
     case text(String)
 
+    /// Cached prose split (headings, quotes, bullets, numbered items, rules, text).
     static func split(_ block: String) -> [Self] {
+        let key = block as NSString
+        if let hit = MarkdownRenderCache.prose.object(forKey: key) {
+            return hit.value
+        }
+        let parsed = splitUncached(block)
+        MarkdownRenderCache.prose.setObject(MarkdownRenderCache.Box(parsed), forKey: key, cost: block.utf8.count)
+        return parsed
+    }
+
+    static func splitUncached(_ block: String) -> [Self] {
         let lines = block.components(separatedBy: "\n")
         var result = [Self]()
         var buffer = [String]()
@@ -84,14 +188,16 @@ private enum ProseBlock: Equatable {
                 continue
             }
 
-            if trimmed.range(of: "^([-*_]\\s*){3,}$", options: .regularExpression) != nil {
+            if let first = trimmed.first, first == "-" || first == "*" || first == "_",
+               MarkdownRenderCache.firstMatch(MarkdownRenderCache.horizontalRule, in: trimmed) != nil {
                 flushText()
                 result.append(.rule)
                 i += 1
                 continue
             }
 
-            if let match = trimmed.range(of: "^(#{1,4})\\s+(.+)$", options: .regularExpression) {
+            if trimmed.first == "#",
+               let match = MarkdownRenderCache.firstMatch(MarkdownRenderCache.heading, in: trimmed) {
                 flushText()
                 let hashes = trimmed.prefix { $0 == "#" }.count
                 let content = String(trimmed[match]).dropFirst(hashes).trimmingCharacters(in: .whitespaces)
@@ -122,7 +228,8 @@ private enum ProseBlock: Equatable {
                 continue
             }
 
-            if let numRange = trimmed.range(of: "^\\d{1,3}\\.\\s+", options: .regularExpression) {
+            if let first = trimmed.first, first.isASCII, first.isNumber,
+               let numRange = MarkdownRenderCache.firstMatch(MarkdownRenderCache.numberedPrefix, in: trimmed) {
                 flushText()
                 let prefix = String(trimmed[numRange]).trimmingCharacters(in: .whitespaces)
                 let content = String(trimmed[numRange.upperBound...]).trimmingCharacters(in: .whitespaces)
@@ -139,10 +246,16 @@ private enum ProseBlock: Equatable {
     }
 }
 
-struct MessageBody: View {
+struct MessageBody: View, Equatable {
     let text: String
     let plain: Bool
     var showCopyFeedback: ((String) -> Void)? = nil
+
+    /// Only content drives rendering; the copy-feedback closure is intentionally ignored so SwiftUI
+    /// (with `.equatable()`) skips unchanged message rows entirely.
+    static func == (lhs: MessageBody, rhs: MessageBody) -> Bool {
+        lhs.plain == rhs.plain && lhs.text == rhs.text
+    }
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -189,18 +302,7 @@ struct MessageBody: View {
     }
 
     func inline(_ text: String) -> Text {
-        guard var parsed = try? AttributedString(
-            markdown: text,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) else {
-            return Text(verbatim: text)
-        }
-        for run in parsed.runs where run.link != nil {
-            if !["https", "http"].contains(run.link?.scheme ?? "") {
-                parsed[run.range].link = nil
-            }
-        }
-        return Text(parsed)
+        MarkdownRenderCache.inlineText(text)
     }
 
     var body: some View {

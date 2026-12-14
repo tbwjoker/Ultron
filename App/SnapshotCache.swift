@@ -10,12 +10,14 @@ import CryptoKit
 /// - `isExcludedFromBackup = true` on directory and all files
 /// - iOS hardware data protection `.completeUntilFirstUserAuthentication`
 /// - LRU eviction capped at 12 most recently accessed sessions
+/// - In-memory LRU hot cache warmed on a background serial queue right after launch, so session switches
+///   and cold-start restores are served from memory instead of synchronous main-actor disk reads + JSON decoding
 /// - Physical shredding on disable, logout, or manual purge
 /// - Strict `inMemory: true` isolation (zero disk or `UserDefaults` access)
 @MainActor
 final class SnapshotCache: ObservableObject {
     static let enabledStorageKey = "app.zhaoxi.ultron.cache.enabled"
-    static let maxCachedSessions = 12
+    nonisolated static let maxCachedSessions = 12
 
     @Published var isEnabled: Bool {
         didSet {
@@ -41,10 +43,11 @@ final class SnapshotCache: ObservableObject {
     private var memoryConversations: [Conversation]?
     private var memoryLines: [String: [Line]] = [:]
     private var indexEntries: [CacheIndexEntry] = []
+    private var metadataLoaded = false
     private let generationGate = GenerationGate()
 
     private static let maxCachedLinesPerSession = 300
-    private static let schemaVersion = 1
+    private nonisolated static let schemaVersion = 1
 
     init(inMemory: Bool = false, defaults: UserDefaults = .standard) {
         self.inMemory = inMemory
@@ -53,16 +56,18 @@ final class SnapshotCache: ObservableObject {
         if inMemory {
             self.rootURL = nil
             self.isEnabled = true
+            self.metadataLoaded = true
         } else {
             self.rootURL = Self.resolveCacheRootURL()
             let storedEnabled = defaults.object(forKey: Self.enabledStorageKey) as? Bool ?? true
             self.isEnabled = storedEnabled
 
             if storedEnabled {
-                hydrateMetadataFromDisk()
+                hydrateMetadataFromDiskAsync()
             } else {
-                // Ensure no leftover files remain if previously disabled.
-                purgeDiskDirectorySync()
+                // Ensure no leftover files remain if previously disabled (off the main actor).
+                self.metadataLoaded = true
+                purgeDiskDirectoryAsync()
             }
         }
     }
@@ -108,7 +113,7 @@ final class SnapshotCache: ObservableObject {
         if let memoryConversations {
             return memoryConversations
         }
-        guard !inMemory, let rootURL else { return [] }
+        guard !inMemory, !metadataLoaded, let rootURL else { return [] }
 
         let fileURL = Self.conversationsFileURL(in: rootURL)
         guard let data = try? Data(contentsOf: fileURL),
@@ -206,29 +211,101 @@ final class SnapshotCache: ObservableObject {
         }
 
         guard !inMemory, let rootURL else { return nil }
-        guard let entry = indexEntries.first(where: { $0.sessionID == normalizedID }) else {
+        let fileName: String
+        if let entry = indexEntries.first(where: { $0.sessionID == normalizedID }) {
+            fileName = entry.fileName
+        } else if !metadataLoaded {
+            fileName = Self.sessionFileName(for: normalizedID)
+        } else {
             return nil
         }
 
-        let fileURL = Self.sessionFileURL(fileName: entry.fileName, in: rootURL)
-        guard let data = try? Data(contentsOf: fileURL),
-              let payload = try? Self.makeDecoder().decode(CachedSessionPayload.self, from: data),
-              payload.version == Self.schemaVersion,
-              payload.sessionID == normalizedID else {
-            // Corrupt or missing cache entry; clean it out silently.
-            removeLines(for: normalizedID)
-            return nil
-        }
-
-        let restored = payload.lines.map { $0.toLine() }
-        guard !restored.isEmpty else {
-            removeLines(for: normalizedID)
+        // Rare fallback (hot cache not warmed yet): prefer `loadLinesAsync(for:)` from new call sites.
+        guard let restored = Self.readSessionLines(
+            fileName: fileName,
+            sessionID: normalizedID,
+            rootURL: rootURL
+        ) else {
+            // Corrupt, missing or empty cache entry; clean it out silently.
+            if metadataLoaded {
+                removeLines(for: normalizedID)
+            }
             return nil
         }
 
         memoryLines[normalizedID] = restored
         touchLRU(sessionID: normalizedID)
         return restored
+    }
+
+    /// Memory-first lookup that performs any disk read + JSON decode on the background I/O queue,
+    /// never on the main actor. Safe to call for every session switch.
+    func loadLinesAsync(for sessionID: String) async -> [Line]? {
+        guard isEnabled else { return nil }
+        let normalizedID = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedID.isEmpty else { return nil }
+
+        if let cached = memoryLines[normalizedID], !cached.isEmpty {
+            touchLRU(sessionID: normalizedID)
+            return cached
+        }
+        guard !inMemory, let rootURL else { return nil }
+
+        let fileName: String
+        let knownIndexed: Bool
+        if let entry = indexEntries.first(where: { $0.sessionID == normalizedID }) {
+            fileName = entry.fileName
+            knownIndexed = true
+        } else if !metadataLoaded {
+            // Deterministic filename lets cold-launch hydration read off-main even before index hydration finishes.
+            fileName = Self.sessionFileName(for: normalizedID)
+            knownIndexed = false
+        } else {
+            return nil
+        }
+
+        let generation = generationGate.current()
+        let restored: [Line]? = await withCheckedContinuation { continuation in
+            ioQueue.async {
+                continuation.resume(
+                    returning: Self.readSessionLines(fileName: fileName, sessionID: normalizedID, rootURL: rootURL)
+                )
+            }
+        }
+
+        guard isEnabled, generationGate.isCurrent(generation) else { return nil }
+        if let cached = memoryLines[normalizedID], !cached.isEmpty {
+            touchLRU(sessionID: normalizedID)
+            return cached
+        }
+        guard let restored else {
+            if knownIndexed {
+                removeLines(for: normalizedID)
+            }
+            return nil
+        }
+        memoryLines[normalizedID] = restored
+        touchLRU(sessionID: normalizedID)
+        return restored
+    }
+
+    /// Decodes the given sessions into the hot cache on the background I/O queue (no main-actor disk work).
+    func prefetchLines(for sessionIDs: [String]) {
+        guard isEnabled, !inMemory, let rootURL else { return }
+        let targets: [(String, String)] = sessionIDs.compactMap { raw in
+            let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, memoryLines[id] == nil,
+                  let entry = indexEntries.first(where: { $0.sessionID == id }) else { return nil }
+            return (id, entry.fileName)
+        }
+        guard !targets.isEmpty else { return }
+        scheduleBackgroundDecode(targets, rootURL: rootURL)
+    }
+
+    /// Whether `sessionID` is already resident in the in-memory hot cache.
+    func isHot(_ sessionID: String) -> Bool {
+        let id = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return memoryLines[id]?.isEmpty == false
     }
 
     func removeLines(for sessionID: String) {
@@ -260,8 +337,9 @@ final class SnapshotCache: ObservableObject {
 
     // MARK: - Physical Purge
 
-    /// Physically shreds and deletes the entire `UltronCache` directory on disk
-    /// and clears all in-memory snapshots. Used on logout, cache disable, and manual clear.
+    /// Physically shreds and deletes the entire `UltronCache` directory on disk (on the serial I/O queue,
+    /// never blocking the main thread) and clears all in-memory snapshots immediately.
+    /// Used on logout, cache disable, and manual clear.
     func purgeAll() {
         generationGate.advance()
         memoryConversations = nil
@@ -269,9 +347,10 @@ final class SnapshotCache: ObservableObject {
         indexEntries.removeAll()
         cachedSessionCount = 0
         cachedConversationCount = 0
+        metadataLoaded = true
 
         guard !inMemory else { return }
-        purgeDiskDirectorySync()
+        purgeDiskDirectoryAsync()
     }
 
     /// Populates in-memory preview state only. Never touches disk or `UserDefaults`.
@@ -306,6 +385,33 @@ final class SnapshotCache: ObservableObject {
 
     // MARK: - Internal Helpers
 
+    private func scheduleBackgroundDecode(_ targets: [(String, String)], rootURL: URL) {
+        let generation = generationGate.current()
+        let gate = generationGate
+        ioQueue.async { [weak self] in
+            var decoded: [(String, [Line])] = []
+            for (sessionID, fileName) in targets {
+                guard gate.isCurrent(generation) else { return }
+                if let lines = Self.readSessionLines(fileName: fileName, sessionID: sessionID, rootURL: rootURL) {
+                    decoded.append((sessionID, lines))
+                }
+            }
+            guard !decoded.isEmpty, gate.isCurrent(generation) else { return }
+            let batch = decoded
+            Task { @MainActor [weak self] in
+                self?.installDecoded(batch, generation: generation)
+            }
+        }
+    }
+
+    private func installDecoded(_ batch: [(String, [Line])], generation: UInt64) {
+        guard isEnabled, generationGate.isCurrent(generation) else { return }
+        for (sessionID, lines) in batch where memoryLines[sessionID] == nil {
+            guard indexEntries.contains(where: { $0.sessionID == sessionID }) else { continue }
+            memoryLines[sessionID] = lines
+        }
+    }
+
     private func touchLRU(sessionID: String) {
         guard let existingIndex = indexEntries.firstIndex(where: { $0.sessionID == sessionID }) else {
             return
@@ -324,57 +430,117 @@ final class SnapshotCache: ObservableObject {
         }
     }
 
-    private func hydrateMetadataFromDisk() {
-        guard let rootURL else { return }
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: rootURL.path) else {
-            cachedSessionCount = 0
-            cachedConversationCount = 0
+    private func hydrateMetadataFromDiskAsync() {
+        guard let rootURL else {
+            metadataLoaded = true
             return
         }
-
-        // Harden directory attributes if existing directory predates latest policy.
-        Self.applyDirectoryProtection(at: rootURL)
-        let sessionsDir = Self.sessionsDirectoryURL(in: rootURL)
-        if fm.fileExists(atPath: sessionsDir.path) {
-            Self.applyDirectoryProtection(at: sessionsDir)
-        }
-
-        let indexURL = Self.indexFileURL(in: rootURL)
-        if let data = try? Data(contentsOf: indexURL),
-           let payload = try? Self.makeDecoder().decode(CacheIndexPayload.self, from: data),
-           payload.version == Self.schemaVersion {
-            // Keep only entries whose backing files actually exist, sorted newest first.
-            let valid = payload.entries
-                .sorted { $0.lastAccessedAt > $1.lastAccessedAt }
-                .filter { entry in
-                    fm.fileExists(atPath: Self.sessionFileURL(fileName: entry.fileName, in: rootURL).path)
+        let generation = generationGate.current()
+        let gate = generationGate
+        ioQueue.async { [weak self] in
+            guard gate.isCurrent(generation) else { return }
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: rootURL.path) else {
+                Task { @MainActor [weak self] in
+                    self?.installHydratedDiskState(
+                        entries: [],
+                        conversations: nil,
+                        decodedSessions: [],
+                        generation: generation
+                    )
                 }
-            indexEntries = Array(valid.prefix(Self.maxCachedSessions))
-            cachedSessionCount = indexEntries.count
-        } else {
-            indexEntries = []
-            cachedSessionCount = 0
-        }
+                return
+            }
 
-        let convURL = Self.conversationsFileURL(in: rootURL)
-        if let data = try? Data(contentsOf: convURL),
-           let payload = try? Self.makeDecoder().decode(CachedConversationListPayload.self, from: data),
-           payload.version == Self.schemaVersion {
-            let restored = payload.conversations.map { $0.toConversation() }
-            memoryConversations = restored
-            cachedConversationCount = restored.count
-        } else {
-            memoryConversations = nil
-            cachedConversationCount = 0
+            Self.applyDirectoryProtection(at: rootURL)
+            let sessionsDir = Self.sessionsDirectoryURL(in: rootURL)
+            if fm.fileExists(atPath: sessionsDir.path) {
+                Self.applyDirectoryProtection(at: sessionsDir)
+            }
+
+            var loadedEntries: [CacheIndexEntry] = []
+            let indexURL = Self.indexFileURL(in: rootURL)
+            if let data = try? Data(contentsOf: indexURL),
+               let payload = try? Self.makeDecoder().decode(CacheIndexPayload.self, from: data),
+               payload.version == Self.schemaVersion {
+                let valid = payload.entries
+                    .sorted { $0.lastAccessedAt > $1.lastAccessedAt }
+                    .filter { entry in
+                        fm.fileExists(atPath: Self.sessionFileURL(fileName: entry.fileName, in: rootURL).path)
+                    }
+                loadedEntries = Array(valid.prefix(Self.maxCachedSessions))
+            }
+
+            var loadedConversations: [Conversation]? = nil
+            let convURL = Self.conversationsFileURL(in: rootURL)
+            if let data = try? Data(contentsOf: convURL),
+               let payload = try? Self.makeDecoder().decode(CachedConversationListPayload.self, from: data),
+               payload.version == Self.schemaVersion {
+                loadedConversations = payload.conversations.map { $0.toConversation() }
+            }
+
+            var decodedSessions: [(String, [Line])] = []
+            for entry in loadedEntries {
+                guard gate.isCurrent(generation) else { return }
+                if let lines = Self.readSessionLines(
+                    fileName: entry.fileName,
+                    sessionID: entry.sessionID,
+                    rootURL: rootURL
+                ) {
+                    decodedSessions.append((entry.sessionID, lines))
+                }
+            }
+
+            guard gate.isCurrent(generation) else { return }
+            let capturedEntries = loadedEntries
+            let capturedConversations = loadedConversations
+            let capturedSessions = decodedSessions
+            Task { @MainActor [weak self] in
+                self?.installHydratedDiskState(
+                    entries: capturedEntries,
+                    conversations: capturedConversations,
+                    decodedSessions: capturedSessions,
+                    generation: generation
+                )
+            }
         }
     }
 
-    private func purgeDiskDirectorySync() {
+    private func installHydratedDiskState(
+        entries: [CacheIndexEntry],
+        conversations: [Conversation]?,
+        decodedSessions: [(String, [Line])],
+        generation: UInt64
+    ) {
+        guard isEnabled, generationGate.isCurrent(generation) else { return }
+        metadataLoaded = true
+
+        // Preserve any fresher in-memory entries written before background hydration finished.
+        if indexEntries.isEmpty {
+            indexEntries = entries
+        } else {
+            let existingIDs = Set(indexEntries.map(\.sessionID))
+            let merged = indexEntries + entries.filter { !existingIDs.contains($0.sessionID) }
+            indexEntries = Array(merged.prefix(Self.maxCachedSessions))
+        }
+        cachedSessionCount = indexEntries.count
+
+        if memoryConversations == nil, let conversations {
+            memoryConversations = conversations
+            cachedConversationCount = conversations.count
+        }
+
+        for (sessionID, lines) in decodedSessions where memoryLines[sessionID] == nil {
+            guard indexEntries.contains(where: { $0.sessionID == sessionID }) else { continue }
+            memoryLines[sessionID] = lines
+        }
+    }
+
+    private func purgeDiskDirectoryAsync() {
         guard let rootURL else { return }
-        // Run synchronously on the serial I/O queue so any previously queued writes
-        // drain before physical deletion, and deletion is complete before returning.
-        ioQueue.sync {
+        // Runs on the serial I/O queue: any older writes skip via generationGate, and any newer
+        // writes enqueued after purgeAll() execute strictly after directory shredding finishes.
+        ioQueue.async {
             Self.shredDirectoryTree(at: rootURL)
         }
     }
@@ -408,6 +574,18 @@ final class SnapshotCache: ObservableObject {
         let digest = SHA256.hash(data: Data(sessionID.utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         return "\(hex).json"
+    }
+
+    private nonisolated static func readSessionLines(fileName: String, sessionID: String, rootURL: URL) -> [Line]? {
+        let fileURL = sessionFileURL(fileName: fileName, in: rootURL)
+        guard let data = try? Data(contentsOf: fileURL),
+              let payload = try? makeDecoder().decode(CachedSessionPayload.self, from: data),
+              payload.version == schemaVersion,
+              payload.sessionID == sessionID else {
+            return nil
+        }
+        let restored = payload.lines.map { $0.toLine() }
+        return restored.isEmpty ? nil : restored
     }
 
     private nonisolated static func makeEncoder() -> JSONEncoder {

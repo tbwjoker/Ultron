@@ -17,6 +17,7 @@ import Foundation
     private var directChannel: DirectMTLSChannel?
     private var directChannelConfig: MTLSConfiguration?
     private var directChannelHasIdentity = false
+    private var directChannelIdentityGeneration: UInt64 = 0
     private var sessionID: String?
     private var authority = false
     private var count = 0
@@ -26,6 +27,9 @@ import Foundation
     private var refreshTask: Task<String, Error>?
     private var refreshSequence = 0
     private var credentialGeneration = 0
+    private var loginInFlightCount = 0
+    private var persistenceSequence: UInt64 = 0
+    private(set) var credentialsPersistenceDirty = false
     private var lastSocketActivity: ContinuousClock.Instant?
     private(set) var lastDiagnosticNote: String?
     private(set) var selected:String?
@@ -35,12 +39,14 @@ import Foundation
     var fixtureRead: ((String)throws->Object)?
     var fixture: (() -> ChatSocket)?
     var fixtureHTTP: ((_ path: String, _ body: String, _ bearer: String, _ ticket: String) async throws -> Data)?
+    var fixtureVaultSave: ((Credentials) throws -> Void)?
     var fixtureCredentials: Credentials? {
         get { memory }
         set {
             credentialGeneration += 1
             refreshTask?.cancel()
             refreshTask = nil
+            credentialsPersistenceDirty = false
             memory = newValue
             selected = newValue?.lastSession
         }
@@ -73,9 +79,11 @@ import Foundation
     private func resolvedDirectChannel() throws -> DirectMTLSChannel {
         let cfg = MTLSConfigStore.load()
         let hasIdentity = MTLSIdentityVault.hasIdentity()
+        let identityGen = MTLSIdentityVault.identityGeneration
         if let existing = directChannel,
            directChannelConfig == cfg,
            directChannelHasIdentity == hasIdentity,
+           directChannelIdentityGeneration == identityGen,
            (!cfg.requireClientCertificate || hasIdentity) {
             return existing
         }
@@ -84,6 +92,7 @@ import Foundation
         directChannel = created
         directChannelConfig = cfg
         directChannelHasIdentity = hasIdentity
+        directChannelIdentityGeneration = identityGen
         return created
     }
     private func resetDirectChannel() {
@@ -91,6 +100,7 @@ import Foundation
         directChannel = nil
         directChannelConfig = nil
         directChannelHasIdentity = false
+        directChannelIdentityGeneration = 0
     }
     /// Closes active sockets and resets the cached HTTPS + mTLS channel after endpoint/certificate changes.
     func reloadTransport() {
@@ -158,14 +168,117 @@ import Foundation
         var v = try JSONDecoder().decode(Credentials.self,from:data)
         guard v.provider == "self-hosted", !v.access_token.isEmpty, !v.refresh_token.isEmpty else { throw GateError.invalid }
         v.lastSession=selected
+        memory = v
         #if SESSION_TEST
-        if fixtureHTTP == nil {
-            try Vault.save(v)
+        if fixtureHTTP == nil || fixtureVaultSave != nil {
+            persistCredentials(v)
         }
         #else
-        try Vault.save(v)
+        persistCredentials(v)
         #endif
-        memory = v
+    }
+    private final class VaultWriteGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var version: UInt64 = 0
+
+        func current() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return version
+        }
+
+        func advance() {
+            lock.lock()
+            version &+= 1
+            lock.unlock()
+        }
+
+        func isCurrent(_ expected: UInt64) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return version == expected
+        }
+    }
+    /// Serial background executor for every Keychain write so `SecItemAdd`/`SecItemUpdate` never block the main thread.
+    /// All writes (session selection, token refresh) are funnelled through this one queue, preserving write order.
+    private nonisolated static let vaultQueue = DispatchQueue(label: "app.zhaoxi.ultron.vault.persist", qos: .userInitiated)
+    private nonisolated static let vaultWriteGate = VaultWriteGate()
+    private struct PendingCredentialWrite: @unchecked Sendable { let value: Credentials }
+    private struct VaultSaveClosure: @unchecked Sendable { let run: (Credentials) throws -> Void }
+    private func persistCredentials(_ creds: Credentials) {
+        persistenceSequence &+= 1
+        let seq = persistenceSequence
+        let gen = credentialGeneration
+        let gateVersion = Self.vaultWriteGate.current()
+        credentialsPersistenceDirty = true
+        let pending = PendingCredentialWrite(value: creds)
+        #if SESSION_TEST
+        let customSave = fixtureVaultSave.map(VaultSaveClosure.init(run:))
+        #else
+        let customSave: VaultSaveClosure? = nil
+        #endif
+        Self.vaultQueue.async { [weak self] in
+            guard Self.vaultWriteGate.isCurrent(gateVersion) else { return }
+            let succeeded: Bool
+            do {
+                if let customSave {
+                    try customSave.run(pending.value)
+                } else {
+                    try Vault.save(pending.value)
+                }
+                succeeded = true
+            } catch {
+                succeeded = false
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.credentialGeneration == gen else { return }
+                if succeeded {
+                    if self.persistenceSequence == seq {
+                        self.credentialsPersistenceDirty = false
+                    }
+                } else {
+                    self.credentialsPersistenceDirty = true
+                    self.recordDiagnostic("vault.save_failed")
+                }
+            }
+        }
+    }
+    #if SESSION_TEST
+    /// Blocks until every queued Keychain write has completed (tests only).
+    func testDrainVaultWrites() {
+        Self.vaultQueue.sync {}
+    }
+    /// Awaits completion of all queued Keychain writes and their MainActor state updates (tests only).
+    func testWaitForVaultWrites() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            Self.vaultQueue.async {
+                continuation.resume()
+            }
+        }
+        await Task.yield()
+    }
+    func testSelect(_ id: String?) throws {
+        try select(id)
+    }
+    func testExchangeLoginToken(code: String, verifier: String) async throws {
+        try await exchangeLoginToken(code: code, verifier: verifier, direct: nil)
+    }
+    #endif
+    private func exchangeLoginToken(code: String, verifier: String, direct: DirectMTLSChannel?) async throws {
+        loginInFlightCount += 1
+        defer { loginInFlightCount -= 1 }
+        credentialGeneration += 1
+        let exchangeGen = credentialGeneration
+        refreshTask?.cancel()
+        refreshTask = nil
+        let tokenData = try await post("/auth/native/token", ["code": code, "code_verifier": verifier], direct: direct)
+        guard credentialGeneration == exchangeGen else { throw GateError.cancelled }
+        // Advance generation again immediately before installing credentials so any refresh started
+        // while token exchange was suspended can never overwrite the newly logged-in session (P1 #10).
+        credentialGeneration += 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        try store(tokenData)
     }
     func login() async throws {
         do {
@@ -174,10 +287,7 @@ import Foundation
             let login = Login()
             let verifier = PKCE.random()
             let code = try await login.authorize(verifier: verifier)
-            credentialGeneration += 1
-            refreshTask?.cancel()
-            refreshTask = nil
-            try store(await post("/auth/native/token", ["code": code, "code_verifier": verifier], direct: direct))
+            try await exchangeLoginToken(code: code, verifier: verifier, direct: direct)
             recordDiagnostic("auth.login.mtls_ok")
         } catch {
             recordDiagnostic("auth.login.\(Self.errorCode(error))")
@@ -186,19 +296,24 @@ import Foundation
     }
     private func select(_ id:String?) throws {
         #if SESSION_TEST
-        if fixture != nil || fixtureHTTP != nil {selected=id;return}
+        if (fixture != nil || fixtureHTTP != nil) && fixtureVaultSave == nil { selected = id; return }
         #endif
+        // Only short-circuit when already selected AND the previous Keychain persistence succeeded (P1 #9).
+        if !credentialsPersistenceDirty, id == selected, let memory, memory.lastSession == id { return }
         guard var creds=loadStoredCredentials() else {throw GateError.denied}
         creds.lastSession=id
-        try Vault.save(creds)
         memory=creds
         selected=id
+        persistCredentials(creds)
     }
     func newChat() throws {
         try select(nil)
         close()
     }
     func forget() -> Bool {
+        Self.vaultWriteGate.advance()
+        persistenceSequence &+= 1
+        credentialsPersistenceDirty = false
         credentialGeneration += 1
         refreshTask?.cancel()
         refreshTask = nil
@@ -207,7 +322,8 @@ import Foundation
         selected=nil
         memory = nil
         recordDiagnostic("auth.forget")
-        return Vault.remove()
+        // Drain queued background writes first so a stale write can never resurrect removed credentials.
+        return Self.vaultQueue.sync { Vault.remove() }
     }
     private var streaming=false
     private var grace:Task<Void,Never>?
@@ -217,6 +333,7 @@ import Foundation
             directChannel = nil
             directChannelConfig = nil
             directChannelHasIdentity = false
+            directChannelIdentityGeneration = 0
         } else {
             resetDirectChannel()
         }
@@ -356,11 +473,18 @@ import Foundation
         let now = Date().timeIntervalSince1970
         if forceRefresh {
             if let failedToken, v.access_token != failedToken, v.expires_at >= now + leadTime {
+                if credentialsPersistenceDirty, let current = memory {
+                    persistCredentials(current)
+                }
                 return v.access_token
             }
         } else if v.expires_at >= now + leadTime {
+            if credentialsPersistenceDirty, let current = memory {
+                persistCredentials(current)
+            }
             return v.access_token
         }
+        guard loginInFlightCount == 0 else { throw GateError.cancelled }
         guard !v.refresh_token.isEmpty else { throw GateError.denied }
         let id = refreshSequence + 1
         refreshSequence = id
@@ -379,7 +503,9 @@ import Foundation
                     ["provider": "self-hosted", "refresh_token": refreshToken],
                     direct: direct
                 )
-                guard self.credentialGeneration == gen else { throw GateError.cancelled }
+                guard self.credentialGeneration == gen, self.loginInFlightCount == 0 else {
+                    throw GateError.cancelled
+                }
                 try self.store(data)
                 guard let updated = self.memory else { throw GateError.invalid }
                 self.recordDiagnostic("auth.refresh.ok")
@@ -395,6 +521,9 @@ import Foundation
     /// Silently refreshes the access token if it expires within 10 minutes (or is already expired).
     /// Shares the single-flight refresh lock; never throws and never clears stored credentials.
     func ensureFreshTokenSilently() async {
+        if credentialsPersistenceDirty, let current = memory {
+            persistCredentials(current)
+        }
         guard let v = loadStoredCredentials(), !v.refresh_token.isEmpty else { return }
         let remaining = v.expires_at - Date().timeIntervalSince1970
         guard remaining < 600 else { return }
@@ -480,6 +609,67 @@ import Foundation
             }
         }
         throw GateError.denied
+    }
+
+    // MARK: - Cross-Device Cloud Sync (`/api/ultron-sync/state`)
+
+    /// Reads the cross-device Ultron state document (`GET /api/ultron-sync/state`).
+    /// Shares the single-flight refresh task and retries exactly once after a silent refresh on 401.
+    func fetchCloudState() async throws -> Data {
+        try await cloudSyncRequest(method: "GET", body: "")
+    }
+
+    /// Writes the cross-device Ultron state document (`PUT /api/ultron-sync/state`).
+    /// Throws `CloudSyncTransportError.conflict(serverState)` when the server revision moved on (HTTP 409).
+    func pushCloudState(_ jsonBody: String) async throws -> Data {
+        guard !jsonBody.isEmpty else { throw GateError.invalid }
+        return try await cloudSyncRequest(method: "PUT", body: jsonBody)
+    }
+
+    private func cloudSyncRequest(method: String, body: String) async throws -> Data {
+        let path = DirectMTLSChannel.cloudSyncStatePath
+        let stage = method == "GET" ? "sync.pull" : "sync.push"
+        guard loadStoredCredentials() != nil else { throw GateError.denied }
+        var direct: DirectMTLSChannel?
+        #if SESSION_TEST
+        if fixtureHTTP == nil { direct = try resolvedDirectChannel() }
+        #else
+        direct = try resolvedDirectChannel()
+        #endif
+        do {
+            var token = try await accessToken(direct: direct)
+            for attempt in 0..<2 {
+                do {
+                    let bytes: Data
+                    if let direct {
+                        bytes = try await direct.callMethod(method, path: path, body: body, bearer: token)
+                    } else {
+                        #if SESSION_TEST
+                        guard let fixtureHTTP,
+                              DirectMTLSChannel.isAllowed(method: method, path: path, body: body, bearer: token) else {
+                            throw GateError.unavailable
+                        }
+                        bytes = try await fixtureHTTP(path, body, token, "")
+                        #else
+                        throw GateError.unavailable
+                        #endif
+                    }
+                    recordDiagnostic("\(stage).ok")
+                    return bytes
+                } catch GateError.denied where attempt == 0 && canAttemptSilentRefresh() {
+                    recordDiagnostic("\(stage).401_retry")
+                    token = try await accessToken(direct: direct, forceRefresh: true, replacing: token)
+                }
+            }
+            throw GateError.denied
+        } catch let conflict as CloudSyncTransportError {
+            recordDiagnostic("\(stage).conflict")
+            throw conflict
+        } catch {
+            // Never reset the shared mTLS channel here: a background sync failure must not tear down a live chat stream.
+            recordDiagnostic("\(stage).\(Self.errorCode(error))")
+            throw error
+        }
     }
     func setArchived(_ id:String,_ archived:Bool) async throws {
         timeout(35)
@@ -581,6 +771,7 @@ import Foundation
         }
         var remaining=8
         for index in rows.indices where rows[index].opening==nil {
+            try Task.checkCancellation()
             let id=rows[index].id
             rows[index].opening=openings[id]
             guard authority,remaining>0,rows[index].title==nil,rows[index].opening==nil else {continue}
@@ -594,6 +785,7 @@ import Foundation
         return rows
     }
     func list(archived:Bool=false) async throws -> [Conversation] {
+        try Task.checkCancellation()
         if archived {return try await Conversation.list(privateRead("/api/ultron-trash"),archived:true)}
         timeout(30)
         defer {deadline?.cancel()}
@@ -602,12 +794,14 @@ import Foundation
             return try await fetchActiveList()
         } catch {
             close()
+            try Task.checkCancellation()
             if reused, case GateError.unavailable = error {
                 recordDiagnostic("list.retry")
                 timeout(30)
                 do { return try await fetchActiveList() }
                 catch {
                     close()
+                    try Task.checkCancellation()
                     recordDiagnostic("list.\(Self.errorCode(error))")
                     throw error
                 }
@@ -617,6 +811,7 @@ import Foundation
         }
     }
     func resume(_ id:String) async throws -> Transcript {
+        try Task.checkCancellation()
         let reuseUnattached = (sessionID == nil && socket?.running == true)
         if !reuseUnattached {
             close()
@@ -627,11 +822,13 @@ import Foundation
             return try await attach(open(),stored:id)
         } catch {
             close()
+            try Task.checkCancellation()
             if reuseUnattached, case GateError.unavailable = error {
                 recordDiagnostic("resume.retry")
                 do {return try await attach(open(),stored:id)}
                 catch {
                     close()
+                    try Task.checkCancellation()
                     recordDiagnostic("resume.\(Self.errorCode(error))")
                     throw error
                 }

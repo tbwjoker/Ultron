@@ -23,17 +23,23 @@ struct HubScrollMetrics: Equatable, Sendable {
 private struct HubScrollTrackerModifier: ViewModifier {
     let onMetricsChange: ((HubScrollMetrics) -> Void)?
 
+    private static func bucket(_ value: CGFloat) -> CGFloat {
+        guard value.isFinite else { return 0 }
+        return (value / 8).rounded() * 8
+    }
+
     func body(content: Content) -> some View {
         if let onMetricsChange {
             if #available(iOS 18.0, macOS 15.0, *) {
                 content.onScrollGeometryChange(for: HubScrollMetrics.self) { geo in
                     let rawOffset = geo.contentOffset.y + geo.contentInsets.top
                     return HubScrollMetrics(
-                        offsetY: rawOffset.rounded(),
-                        contentHeight: geo.contentSize.height.rounded(),
-                        viewportHeight: geo.containerSize.height.rounded()
+                        offsetY: Self.bucket(rawOffset),
+                        contentHeight: Self.bucket(geo.contentSize.height),
+                        viewportHeight: Self.bucket(geo.containerSize.height)
                     )
-                } action: { _, next in
+                } action: { previous, next in
+                    guard previous != next else { return }
                     onMetricsChange(next)
                 }
             } else {
@@ -107,26 +113,38 @@ struct PersonalMemoryView: View {
 
     private var palette: UltronPalette { UltronPalette(scheme: scheme) }
 
-    private var filteredEntries: [MemoryEntry] {
-        memory.entries(in: selectedCategory)
-    }
-
-    private var enabledCount: Int {
-        memory.enabledEntries.count
+    private func computeEntrySummary() -> (enabledCount: Int, categoryCounts: [MemoryCategory: Int], filtered: [MemoryEntry]) {
+        var enabled = 0
+        var counts: [MemoryCategory: Int] = [:]
+        var filtered: [MemoryEntry] = []
+        filtered.reserveCapacity(memory.entries.count)
+        for entry in memory.entries {
+            if entry.enabled && !entry.trimmedText.isEmpty {
+                enabled += 1
+            }
+            counts[entry.category, default: 0] += 1
+            if selectedCategory == nil || entry.category == selectedCategory {
+                filtered.append(entry)
+            }
+        }
+        return (enabled, counts, filtered)
     }
 
     var body: some View {
+        let summary = computeEntrySummary()
+        let entries = summary.filtered
+
         List {
             // Honest transparency & control header card
             Section {
-                honestOverviewCard
+                honestOverviewCard(enabledCount: summary.enabledCount)
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                     .listRowBackground(palette.surface)
             }
 
             // Category filter pills
             Section {
-                categoryFilterBar
+                categoryFilterBar(categoryCounts: summary.categoryCounts)
                     .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
@@ -134,13 +152,13 @@ struct PersonalMemoryView: View {
 
             // Entries list or calm empty state
             Section {
-                if filteredEntries.isEmpty {
+                if entries.isEmpty {
                     emptyStateCard
                         .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 } else {
-                    ForEach(filteredEntries) { entry in
+                    ForEach(entries) { entry in
                         memoryRow(entry)
                             .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 14))
                             .listRowBackground(palette.surface)
@@ -189,17 +207,17 @@ struct PersonalMemoryView: View {
             } header: {
                 HStack(spacing: 6) {
                     Text(selectedCategory?.rawValue ?? "全部偏好")
-                    if !filteredEntries.isEmpty {
-                        Text("· \(filteredEntries.count) 条")
+                    if !entries.isEmpty {
+                        Text("· \(entries.count) 条")
                             .foregroundStyle(palette.tertiaryInk)
-                            .contentTransition(.numericText(value: Double(filteredEntries.count)))
+                            .contentTransition(.numericText(value: Double(entries.count)))
                     }
                 }
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(palette.secondaryInk)
                 .textCase(nil)
             } footer: {
-                if !filteredEntries.isEmpty {
+                if !entries.isEmpty {
                     Text("轻点条目可修改内容或分类，左滑可删除，右侧开关即时生效。")
                         .font(.footnote)
                         .foregroundStyle(palette.tertiaryInk)
@@ -214,7 +232,7 @@ struct PersonalMemoryView: View {
         .scrollContentBackground(.hidden)
         .ultronScrollEdgeSoft(.vertical)
         .background(palette.paper.ignoresSafeArea())
-        .navigationTitle("关于我 · 个人偏好")
+        .navigationTitle("记忆与规则")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -264,10 +282,10 @@ struct PersonalMemoryView: View {
 
     // MARK: - Subviews
 
-    private var honestOverviewCard: some View {
+    private func honestOverviewCard(enabledCount: Int) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "lock.shield")
+                Image(systemName: "lock.icloud")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(Color.vermilion)
                     .frame(width: 34, height: 34)
@@ -275,7 +293,7 @@ struct PersonalMemoryView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
-                        Text("本机透明账本")
+                        Text("跨设备透明账本")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(palette.ink)
                         Spacer()
@@ -291,7 +309,7 @@ struct PersonalMemoryView: View {
                             .contentTransition(.numericText(value: Double(enabledCount)))
                     }
 
-                    Text("所有条目仅保存在本机并完全由你掌控，不会后台偷传；开启后可在发新消息或生成今日晨报时一键附带给 Hermes。")
+                    Text("所有条目跨设备同步至你的私网 VPS 并写入 Hermes USER.md，可随时逐条开关或撤销；VPS 每日加密备份至 Google Drive。")
                         .font(.footnote)
                         .foregroundStyle(palette.secondaryInk)
                         .lineSpacing(3)
@@ -353,7 +371,7 @@ struct PersonalMemoryView: View {
         )
     }
 
-    private var categoryFilterBar: some View {
+    private func categoryFilterBar(categoryCounts: [MemoryCategory: Int]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 filterPill(
@@ -366,7 +384,7 @@ struct PersonalMemoryView: View {
                 }
 
                 ForEach(MemoryCategory.allCases) { category in
-                    let count = memory.entries(in: category).count
+                    let count = categoryCounts[category, default: 0]
                     filterPill(
                         title: category.rawValue,
                         icon: category.icon,
@@ -718,7 +736,7 @@ private struct MemoryEntryEditorSheet: View {
                     )
             )
 
-            Text("尽量写简洁明确的事实或风格偏好；此条目只存本机，由你主动决定何时附带。")
+            Text("尽量写简洁明确的事实或风格偏好；保存后会跨设备同步至私网 VPS，可随时停用或删除。")
                 .font(.caption)
                 .foregroundStyle(palette.tertiaryInk)
                 .lineSpacing(2)
@@ -837,12 +855,16 @@ struct LocalDataBridgeView: View {
         slateAccent.opacity(palette.isDark ? 0.22 : 0.12)
     }
 
-    private var updatedTimeLabel: String? {
-        guard let date = bridge.snapshot?.updatedAt else { return nil }
+    private static let updatedTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_Hans_CN")
         formatter.dateFormat = "HH:mm"
-        return "\(formatter.string(from: date)) 整理"
+        return formatter
+    }()
+
+    private var updatedTimeLabel: String? {
+        guard let date = bridge.snapshot?.updatedAt else { return nil }
+        return "\(Self.updatedTimeFormatter.string(from: date)) 整理"
     }
 
     private var shortcutsGuideBinding: Binding<Bool> {
@@ -1174,10 +1196,10 @@ struct LocalDataBridgeView: View {
                             .background(palette.vermilionWash, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("关于我 · 个人偏好")
+                            Text("记忆与规则")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(palette.ink)
-                            Text("本机可控账本，支持按条启停与对话内一键确认")
+                            Text("跨设备同步账本，支持按条启停与对话内一键确认")
                                 .font(.caption)
                                 .foregroundStyle(palette.secondaryInk)
                         }
@@ -2104,6 +2126,7 @@ struct TodayHubView: View {
 
     @State private var localUndoToast: LocalUndoToast? = nil
     @State private var localToastDismissTask: Task<Void, Never>? = nil
+    @State private var derivedCache = DerivedCache()
 
     private struct LocalUndoToast: Identifiable {
         let id = UUID()
@@ -2117,6 +2140,127 @@ struct TodayHubView: View {
         let icon: String
         let tint: ChannelTint
         let isPrimary: Bool
+    }
+
+    @MainActor
+    private final class DerivedCache {
+        private struct ChannelHistoryToken: Equatable {
+            let id: String
+            let date: Date?
+        }
+
+        private var cachedChannelHistoryTokens: [ChannelHistoryToken]?
+        private var cachedChannelProfiles: [String: ChannelProfile]?
+        private var cachedChannelTasks: [UltronTask]?
+        private var cachedChannelOptions: [ChannelFilterOption] = []
+
+        private var cachedBucketTasks: [UltronTask]?
+        private var cachedBucketChannelID: String?
+        private var cachedBucketQuery: String = ""
+        private var cachedBucketFilter: TaskFilterKind = .all
+        private var cachedTaskBuckets: (review: [UltronTask], important: [UltronTask], resolved: [UltronTask]) = ([], [], [])
+
+        private var cachedRemindersAuthorized: Bool?
+        private var cachedRemindersSource: [ReminderDigest]?
+        private var cachedRemindersChannelID: String?
+        private var cachedRemindersFilter: TaskFilterKind = .all
+        private var cachedRemindersQuery: String = ""
+        private var cachedFilteredReminders: [ReminderDigest] = []
+
+        func channelOptions(
+            history: [Conversation],
+            channels: ChannelStore,
+            tasks: [UltronTask],
+            compute: () -> [ChannelFilterOption]
+        ) -> [ChannelFilterOption] {
+            let profiles = channels.profiles
+            let historyMatches: Bool = {
+                guard let cached = cachedChannelHistoryTokens else { return false }
+                var idx = 0
+                for conv in history where profiles[conv.id] != nil {
+                    guard idx < cached.count,
+                          cached[idx].id == conv.id,
+                          cached[idx].date == conv.date else {
+                        return false
+                    }
+                    idx += 1
+                }
+                return idx == cached.count
+            }()
+            if historyMatches,
+               cachedChannelProfiles == profiles,
+               cachedChannelTasks == tasks {
+                return cachedChannelOptions
+            }
+            let tokens = history.compactMap { conv -> ChannelHistoryToken? in
+                guard profiles[conv.id] != nil else { return nil }
+                return ChannelHistoryToken(id: conv.id, date: conv.date)
+            }
+            let value = compute()
+            cachedChannelHistoryTokens = tokens
+            cachedChannelProfiles = profiles
+            cachedChannelTasks = tasks
+            cachedChannelOptions = value
+            return value
+        }
+
+        func taskBuckets(
+            store: TaskStore,
+            selectedChannelID: String?,
+            trimmedSearchQuery: String,
+            taskFilter: TaskFilterKind
+        ) -> (review: [UltronTask], important: [UltronTask], resolved: [UltronTask]) {
+            let tasks = store.tasks
+            if cachedBucketTasks == tasks,
+               cachedBucketChannelID == selectedChannelID,
+               cachedBucketQuery == trimmedSearchQuery,
+               cachedBucketFilter == taskFilter {
+                return cachedTaskBuckets
+            }
+            let value = store.filtered(
+                channelID: selectedChannelID,
+                query: trimmedSearchQuery,
+                filter: taskFilter
+            )
+            cachedBucketTasks = tasks
+            cachedBucketChannelID = selectedChannelID
+            cachedBucketQuery = trimmedSearchQuery
+            cachedBucketFilter = taskFilter
+            cachedTaskBuckets = value
+            return value
+        }
+
+        func appleReminders(
+            bridge: LocalContextBridge,
+            selectedChannelID: String?,
+            taskFilter: TaskFilterKind,
+            trimmedSearchQuery: String
+        ) -> [ReminderDigest] {
+            let isAuthorized = bridge.remindersAccess == .authorized
+            let source = isAuthorized ? (bridge.snapshot?.pendingReminders ?? []) : []
+            if cachedRemindersAuthorized == isAuthorized,
+               cachedRemindersSource == source,
+               cachedRemindersChannelID == selectedChannelID,
+               cachedRemindersFilter == taskFilter,
+               cachedRemindersQuery == trimmedSearchQuery {
+                return cachedFilteredReminders
+            }
+            let value: [ReminderDigest]
+            if !isAuthorized || selectedChannelID != nil || taskFilter == .awaitingReview {
+                value = []
+            } else if trimmedSearchQuery.isEmpty {
+                value = source
+            } else {
+                value = source.filter { $0.title.localizedCaseInsensitiveContains(trimmedSearchQuery) }
+            }
+            cachedRemindersAuthorized = isAuthorized
+            cachedRemindersSource = source
+            cachedRemindersChannelID = selectedChannelID
+            cachedRemindersFilter = taskFilter
+            cachedRemindersQuery = trimmedSearchQuery
+            cachedFilteredReminders = value
+            return value
+        }
     }
 
     init(
@@ -2200,7 +2344,7 @@ struct TodayHubView: View {
 
     // MARK: - Channel & Task Filtering
 
-    private var availableChannelOptions: [ChannelFilterOption] {
+    private func buildChannelOptions() -> [ChannelFilterOption] {
         var result: [ChannelFilterOption] = []
         var seen = Set<String>()
 
@@ -2266,28 +2410,31 @@ struct TodayHubView: View {
         return result
     }
 
-    private var selectedChannelOption: ChannelFilterOption? {
-        guard let selectedChannelID else { return nil }
-        return availableChannelOptions.first(where: { $0.id == selectedChannelID })
+    private var availableChannelOptions: [ChannelFilterOption] {
+        derivedCache.channelOptions(
+            history: history,
+            channels: observedChannels,
+            tasks: observedTasks.tasks,
+            compute: buildChannelOptions
+        )
     }
 
     private var filteredTaskBuckets: (review: [UltronTask], important: [UltronTask], resolved: [UltronTask]) {
-        observedTasks.filtered(
-            channelID: selectedChannelID,
-            query: trimmedSearchQuery,
-            filter: taskFilter
+        derivedCache.taskBuckets(
+            store: observedTasks,
+            selectedChannelID: selectedChannelID,
+            trimmedSearchQuery: trimmedSearchQuery,
+            taskFilter: taskFilter
         )
     }
 
     private var filteredAppleReminders: [ReminderDigest] {
-        guard bridge.remindersAccess == .authorized,
-              selectedChannelID == nil,
-              taskFilter != .awaitingReview else {
-            return []
-        }
-        let reminders = bridge.snapshot?.pendingReminders ?? []
-        guard !trimmedSearchQuery.isEmpty else { return reminders }
-        return reminders.filter { $0.title.localizedCaseInsensitiveContains(trimmedSearchQuery) }
+        derivedCache.appleReminders(
+            bridge: bridge,
+            selectedChannelID: selectedChannelID,
+            taskFilter: taskFilter,
+            trimmedSearchQuery: trimmedSearchQuery
+        )
     }
 
     private var pulseCompactSummary: String {
@@ -2347,13 +2494,17 @@ struct TodayHubView: View {
     // MARK: - Body
 
     var body: some View {
+        let channelOptions = availableChannelOptions
+        let activeChannel = selectedChannelID.flatMap { id in
+            channelOptions.first(where: { $0.id == id })
+        }
         let buckets = filteredTaskBuckets
         let appleReminders = filteredAppleReminders
         let hasNoOpenItems = buckets.review.isEmpty && buckets.important.isEmpty && appleReminders.isEmpty
 
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 16) {
-                topFilterAndSearchBar
+                topFilterAndSearchBar(channelOptions: channelOptions, activeChannel: activeChannel)
 
                 if isSearchExpanded {
                     compactSearchField
@@ -2472,7 +2623,10 @@ struct TodayHubView: View {
 
     // MARK: - 1. Minimalist Channel Filter & Search Row
 
-    private var topFilterAndSearchBar: some View {
+    private func topFilterAndSearchBar(
+        channelOptions: [ChannelFilterOption],
+        activeChannel: ChannelFilterOption?
+    ) -> some View {
         HStack(spacing: 8) {
             Menu {
                 Button {
@@ -2489,9 +2643,9 @@ struct TodayHubView: View {
                     }
                 }
 
-                if !availableChannelOptions.isEmpty {
+                if !channelOptions.isEmpty {
                     Divider()
-                    ForEach(availableChannelOptions) { option in
+                    ForEach(channelOptions) { option in
                         Button {
                             Haptics.soft()
                             UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
@@ -2512,7 +2666,7 @@ struct TodayHubView: View {
                 }
             } label: {
                 HStack(spacing: 6.5) {
-                    if let activeChannel = selectedChannelOption {
+                    if let activeChannel {
                         ChannelIconBadge(
                             icon: activeChannel.icon,
                             tint: activeChannel.tint,
@@ -2525,7 +2679,7 @@ struct TodayHubView: View {
                             .foregroundStyle(palette.secondaryInk)
                     }
 
-                    Text(selectedChannelOption?.name ?? "全部频道")
+                    Text(activeChannel?.name ?? "全部频道")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
@@ -2543,7 +2697,7 @@ struct TodayHubView: View {
                 )
             }
             .buttonStyle(PressScaleStyle(scale: 0.97))
-            .accessibilityLabel("筛选频道，当前：\(selectedChannelOption?.name ?? "全部频道")")
+            .accessibilityLabel("筛选频道，当前：\(activeChannel?.name ?? "全部频道")")
 
             Spacer(minLength: 6)
 
@@ -2933,12 +3087,14 @@ struct TodayHubView: View {
                 }
             }
 
-            if !upcomingBirthdays.isEmpty {
-                compactBirthdaysBlock(upcomingBirthdays)
+            let birthdays = upcomingBirthdays
+            if !birthdays.isEmpty {
+                compactBirthdaysBlock(birthdays)
             }
 
-            if !recentLifeSignals.isEmpty {
-                compactLifeSignalsBlock(recentLifeSignals)
+            let lifeSignals = recentLifeSignals
+            if !lifeSignals.isEmpty {
+                compactLifeSignalsBlock(lifeSignals)
             }
 
             HStack(spacing: 10) {
@@ -3283,7 +3439,7 @@ struct TodayHubView: View {
             }
 
             if isReviewExpanded {
-                VStack(spacing: 8) {
+                LazyVStack(spacing: 8) {
                     ForEach(items) { task in
                         DuetSwipeableTaskRow(
                             palette: palette,
@@ -3411,7 +3567,7 @@ struct TodayHubView: View {
             }
 
             if isImportantExpanded {
-                VStack(spacing: 8) {
+                LazyVStack(spacing: 8) {
                     ForEach(localTasks) { task in
                         DuetSwipeableTaskRow(
                             palette: palette,
@@ -3692,7 +3848,7 @@ struct TodayHubView: View {
             .buttonStyle(.plain)
 
             if isResolvedExpanded {
-                VStack(spacing: 7) {
+                LazyVStack(spacing: 7) {
                     ForEach(items) { task in
                         HStack(alignment: .center, spacing: 11) {
                             Image(systemName: "checkmark.circle.fill")
@@ -4205,6 +4361,20 @@ struct TodayHubView: View {
         }
     }
 
+    private static let taskMonthDayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_Hans_CN")
+        formatter.dateFormat = "M月d日"
+        return formatter
+    }()
+
+    private static let hourMinuteFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_Hans_CN")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
     private static func formatTaskRelativeTime(
         _ date: Date,
         now: Date = Date(),
@@ -4224,17 +4394,11 @@ struct TodayHubView: View {
         if calendar.isDateInYesterday(date) {
             return "昨天 \(formatHourMinute(date))"
         }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_Hans_CN")
-        formatter.dateFormat = "M月d日"
-        return formatter.string(from: date)
+        return taskMonthDayFormatter.string(from: date)
     }
 
     private static func formatHourMinute(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_Hans_CN")
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        hourMinuteFormatter.string(from: date)
     }
 
     private static func formatCompactMinutes(_ minutes: Int) -> String {
@@ -4250,17 +4414,27 @@ struct TodayHubView: View {
 // MARK: - Claude Duet Right-Swipe-to-Complete Interactive Teaching Row
 
 private struct DuetSwipeableTaskRow<Content: View>: View {
+    private struct SwipeGestureData: Equatable {
+        var isActive: Bool = false
+        var offset: CGFloat = 0
+        var isHorizontal: Bool? = nil
+    }
+
     let palette: UltronPalette
     let reduceMotion: Bool
     let onComplete: () -> Void
     let onTap: () -> Void
     @ViewBuilder let content: () -> Content
 
-    @State private var dragOffset: CGFloat = 0
+    @GestureState private var gestureData = SwipeGestureData()
     @State private var swipeIntentHorizontal: Bool? = nil
     @State private var crossedThreshold = false
 
     private let completeThreshold: CGFloat = 92
+
+    private var dragOffset: CGFloat {
+        gestureData.offset
+    }
 
     private var isTeachingVisible: Bool {
         dragOffset > 14
@@ -4268,6 +4442,34 @@ private struct DuetSwipeableTaskRow<Content: View>: View {
 
     private var isReadyToComplete: Bool {
         dragOffset >= completeThreshold
+    }
+
+    private static func resolveHorizontalIntent(current: Bool?, translation: CGSize) -> Bool? {
+        if let current { return current }
+        let dx = translation.width
+        let dy = translation.height
+        if abs(dx) > abs(dy) * 1.25 && dx > 0 {
+            return true
+        }
+        if abs(dy) > abs(dx) || dx < -8 {
+            return false
+        }
+        return nil
+    }
+
+    private static func clampedOffset(for dx: CGFloat) -> CGFloat {
+        if dx <= 0 {
+            return 0
+        }
+        if dx <= 145 {
+            return dx
+        }
+        return 145 + (dx - 145) * 0.28
+    }
+
+    private func resetTransientState() {
+        swipeIntentHorizontal = nil
+        crossedThreshold = false
     }
 
     private var mintTrackFill: Color {
@@ -4310,7 +4512,7 @@ private struct DuetSwipeableTaskRow<Content: View>: View {
             }
 
             Button {
-                guard dragOffset < 4 else { return }
+                guard !gestureData.isActive && dragOffset < 4 && swipeIntentHorizontal != true else { return }
                 onTap()
             } label: {
                 ZStack(alignment: .leading) {
@@ -4345,36 +4547,37 @@ private struct DuetSwipeableTaskRow<Content: View>: View {
             }
             .buttonStyle(.plain)
             .offset(x: dragOffset)
+            .animation(
+                gestureData.isActive
+                    ? nil
+                    : UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
+                value: dragOffset
+            )
         }
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .simultaneousGesture(
             DragGesture(minimumDistance: 14, coordinateSpace: .local)
+                .updating($gestureData) { value, state, _ in
+                    state.isActive = true
+                    state.isHorizontal = Self.resolveHorizontalIntent(
+                        current: state.isHorizontal,
+                        translation: value.translation
+                    )
+                    guard state.isHorizontal == true else {
+                        state.offset = 0
+                        return
+                    }
+                    state.offset = Self.clampedOffset(for: value.translation.width)
+                }
                 .onChanged { value in
-                    let dx = value.translation.width
-                    let dy = value.translation.height
+                    let resolved = Self.resolveHorizontalIntent(
+                        current: swipeIntentHorizontal,
+                        translation: value.translation
+                    )
+                    swipeIntentHorizontal = resolved
+                    guard resolved == true else { return }
 
-                    if swipeIntentHorizontal == nil {
-                        if abs(dx) > abs(dy) * 1.25 && dx > 0 {
-                            swipeIntentHorizontal = true
-                        } else if abs(dy) > abs(dx) || dx < -8 {
-                            swipeIntentHorizontal = false
-                        } else {
-                            return
-                        }
-                    }
-
-                    guard swipeIntentHorizontal == true else { return }
-
-                    let clamped: CGFloat
-                    if dx <= 0 {
-                        clamped = 0
-                    } else if dx <= 145 {
-                        clamped = dx
-                    } else {
-                        clamped = 145 + (dx - 145) * 0.28
-                    }
-                    dragOffset = clamped
-
+                    let clamped = Self.clampedOffset(for: value.translation.width)
                     let nowOver = clamped >= completeThreshold
                     if nowOver != crossedThreshold {
                         crossedThreshold = nowOver
@@ -4384,28 +4587,28 @@ private struct DuetSwipeableTaskRow<Content: View>: View {
                     }
                 }
                 .onEnded { value in
-                    defer {
-                        swipeIntentHorizontal = nil
-                        crossedThreshold = false
-                    }
-                    guard swipeIntentHorizontal == true else { return }
+                    let wasHorizontal = swipeIntentHorizontal == true
+                    resetTransientState()
+                    guard wasHorizontal else { return }
 
+                    let endOffset = Self.clampedOffset(for: value.translation.width)
                     let predictedX = value.predictedEndTranslation.width
-                    let shouldComplete = dragOffset >= completeThreshold
-                        || (dragOffset >= 58 && predictedX >= 135)
+                    let shouldComplete = endOffset >= completeThreshold
+                        || (endOffset >= 58 && predictedX >= 135)
 
                     if shouldComplete {
-                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                            dragOffset = 0
-                        }
                         onComplete()
-                    } else {
-                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                            dragOffset = 0
-                        }
                     }
                 }
         )
+        .onChange(of: gestureData.isActive) { _, isActive in
+            if !isActive {
+                resetTransientState()
+            }
+        }
+        .onDisappear {
+            resetTransientState()
+        }
     }
 }
 
@@ -4442,11 +4645,15 @@ private struct UltronTaskDetailSheet: View {
         }
     }
 
-    private var formattedCreatedDate: String {
+    private static let createdDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_Hans_CN")
         formatter.dateFormat = "M月d日 HH:mm"
-        return formatter.string(from: task.createdAt)
+        return formatter
+    }()
+
+    private var formattedCreatedDate: String {
+        Self.createdDateFormatter.string(from: task.createdAt)
     }
 
     var body: some View {
@@ -4836,8 +5043,107 @@ struct MemoryHubView: View {
     @ObservedObject private var observedRhythm: LifeRhythmStore
     private let hasExternalRhythm: Bool
     private let onAskAboutMemory: ((MemoryEntry) -> Void)?
+    @ObservedObject private var cloudSync: CloudSyncEngine
+    private let hasCloudSync: Bool
+    private let onSyncNow: (() -> Void)?
 
     private static let fallbackRhythm = LifeRhythmStore(inMemory: true)
+    private static let fallbackCloudSync = CloudSyncEngine(inMemory: true)
+    private static let relativeSyncFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.unitsStyle = .full
+        return formatter
+    }()
+
+    private static let chronicleTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_Hans_CN")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    private static let chronicleMonthDayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_Hans_CN")
+        formatter.dateFormat = "M月d日"
+        return formatter
+    }()
+
+    @MainActor
+    private final class DerivedCache {
+        struct EntriesSummary {
+            let enabledCount: Int
+            let categoryCounts: [MemoryCategory: Int]
+            let hasRules: Bool
+            let activeSnippet: String?
+        }
+
+        private var cachedSummaryEntries: [MemoryEntry]?
+        private var cachedSummary = EntriesSummary(enabledCount: 0, categoryCounts: [:], hasRules: false, activeSnippet: nil)
+
+        private var cachedFilteredEntriesSource: [MemoryEntry]?
+        private var cachedFilteredCategory: MemoryCategory?
+        private var cachedFilteredEntries: [MemoryEntry] = []
+
+        private var cachedChronicleEntries: [MemoryEntry]?
+        private var cachedChronicleDay: Date?
+        private var cachedChronicleSections: [ChronicleSection] = []
+
+        func summary(for memory: MemoryStore) -> EntriesSummary {
+            let entries = memory.entries
+            if cachedSummaryEntries == entries {
+                return cachedSummary
+            }
+            var enabled = 0
+            var counts: [MemoryCategory: Int] = [:]
+            var hasRules = false
+            for entry in entries {
+                let nonEmpty = !entry.trimmedText.isEmpty
+                if entry.enabled && nonEmpty {
+                    enabled += 1
+                }
+                counts[entry.category, default: 0] += 1
+                if entry.category == .rule && nonEmpty {
+                    hasRules = true
+                }
+            }
+            let summary = EntriesSummary(
+                enabledCount: enabled,
+                categoryCounts: counts,
+                hasRules: hasRules,
+                activeSnippet: memory.activeContextSnippet()
+            )
+            cachedSummaryEntries = entries
+            cachedSummary = summary
+            return summary
+        }
+
+        func filteredEntries(for memory: MemoryStore, category: MemoryCategory?) -> [MemoryEntry] {
+            let entries = memory.entries
+            if cachedFilteredEntriesSource == entries && cachedFilteredCategory == category {
+                return cachedFilteredEntries
+            }
+            let value = memory.entries(in: category)
+            cachedFilteredEntriesSource = entries
+            cachedFilteredCategory = category
+            cachedFilteredEntries = value
+            return value
+        }
+
+        func chronicleSections(for memory: MemoryStore, now: Date = Date(), calendar: Calendar = .current) -> [ChronicleSection] {
+            let entries = memory.entries
+            let day = calendar.startOfDay(for: now)
+            if cachedChronicleEntries == entries && cachedChronicleDay == day {
+                return cachedChronicleSections
+            }
+            let value = memory.chronicleSections(relativeTo: now, calendar: calendar)
+            cachedChronicleEntries = entries
+            cachedChronicleDay = day
+            cachedChronicleSections = value
+            return value
+        }
+    }
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -4847,6 +5153,7 @@ struct MemoryHubView: View {
     @State private var editorMode: MemoryEditorMode? = nil
     @State private var showSnippetPreview = false
     @State private var expandedProvenanceIDs: Set<UUID> = []
+    @State private var derivedCache = DerivedCache()
 
     init(
         memory: MemoryStore,
@@ -4855,7 +5162,9 @@ struct MemoryHubView: View {
         onScrollMetricsChange: ((HubScrollMetrics) -> Void)? = nil,
         lifeRhythm: LifeRhythmStore? = nil,
         onAskAboutMemory: ((MemoryEntry) -> Void)? = nil,
-        initialDisplayMode: MemoryDisplayMode = .chronicle
+        initialDisplayMode: MemoryDisplayMode = .chronicle,
+        cloudSync: CloudSyncEngine? = nil,
+        onSyncNow: (() -> Void)? = nil
     ) {
         self.memory = memory
         self.addRequestTrigger = addRequestTrigger
@@ -4865,21 +5174,12 @@ struct MemoryHubView: View {
         self.hasExternalRhythm = lifeRhythm != nil
         self.onAskAboutMemory = onAskAboutMemory
         self._displayMode = State(initialValue: initialDisplayMode)
+        self._cloudSync = ObservedObject(wrappedValue: cloudSync ?? Self.fallbackCloudSync)
+        self.hasCloudSync = cloudSync != nil
+        self.onSyncNow = onSyncNow
     }
 
     private var palette: UltronPalette { UltronPalette(scheme: scheme) }
-
-    private var filteredEntries: [MemoryEntry] {
-        memory.entries(in: selectedCategory)
-    }
-
-    private var enabledCount: Int {
-        memory.enabledEntries.count
-    }
-
-    private var chronicleSections: [ChronicleSection] {
-        memory.chronicleSections()
-    }
 
     private var thisWeekRhythmCue: String? {
         guard hasExternalRhythm || !observedRhythm.effectiveSignals.isEmpty else { return nil }
@@ -4892,17 +5192,25 @@ struct MemoryHubView: View {
     }
 
     var body: some View {
+        let summary = derivedCache.summary(for: memory)
+
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 18) {
-                mastheadSection
+                mastheadSection(enabledCount: summary.enabledCount)
+                if hasCloudSync {
+                    cloudSyncCard
+                }
                 monochromeModeSegment
 
                 if displayMode == .chronicle {
-                    chronicleContent
+                    chronicleContent(sections: derivedCache.chronicleSections(for: memory))
                         .transition(.opacity)
                 } else {
-                    categoryContent
-                        .transition(.opacity)
+                    categoryContent(
+                        summary: summary,
+                        filteredEntries: derivedCache.filteredEntries(for: memory, category: selectedCategory)
+                    )
+                    .transition(.opacity)
                 }
             }
             .frame(maxWidth: 740, alignment: .leading)
@@ -4949,14 +5257,14 @@ struct MemoryHubView: View {
 
     // MARK: - Masthead & Minimalist Monochrome Mode Switch
 
-    private var mastheadSection: some View {
+    private func mastheadSection(enabledCount: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
-                    Image(systemName: "lock.shield")
+                    Image(systemName: "lock.icloud")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(Color.vermilion)
-                    Text("本机活记忆")
+                    Text("跨设备同步")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(palette.secondaryInk)
                 }
@@ -4976,7 +5284,7 @@ struct MemoryHubView: View {
             }
 
             HStack(alignment: .center, spacing: 12) {
-                Text("关于我")
+                Text("记忆与规则")
                     .font(.system(size: 30, weight: .semibold, design: .serif))
                     .foregroundStyle(palette.ink)
 
@@ -5005,13 +5313,162 @@ struct MemoryHubView: View {
                 .accessibilityLabel("新增个人记忆或规则")
             }
 
-            Text("所有记忆与行为规则仅存在这台设备本地，可随时追溯来源、逐条开关或撤销。")
+            Text("所有记忆与行为规则都会跨设备同步，可随时追溯来源、逐条开关或撤销。")
                 .font(.footnote)
                 .foregroundStyle(palette.secondaryInk)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.top, 2)
+    }
+
+    // MARK: - VPS Cloud Sync Status Card
+
+    private var isCloudSyncing: Bool {
+        cloudSync.status == .syncing
+    }
+
+    private var cloudSyncIcon: String {
+        switch cloudSync.status {
+        case .idle: return cloudSync.hasPendingChanges ? "icloud.and.arrow.up" : "icloud"
+        case .syncing: return "arrow.triangle.2.circlepath.icloud"
+        case .synced: return cloudSync.hasPendingChanges ? "icloud.and.arrow.up" : "checkmark.icloud"
+        case .offline: return "icloud.slash"
+        }
+    }
+
+    private var cloudSyncTint: Color {
+        switch cloudSync.status {
+        case .idle: return cloudSync.hasPendingChanges ? Color.amberWarm : palette.secondaryInk
+        case .syncing: return palette.secondaryInk
+        case .synced: return cloudSync.hasPendingChanges ? Color.amberWarm : Color.jade
+        case .offline: return Color.amberWarm
+        }
+    }
+
+    private var cloudSyncWash: Color {
+        switch cloudSync.status {
+        case .idle: return cloudSync.hasPendingChanges ? palette.amberWash : palette.surfaceSoft
+        case .syncing: return palette.surfaceSoft
+        case .synced: return cloudSync.hasPendingChanges ? palette.amberWash : palette.jadeWash
+        case .offline: return palette.amberWash
+        }
+    }
+
+    private var cloudSyncTitle: String {
+        if case .synced = cloudSync.status, cloudSync.hasPendingChanges {
+            return "等待同步"
+        }
+        return cloudSync.statusSummary
+    }
+
+    private var cloudSyncSubtitle: String {
+        switch cloudSync.status {
+        case .synced where !cloudSync.hasPendingChanges:
+            return "已同步至 VPS · 每日加密备份至 Google Drive"
+        case .syncing:
+            return "正在同步至私网 VPS · 每日加密备份至 Google Drive"
+        case .offline:
+            return "离线暂存，连网后自动同步至 VPS · 每日加密备份至 Google Drive"
+        case .synced, .idle:
+            return "私网 VPS 跨设备同步 · 每日加密备份至 Google Drive"
+        }
+    }
+
+    private func lastSyncedDescription(now: Date) -> String {
+        guard let lastSyncedAt = cloudSync.lastSyncedAt else { return "尚未完成首次同步" }
+        if now.timeIntervalSince(lastSyncedAt) < 60 { return "上次同步 · 刚刚" }
+        let relative = Self.relativeSyncFormatter.localizedString(for: lastSyncedAt, relativeTo: now)
+        return "上次同步 · \(relative)"
+    }
+
+    private var cloudSyncCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: cloudSyncIcon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(cloudSyncTint)
+                    .symbolEffect(.pulse, options: .repeating, isActive: isCloudSyncing && !reduceMotion)
+                    .frame(width: 34, height: 34)
+                    .background(cloudSyncWash, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentTransition(.symbolEffect(.replace))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(cloudSyncTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                        .contentTransition(.opacity)
+                    Text(cloudSyncSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryInk)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    guard !isCloudSyncing else { return }
+                    Haptics.tap()
+                    onSyncNow?()
+                } label: {
+                    HStack(spacing: 5) {
+                        if isCloudSyncing {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text("立即同步")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(isCloudSyncing ? palette.tertiaryInk : palette.ink)
+                    .padding(.horizontal, 11.5)
+                    .padding(.vertical, 7)
+                    .background(palette.surfaceSoft, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(palette.hairline, lineWidth: 0.7)
+                    )
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.95))
+                .disabled(isCloudSyncing || onSyncNow == nil)
+                .accessibilityLabel(isCloudSyncing ? "正在同步" : "立即同步至 VPS")
+            }
+
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                HStack(spacing: 5) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 10, weight: .medium))
+                    Text(lastSyncedDescription(now: context.date))
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                    if cloudSync.revision > 0 {
+                        Text("· 版本 \(cloudSync.revision)")
+                            .font(.caption2.monospacedDigit())
+                    }
+                }
+                .foregroundStyle(palette.tertiaryInk)
+            }
+
+            Rectangle()
+                .fill(palette.hairline)
+                .frame(height: 0.6)
+
+            Text("所有频道、任务、记忆、规则与语气设置都会跨设备同步至私网 VPS 并写入 Hermes USER.md，并由 VPS 每日加密备份至 Google Drive。")
+                .font(.footnote)
+                .foregroundStyle(palette.secondaryInk)
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 0.65)
+        )
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: cloudSync.status)
+        .accessibilityElement(children: .contain)
     }
 
     private var monochromeModeSegment: some View {
@@ -5062,12 +5519,12 @@ struct MemoryHubView: View {
     // MARK: - Mode 1: Dot-Style Chronicle Timeline
 
     @ViewBuilder
-    private var chronicleContent: some View {
-        let sections = chronicleSections
+    private func chronicleContent(sections: [ChronicleSection]) -> some View {
+        let rhythmCue = thisWeekRhythmCue
 
         if sections.isEmpty {
             VStack(spacing: 14) {
-                if let rhythmCue = thisWeekRhythmCue {
+                if let rhythmCue {
                     chronicleRhythmBadge(rhythmCue)
                         .padding(.bottom, 4)
                 }
@@ -5115,7 +5572,7 @@ struct MemoryHubView: View {
             let hasThisWeekSection = sections.contains(where: { $0.id == "this-week" })
 
             VStack(alignment: .leading, spacing: 22) {
-                if !hasThisWeekSection, let rhythmCue = thisWeekRhythmCue {
+                if !hasThisWeekSection, let rhythmCue {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("本周")
                             .font(.system(size: 18, weight: .semibold, design: .serif))
@@ -5128,7 +5585,7 @@ struct MemoryHubView: View {
                 ForEach(sections) { section in
                     chronicleSectionView(
                         section,
-                        rhythmCue: section.id == "this-week" ? thisWeekRhythmCue : nil
+                        rhythmCue: section.id == "this-week" ? rhythmCue : nil
                     )
                 }
             }
@@ -5417,13 +5874,16 @@ struct MemoryHubView: View {
 
     // MARK: - Mode 2: Category Ledger & Rules Management
 
-    private var categoryContent: some View {
+    private func categoryContent(
+        summary: DerivedCache.EntriesSummary,
+        filteredEntries: [MemoryEntry]
+    ) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            if let snippet = memory.activeContextSnippet() {
+            if let snippet = summary.activeSnippet {
                 plaintextPreviewCard(snippet)
             }
-            categoryFilterStrip
-            entriesSection
+            categoryFilterStrip(categoryCounts: summary.categoryCounts)
+            entriesSection(filteredEntries: filteredEntries, hasRules: summary.hasRules)
         }
     }
 
@@ -5480,7 +5940,7 @@ struct MemoryHubView: View {
         )
     }
 
-    private var categoryFilterStrip: some View {
+    private func categoryFilterStrip(categoryCounts: [MemoryCategory: Int]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 hubFilterPill(
@@ -5496,7 +5956,7 @@ struct MemoryHubView: View {
                     hubFilterPill(
                         title: category.rawValue,
                         icon: category.icon,
-                        count: memory.entries(in: category).count,
+                        count: categoryCounts[category, default: 0],
                         isSelected: selectedCategory == category
                     ) {
                         selectCategory(category)
@@ -5542,7 +6002,7 @@ struct MemoryHubView: View {
     }
 
     @ViewBuilder
-    private var entriesSection: some View {
+    private func entriesSection(filteredEntries: [MemoryEntry], hasRules: Bool) -> some View {
         if filteredEntries.isEmpty {
             VStack(spacing: 14) {
                 Image(systemName: selectedCategory?.icon ?? "sparkles")
@@ -5595,7 +6055,7 @@ struct MemoryHubView: View {
                         .foregroundStyle(palette.tertiaryInk)
                         .contentTransition(.numericText(value: Double(filteredEntries.count)))
                     Spacer()
-                    if selectedCategory != .rule && memory.rules.isEmpty {
+                    if selectedCategory != .rule && !hasRules {
                         Button {
                             Haptics.tap()
                             editorMode = .create(defaultCategory: .rule)
@@ -5681,17 +6141,13 @@ struct MemoryHubView: View {
     }
 
     private static func formatChronicleDate(_ date: Date, calendar: Calendar = .current) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_Hans_CN")
         if calendar.isDateInToday(date) {
-            formatter.dateFormat = "HH:mm"
-            return "今天 \(formatter.string(from: date))"
+            return "今天 \(chronicleTimeFormatter.string(from: date))"
         }
         if calendar.isDateInYesterday(date) {
             return "昨天"
         }
-        formatter.dateFormat = "M月d日"
-        return formatter.string(from: date)
+        return chronicleMonthDayFormatter.string(from: date)
     }
 }
 

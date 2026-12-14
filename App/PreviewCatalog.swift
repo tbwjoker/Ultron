@@ -37,6 +37,10 @@ enum PreviewScene: String {
     case v15DuetTasks = "v15-duet-tasks"
     case v15DotChronicle = "v15-dot-chronicle"
     case v15CalmEmpty = "v15-calm-empty"
+    case v200DuetChat = "v200-duet-chat"
+    case v200DuetDrawer = "v200-duet-drawer"
+    case v200CloudMemory = "v200-cloud-memory"
+    case v200DuetTasks = "v200-duet-tasks"
 
     static var current: PreviewScene? {
         let args = ProcessInfo.processInfo.arguments

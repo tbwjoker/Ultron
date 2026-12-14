@@ -208,7 +208,27 @@ final class LifeRhythmStore: ObservableObject {
             recomputeLateNightFlags()
             guard !isSuppressingPersistence else { return }
             persistScheduleIfNeeded()
+            if !isApplyingCloud {
+                onScheduleDidMutate?()
+            }
         }
+    }
+
+    /// Fired after every user-driven sleep schedule (quiet hours) change (never for cloud applies or storage reloads).
+    var onScheduleDidMutate: (() -> Void)?
+    private var isApplyingCloud = false
+
+    /// Applies an authoritative cloud sleep schedule (persisted locally) without triggering `onScheduleDidMutate`.
+    func applyCloudSchedule(_ incoming: SleepSchedule) {
+        let normalized = SleepSchedule(
+            bedtimeMinutes: incoming.bedtimeMinutes,
+            wakeMinutes: incoming.wakeMinutes,
+            gentleReminderEnabled: incoming.gentleReminderEnabled
+        )
+        guard normalized != schedule else { return }
+        isApplyingCloud = true
+        defer { isApplyingCloud = false }
+        schedule = normalized
     }
     @Published private(set) var signals: [LifeSignal] = []
     @Published private(set) var activeFocusName: String? = nil

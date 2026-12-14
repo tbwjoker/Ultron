@@ -193,18 +193,63 @@ struct UltronPalette: Equatable, Sendable {
         Color.vermilion.opacity(isDark ? 0.15 : 0.10)
     }
 
-    /// Active tab indicator pill inside the floating Liquid Glass Dock (plain inner surface over outer glass)
+    /// Active tab indicator pill inside the floating Liquid Glass Dock (plush frosted inner pill over outer glass)
     var dockActivePillFill: Color {
         isDark
-            ? Color.white.opacity(0.145)
-            : Color(red: 0.135, green: 0.128, blue: 0.120).opacity(0.085)
+            ? Color.white.opacity(0.165)
+            : Color(red: 0.135, green: 0.128, blue: 0.120).opacity(0.092)
     }
 
     var dockActivePillStroke: Color {
         isDark
-            ? Color.white.opacity(0.16)
-            : Color.white.opacity(0.76)
+            ? Color.white.opacity(0.20)
+            : Color.white.opacity(0.84)
     }
+
+    /// Claude Duet solid primary action circle fill in floating composers (deep ink in light, warm white in dark)
+    var composerActionFill: Color {
+        isDark
+            ? Color(red: 0.955, green: 0.946, blue: 0.928)
+            : Color(red: 0.095, green: 0.092, blue: 0.088)
+    }
+
+    /// Foreground symbol color inside `composerActionFill`
+    var composerActionForeground: Color {
+        isDark
+            ? Color(red: 0.094, green: 0.090, blue: 0.086)
+            : Color.white
+    }
+}
+
+// MARK: - Claude Duet Flagship Floating Dock & Composer Geometry
+
+enum UltronDockMetrics {
+    /// Bottom 3-tab Liquid Glass capsule height (full round pill)
+    static let barHeight: CGFloat = 58
+    /// Inner inset around the active pill inside the 58pt dock capsule (yields 48pt active pill)
+    static let barInnerPadding: CGFloat = 5
+    /// Selected inner pill height (`barHeight - 2 * barInnerPadding`)
+    static let activePillHeight: CGFloat = 48
+    /// Plush rounded icon point size inside the 3-tab dock
+    static let tabIconSize: CGFloat = 21.5
+    /// Accessibility-size icon point size when text label is also displayed
+    static let tabAccessibilityIconSize: CGFloat = 16
+    /// Standalone equal-height circular quick action button on the bottom right
+    static let trailingButtonSize: CGFloat = 58
+    /// Icon point size inside the trailing circular quick button
+    static let trailingIconSize: CGFloat = 21
+    /// Scroll-collapsed circular droplet button
+    static let dropletSize: CGFloat = 54
+    /// Icon point size inside the scroll-collapsed droplet
+    static let dropletIconSize: CGFloat = 20
+    /// Refined terracotta semantic notification dot diameter
+    static let badgeDotSize: CGFloat = 6
+    /// Floating Chat & Tasks composer capsule minimum height
+    static let composerMinHeight: CGFloat = 52
+    /// Full-round corner radius for the 52pt composer capsule
+    static let composerCornerRadius: CGFloat = 26
+    /// Solid circular mic/send action button inside the floating composer
+    static let composerActionSize: CGFloat = 38
 }
 
 // MARK: - Semantic Physical Motion Tokens
