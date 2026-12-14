@@ -761,6 +761,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @StateObject private var routineStore: RoutineStore
     @StateObject private var reminderActionStates: AssistantActionStateStore
     @State private var executingReminderActionKey: String? = nil
+    @State private var sendFlightLineID: UUID?
     @State private var routineTask: Task<Void, Never>?
     @State private var voiceEngineBox: VoiceEngineBox
     @State private var voiceCaptureState: VoiceCaptureEngine.CaptureState = .idle
@@ -3294,6 +3295,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .textSelection(.enabled)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10.5)
+                    .modifier(SendFlightStretch(active: line.id == sendFlightLineID && !reduceMotion) {
+                        sendFlightLineID = nil
+                    })
                     .background(
                         bubbleFill,
                         in: RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -10119,6 +10123,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         Haptics.tap()
         let wasEmpty = lines.isEmpty
         let userLine = Line(mine: true, text: s)
+        sendFlightLineID = userLine.id
         let sendNow = Date()
         lineTimestamps[userLine.id] = sendNow
 
@@ -14241,6 +14246,31 @@ private struct TabPagerPageModifier: ViewModifier {
                 view.opacity(reduceMotion ? (isSelected ? 1 : 0) : 1)
             }
             .offset(x: reduceMotion ? 0 : CGFloat(tabIndex - selectedIndex) * pageWidth)
+    }
+}
+
+// MARK: - Sent Bubble Flight
+
+/// A just-sent bubble starts about as wide as the composer it left and settles to its own size.
+private struct SendFlightStretch: ViewModifier {
+    let onLanded: () -> Void
+    @State private var width: CGFloat?
+
+    init(active: Bool, onLanded: @escaping () -> Void) {
+        self.onLanded = onLanded
+        _width = State(initialValue: active ? 270 : nil)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .frame(minWidth: width, alignment: .leading)
+            .onAppear {
+                guard width != nil else { return }
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                    width = 0
+                }
+                onLanded()
+            }
     }
 }
 
