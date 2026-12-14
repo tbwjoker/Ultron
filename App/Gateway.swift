@@ -804,6 +804,12 @@ import CryptoKit
         defer {deadline?.cancel()}
         do {
             let ws=try await open()
+            // Archiving leaves an opened session live, and the server refuses to delete a live one.
+            let active=try await request(ws,"session.active_list",[:])
+            for row in active["sessions"] as? [Object] ?? [] where row["session_key"] as? String==id {
+                guard let runtime=row["id"] as? String else {throw GateError.invalid}
+                _=try await request(ws,"session.close",["session_id":runtime])
+            }
             let result=try await request(ws,"session.delete",["session_id":id])
             guard result["deleted"] as? String==id else {throw GateError.invalid}
             openings[id]=nil
