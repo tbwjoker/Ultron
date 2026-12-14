@@ -1013,6 +1013,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         return .vermilion
     }
 
+    private var activeUserBubbleBackground: Color {
+        activeCustomChannelAppearance == nil
+            ? palette.userBubble
+            : activeChannelTint.userBubbleBackground(for: theme)
+    }
+
     private var activeCustomChannelAppearance: (name: String, icon: String, tint: ChannelTint)? {
         if let profile = activeChannelProfile {
             guard !profile.isPrimary else { return nil }
@@ -3568,7 +3574,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let parsed = memo.parsed
         let quotedText = memo.quote
         let displayBody = memo.displayBody
-        let bubbleFill = palette.userBubble
+        let bubbleFill = activeUserBubbleBackground
         let bubbleBorder = palette.isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.02)
         let hasAttachments = !parsed.attachments.isEmpty
         let isContextExpanded = expandedContextLineIDs.contains(line.id)
@@ -4138,7 +4144,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10.5)
                 .background(
-                    palette.userBubble,
+                    activeUserBubbleBackground,
                     in: RoundedRectangle(cornerRadius: 22, style: .continuous)
                 )
                 .overlay(
