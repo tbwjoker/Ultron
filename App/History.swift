@@ -679,8 +679,17 @@ struct Conversation: Identifiable {
         let q=query.trimmingCharacters(in:.whitespacesAndNewlines)
         return q.isEmpty || [label,opening,answer].compactMap{$0}.contains{$0.localizedCaseInsensitiveContains(q)}
     }
+    /// Hermes prefixes a scheduled run's prompt with its own instructions; show only what was asked.
+    static func withoutCronPreamble(_ raw:String) -> String {
+        guard raw.hasPrefix("[IMPORTANT: You are running as a scheduled cron job.") else {return raw}
+        guard let time=raw.range(of:"[CURRENT RUN TIME:"),
+              let end=raw.range(of:"]\n\n",range:time.upperBound..<raw.endIndex),
+              end.upperBound<raw.endIndex else {return "定时任务"}
+        return String(raw[end.upperBound...])
+    }
     static func clean(_ value:Any?) -> String? {
-        guard let raw=value as? String else {return nil}
+        guard let original=value as? String else {return nil}
+        let raw=withoutCronPreamble(original)
         let parsed = StructuredUserMessage.parse(raw)
         let source = parsed.kind == .plain ? raw : parsed.previewTitle
         let text=source.split(whereSeparator:{$0.isWhitespace}).joined(separator:" ")
@@ -724,7 +733,7 @@ struct Transcript {
                 return kind.contains("image") ? "[图片]" : nil
             }.joined(separator:"\n")
             guard let txt,!txt.isEmpty else {return nil}
-            return Line(mine:role=="user",text:txt)
+            return Line(mine:role=="user",text:role=="user" ? Conversation.withoutCronPreamble(txt) : txt)
         }
     }
 }

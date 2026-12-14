@@ -839,6 +839,11 @@ final class Fixture {
             precondition(!RoutineDateCodec.matchesLocalNextDailyRun(serverNextRunAt: utcMismatch, targetTime: targetTime, referenceDates: [refNow], tolerance: 120, calendar: shanghaiCal))
         }
         print("PASS cron.manage list/pause/resume/remove/add, inbox.list/read, error propagation & ISO8601/cron timezone check")
+        let preamble = "[IMPORTANT: You are running as a scheduled cron job. Rules.]\n\n[CURRENT RUN TIME: Monday, 2026-12-14 19:55 CST (UTC+08:00)]\n\n喝水"
+        precondition(Conversation.withoutCronPreamble(preamble) == "喝水")
+        precondition(Conversation.withoutCronPreamble("[IMPORTANT: You are running as a scheduled cron job. DELIVERY") == "定时任务")
+        precondition(Conversation.withoutCronPreamble("普通消息") == "普通消息")
+        print("PASS scheduled-run preamble hidden")
 
         // 5. StructuredUserMessage parser (all 4 kinds, old & new orders) + Conversation.clean
         let plainMsg = StructuredUserMessage.parse("帮我看看 array[0] 和 [图片] 是什么")
