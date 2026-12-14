@@ -902,7 +902,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var taskThreadIDByLineID: [UUID: UUID] = [:]
     @State private var dismissedCandidateLineIDs: Set<UUID> = []
     @State private var inAppBrowserItem: InAppBrowserItem?
-    @State private var confirmArchiveCurrent = false
     @State private var toastNotice: ToastNotice?
     @State private var toastTask: Task<Void, Never>?
 
@@ -1705,16 +1704,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .ignoresSafeArea()
             }
             #endif
-            .alert("移入垃圾桶？", isPresented: $confirmArchiveCurrent) {
-                Button("取消", role: .cancel) {}
-                Button("移入垃圾桶", role: .destructive) {
-                    if let id = activeSessionID {
-                        archiveConversation(activeConversationSnapshot(for: id), true)
-                    }
-                }
-            } message: {
-                Text("当前对话会在 Hermes 服务器上归档，你可以随时在垃圾桶中恢复。")
-            }
     }
 
     private var drawerStageContainer: some View {
@@ -2385,85 +2374,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .accessibilityLabel("当前频道：\(custom.name)")
             .accessibilityHint("轻点进入频道主页")
         } else if live {
-            let docCount = activeHubDocumentCount
-            Menu {
-                Section(centerMenuTitle) {
-                    Button {
-                        openChannelHome(fromMenu: true)
-                    } label: {
-                        Label(
-                            docCount > 0 ? "频道主页与文档（\(docCount)）" : "频道主页与文档",
-                            systemImage: "square.grid.2x2"
-                        )
-                    }
-
-                    if activeSessionID != nil {
-                        Button {
-                            openEditCurrentChannel()
-                        } label: {
-                            Label(
-                                activeChannelProfile == nil ? "设为频道" : "编辑频道",
-                                systemImage: activeChannelProfile == nil ? "folder.badge.plus" : "slider.horizontal.3"
-                            )
-                        }
-                        .disabled(isSending)
-
-                        if activeChannelProfile?.isPrimary != true {
-                            Button {
-                                setCurrentAsPrimary()
-                            } label: {
-                                Label("设为主频道", systemImage: "star")
-                            }
-                            .disabled(isSending)
-                        }
-
-                        Button {
-                            if isPreviewMode {
-                                showToast("对话已是最新状态")
-                            } else {
-                                restore()
-                            }
-                        } label: {
-                            Label("重新同步", systemImage: "arrow.clockwise")
-                        }
-                        .disabled(isSending)
-                    } else if pendingChannel != nil {
-                        Button {
-                            openEditPendingChannel()
-                        } label: {
-                            Label("编辑频道", systemImage: "slider.horizontal.3")
-                        }
-                        .disabled(isSending)
-                    }
-
-                    Button {
-                        openCreateChannel()
-                    } label: {
-                        Label("新建频道", systemImage: "folder.badge.plus")
-                    }
-                    .disabled(isSending)
-                }
-
-                if activeSessionID != nil && !lines.isEmpty {
-                    Section {
-                        Button(role: .destructive) {
-                            confirmArchiveCurrent = true
-                        } label: {
-                            Label("移入垃圾桶", systemImage: "archivebox")
-                        }
-                        .disabled(isSending)
-                    }
-                }
+            Button {
+                Haptics.soft()
+                capabilitiesShortcutsInitialExpanded = false
+                capabilitiesSheet = .bridge
             } label: {
-                primaryChannelTopCapsule
+                centerEmblemVisual
             }
-            #if os(macOS)
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            #endif
+            .buttonStyle(PressScaleStyle(scale: 0.92))
             .ultronGlassID("top-center", in: headerGlassNS)
             .ultronGlassTransition(.matchedGeometry)
-            .accessibilityLabel("当前主频道：\(primaryCapsuleTitle)")
+            .accessibilityLabel("Ultron 连接与能力")
         } else {
             Button {
                 Haptics.soft()
@@ -2483,40 +2404,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             return customName.isEmpty ? ChannelStore.primaryChannelName : customName
         }
         return ChannelStore.primaryChannelName
-    }
-
-    private var primaryChannelTopCapsule: some View {
-        HStack(spacing: 8) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                    .fill(palette.vermilionWash)
-                AssistantMark(mode: centerMarkMode)
-                    .frame(width: 17, height: 17)
-            }
-            .frame(width: 24, height: 24)
-            .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 0.5) {
-                Text(verbatim: primaryCapsuleTitle)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-
-                if let sub = centerCapsuleSubtitle {
-                    Text(verbatim: sub.text)
-                        .font(.system(size: 11, weight: sub.isAttention ? .medium : .regular))
-                        .foregroundStyle(sub.isAttention ? centerAttentionTint : palette.secondaryInk)
-                        .lineLimit(1)
-                        .contentTransition(.opacity)
-                }
-            }
-        }
-        .padding(.leading, 10)
-        .padding(.trailing, 14)
-        .frame(height: 44)
-        .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
-        .contentShape(Capsule())
-        .frame(maxWidth: 166)
     }
 
     private func customChannelTopCapsule(_ custom: (name: String, icon: String, tint: ChannelTint)) -> some View {
@@ -2584,13 +2471,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
         .contentShape(Capsule())
         .frame(maxWidth: 166)
-    }
-
-    private var centerMenuTitle: String {
-        if activeChannelProfile?.isPrimary == true {
-            return "\(activeTitleText) · 主频道"
-        }
-        return activeTitleText
     }
 
     private var rightTopControlCluster: some View {

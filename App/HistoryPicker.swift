@@ -539,11 +539,6 @@ struct HistoryPicker: View {
                     ? EdgeInsets(top: 8, leading: 18, bottom: 8, trailing: 18)
                     : EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
             )
-            .contextMenu {
-                if let primaryItem = model.primaryItem {
-                    primaryContextMenu(for: primaryItem)
-                }
-            }
 
             // 2. Project channels + legacy conversations folded in as channels (tree guide).
             ForEach(Array(treeEntries.enumerated()), id: \.element.id) { idx, entry in
@@ -701,9 +696,7 @@ struct HistoryPicker: View {
                             : EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
                     )
                     .contextMenu {
-                        if isPrimaryEntry {
-                            primaryContextMenu(for: entry.item)
-                        } else {
+                        if !isPrimaryEntry {
                             conversationContextMenu(for: entry.item, profile: entry.profile)
                         }
                     }
@@ -826,37 +819,8 @@ struct HistoryPicker: View {
     }
 
     @ViewBuilder
-    private func primaryContextMenu(for item: Conversation) -> some View {
-        Section {
-            Button {
-                Haptics.tap()
-                if let onEditInstructions {
-                    onEditInstructions(item)
-                } else {
-                    editChannel(item)
-                }
-            } label: {
-                Label("指令", systemImage: "doc.text")
-            }
-
-            Button {
-                Haptics.tap()
-                if let onCustomizeChannel {
-                    onCustomizeChannel(item)
-                } else {
-                    editChannel(item)
-                }
-            } label: {
-                Label("自定义 #\(ChannelStore.primaryChannelName)", systemImage: "square.and.pencil")
-            }
-        }
-    }
-
-    @ViewBuilder
     private func conversationContextMenu(for item: Conversation, profile: ChannelProfile?) -> some View {
-        if profile?.isPrimary == true {
-            primaryContextMenu(for: item)
-        } else {
+        if profile?.isPrimary != true {
             Section {
                 Button {
                     Haptics.tap()
