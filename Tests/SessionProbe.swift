@@ -3416,6 +3416,176 @@ final class Fixture {
             precondition(DocumentStreamSplitter.split(inlineLTInStream, isStreaming: true).streamingDoc?.content == "if a <")
         }
         print("PASS P2-6 XML self-closing tags, quoted slash attributes & final-mode vs streaming-mode boundary safety")
+
+        // 14. ReminderActions: ultron-action extraction (streaming unclosed, malformed JSON, unknown types, >5 cap),
+        // reminder matching rules, UserDefaults persistence cap (200), and StructuredUserMessage hiding `[本机操作说明]`.
+        do {
+            // 14a. Extraction: complete + create (with & without due) + normal code block preserved
+            let mixedReply = """
+            好的，确认后我帮你处理这两条提醒。
+
+            ```swift
+            let keep = true
+            ```
+
+            ```ultron-action
+            {"type":"complete_reminder","title":"买牛奶"}
+            ```
+
+            ```ultron-action
+            {"type":"create_reminder","title":"提交报销","due":"2026-12-15T09:00:00+08:00"}
+            ```
+
+            ```ultron-action
+            {"type":"create_reminder","title":"买咖啡豆"}
+            ```
+            """
+            let parsedMixed = AssistantActions.extract(mixedReply)
+            precondition(!parsedMixed.display.contains("ultron-action") && !parsedMixed.display.contains("complete_reminder"))
+            precondition(parsedMixed.display.contains("好的，确认后我帮你处理这两条提醒。") && parsedMixed.display.contains("let keep = true"))
+            precondition(parsedMixed.actions.count == 3)
+            if case .completeReminder(let t0) = parsedMixed.actions[0].kind {
+                precondition(t0 == "买牛奶")
+            } else {
+                fatalError("expected completeReminder at index 0")
+            }
+            if case .createReminder(let t1, let due1, let hasTime1) = parsedMixed.actions[1].kind {
+                precondition(t1 == "提交报销" && due1 != nil && hasTime1)
+            } else {
+                fatalError("expected createReminder with due at index 1")
+            }
+            if case .createReminder(let t2, let due2, _) = parsedMixed.actions[2].kind {
+                precondition(t2 == "买咖啡豆" && due2 == nil)
+            } else {
+                fatalError("expected createReminder without due at index 2")
+            }
+
+            // 14b. Unclosed streaming block & partial opening fence are hidden completely
+            let streamingUnclosed = "好的，这就安排：\n\n```ultron-action\n{\"type\":\"complete_reminder\",\"title\":\"半截"
+            let parsedStreaming = AssistantActions.extract(streamingUnclosed)
+            precondition(parsedStreaming.display == "好的，这就安排：" && parsedStreaming.actions.isEmpty)
+
+            let partialFence = "好的\n```ultron-"
+            let parsedPartialFence = AssistantActions.extract(partialFence)
+            precondition(parsedPartialFence.display == "好的" && parsedPartialFence.actions.isEmpty)
+
+            // 14c. Malformed JSON, unknown type, missing title are stripped & ignored; max 5 actions cap
+            let noisyReply = """
+            已整理：
+            ```ultron-action
+            {bad json
+            ```
+            ```ultron-action
+            {"type":"delete_everything","title":"危险"}
+            ```
+            ```ultron-action
+            {"type":"complete_reminder","title":"   "}
+            ```
+            ```ultron-action
+            {"type":"create_reminder","title":"任务1"}
+            ```
+            ```ultron-action
+            {"type":"create_reminder","title":"任务2"}
+            ```
+            ```ultron-action
+            {"type":"create_reminder","title":"任务3"}
+            ```
+            ```ultron-action
+            {"type":"create_reminder","title":"任务4"}
+            ```
+            ```ultron-action
+            {"type":"create_reminder","title":"任务5"}
+            ```
+            ```ultron-action
+            {"type":"create_reminder","title":"任务6"}
+            ```
+            """
+            let parsedNoisy = AssistantActions.extract(noisyReply)
+            precondition(parsedNoisy.display == "已整理：" && parsedNoisy.actions.count == 5)
+            precondition(parsedNoisy.actions.map(\.title) == ["任务1", "任务2", "任务3", "任务4", "任务5"])
+
+            // 14d. Matching rules: exact first, then case/whitespace-insensitive unique contains; 0 or >1 -> nil
+            let pool = [
+                ReminderActionItem(id: "r1", title: "买牛奶"),
+                ReminderActionItem(id: "r2", title: "去超市买牛奶和面包"),
+                ReminderActionItem(id: "r3", title: "Send Weekly Report"),
+                ReminderActionItem(id: "r4", title: "交水费"),
+                ReminderActionItem(id: "r5", title: "交电费")
+            ]
+            precondition(AssistantActions.matchReminder(title: "买牛奶", in: pool)?.id == "r1")
+            precondition(AssistantActions.matchReminder(title: "send   weekly report", in: pool)?.id == "r3")
+            precondition(AssistantActions.matchReminder(title: "WEEKLY", in: pool)?.id == "r3")
+            precondition(AssistantActions.matchReminder(title: "面包", in: pool)?.id == "r2")
+            precondition(AssistantActions.matchReminder(title: "交", in: pool) == nil)
+            precondition(AssistantActions.matchReminder(title: "交水费和网费", in: pool) == nil)
+            precondition(AssistantActions.matchReminder(title: "不存在的提醒", in: pool) == nil)
+            let dupPool = [
+                ReminderActionItem(id: "d1", title: "开会"),
+                ReminderActionItem(id: "d2", title: "开会")
+            ]
+            precondition(AssistantActions.matchReminder(title: "开会", in: dupPool) == nil)
+
+            // 14e. Prompt instruction generator + trigger condition + StructuredUserMessage hiding `[本机操作说明]`
+            precondition(!AssistantActions.shouldAppendReminderInstructions(remindersAuthorized: false, attachedLocalSchedule: true, userText: "勾掉提醒"))
+            precondition(!AssistantActions.shouldAppendReminderInstructions(remindersAuthorized: true, attachedLocalSchedule: false, userText: "今天天气不错"))
+            precondition(AssistantActions.shouldAppendReminderInstructions(remindersAuthorized: true, attachedLocalSchedule: true, userText: "今天怎么安排"))
+            precondition(AssistantActions.shouldAppendReminderInstructions(remindersAuthorized: true, attachedLocalSchedule: false, userText: "帮我勾掉买牛奶"))
+
+            let manyReminders = (1...25).map { idx in
+                ReminderActionItem(id: "m\(idx)", title: "待办\(idx)", dueDate: idx == 1 ? RoutineDateCodec.parseISO8601("2026-12-15T09:00:00+08:00") : nil)
+            }
+            let instructionBlock = AssistantActions.buildReminderInstruction(reminders: manyReminders)
+            precondition(instructionBlock.hasPrefix("[本机操作说明]\n"))
+            precondition(!instructionBlock.contains("\n\n"))
+            precondition(instructionBlock.contains("待办20") && !instructionBlock.contains("待办21") && instructionBlock.contains("其余 5 条已省略"))
+
+            let userWithOnlyInstruction = "帮我把买牛奶这个提醒勾掉\n\n\(instructionBlock)"
+            let parsedHiddenOnly = StructuredUserMessage.parse(userWithOnlyInstruction)
+            precondition(parsedHiddenOnly.displayText == "帮我把买牛奶这个提醒勾掉")
+            precondition(parsedHiddenOnly.attachments.isEmpty && parsedHiddenOnly.summaryLabel == nil)
+            precondition(parsedHiddenOnly.previewTitle == "帮我把买牛奶这个提醒勾掉")
+            precondition(Conversation.clean(userWithOnlyInstruction) == "帮我把买牛奶这个提醒勾掉")
+
+            let userWithContextAndInstruction = """
+            帮我看下今天要做什么
+
+            [本机脱敏全景上下文]
+            【今日日程】
+            - 10:00 评审
+
+            \(instructionBlock)
+            """
+            let parsedCombined = StructuredUserMessage.parse(userWithContextAndInstruction)
+            precondition(parsedCombined.displayText == "帮我看下今天要做什么")
+            precondition(parsedCombined.attachments.count == 1 && parsedCombined.attachments[0].title == "今日端侧上下文")
+            precondition(parsedCombined.summaryLabel == "已附带今日端侧上下文")
+            precondition(Conversation.clean(userWithContextAndInstruction) == "帮我看下今天要做什么")
+
+            let inlineActionHeaderMention = StructuredUserMessage.parse("请问 [本机操作说明] 是什么格式？")
+            precondition(inlineActionHeaderMention.kind == .plain && inlineActionHeaderMention.displayText == "请问 [本机操作说明] 是什么格式？")
+
+            // 14f. UserDefaults persistence & 200-entry cap
+            let actionSuiteName = "app.zhaoxi.ultron.actions.test.\(UUID().uuidString)"
+            let actionDefaults = UserDefaults(suiteName: actionSuiteName)!
+            defer { actionDefaults.removePersistentDomain(forName: actionSuiteName) }
+
+            let k1 = AssistantActions.storageKey(sessionID: "sess-a", rawBlock: #"{"type":"complete_reminder","title":"买牛奶"}"#)
+            let k1Same = AssistantActions.storageKey(sessionID: "sess-a", rawBlock: " {\"type\":\"complete_reminder\",\"title\":\"买牛奶\"}\r\n")
+            let kOtherSession = AssistantActions.storageKey(sessionID: "sess-b", rawBlock: #"{"type":"complete_reminder","title":"买牛奶"}"#)
+            precondition(k1 == k1Same && k1 != kOtherSession)
+
+            let store1 = AssistantActionStateStore(inMemory: false, defaults: actionDefaults)
+            for idx in 0..<205 {
+                let k = AssistantActions.storageKey(sessionID: "sess-cap", rawBlock: "{\"type\":\"create_reminder\",\"title\":\"t\(idx)\"}")
+                store1.setStatus(.created, forKey: k)
+            }
+            precondition(store1.persistedCount == AssistantActionStateStore.maxPersistedCount)
+            let store2 = AssistantActionStateStore(inMemory: false, defaults: actionDefaults)
+            let oldestKey = AssistantActions.storageKey(sessionID: "sess-cap", rawBlock: "{\"type\":\"create_reminder\",\"title\":\"t0\"}")
+            let newestKey = AssistantActions.storageKey(sessionID: "sess-cap", rawBlock: "{\"type\":\"create_reminder\",\"title\":\"t204\"}")
+            precondition(store2.status(forKey: oldestKey) == nil && store2.status(forKey: newestKey) == .created)
+        }
+        print("PASS ReminderActions extract, matchReminder, UserDefaults cap & StructuredUserMessage [本机操作说明] hiding")
     }
 }
 

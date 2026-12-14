@@ -307,8 +307,10 @@ enum UltronMessageMemo {
     }
 
     struct ParsedAssistantPayload: Equatable, Sendable {
+        let displayText: String
         let split: DocumentStreamSplitter.SplitResult
         let heuristicCandidate: DocumentStreamSplitter.ExtractedDocDraft?
+        let actions: [AssistantAction]
     }
 
     private final class PayloadBox {
@@ -423,18 +425,25 @@ enum UltronMessageMemo {
             if let hit = streamingSlot.get(lineID: lineID, text: text) {
                 return hit
             }
+            let extracted = AssistantActions.extract(text)
+            let display = extracted.display
             let split: DocumentStreamSplitter.SplitResult
-            if text.utf8.contains(0x3C) {
-                split = DocumentStreamSplitter.split(text, isStreaming: true)
+            if display.utf8.contains(0x3C) {
+                split = DocumentStreamSplitter.split(display, isStreaming: true)
             } else {
                 split = DocumentStreamSplitter.SplitResult(
-                    prose: text,
+                    prose: display,
                     completedDocs: [],
                     streamingDoc: nil,
                     hasAnyDocumentMarkup: false
                 )
             }
-            let payload = ParsedAssistantPayload(split: split, heuristicCandidate: nil)
+            let payload = ParsedAssistantPayload(
+                displayText: display,
+                split: split,
+                heuristicCandidate: nil,
+                actions: extracted.actions
+            )
             streamingSlot.set(lineID: lineID, text: text, payload: payload)
             return payload
         }
@@ -443,11 +452,18 @@ enum UltronMessageMemo {
         if let hit = assistantCache.object(forKey: key) {
             return hit.value
         }
-        let split = DocumentStreamSplitter.split(text, isStreaming: false)
+        let extracted = AssistantActions.extract(text)
+        let display = extracted.display
+        let split = DocumentStreamSplitter.split(display, isStreaming: false)
         let candidate: DocumentStreamSplitter.ExtractedDocDraft? = split.hasAnyDocumentMarkup
             ? nil
-            : DocumentStreamSplitter.detectHeuristicCandidate(in: text)
-        let payload = ParsedAssistantPayload(split: split, heuristicCandidate: candidate)
+            : DocumentStreamSplitter.detectHeuristicCandidate(in: display)
+        let payload = ParsedAssistantPayload(
+            displayText: display,
+            split: split,
+            heuristicCandidate: candidate,
+            actions: extracted.actions
+        )
         assistantCache.setObject(AssistantPayloadBox(payload), forKey: key, cost: text.utf8.count)
         return payload
     }
@@ -761,6 +777,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @StateObject private var documentStore: DocumentStore
     @StateObject private var lifeRhythm: LifeRhythmStore
     @StateObject private var routineStore: RoutineStore
+    @StateObject private var reminderActionStates: AssistantActionStateStore
+    @State private var executingReminderActionKey: String? = nil
     @State private var routineTask: Task<Void, Never>?
     @State private var voiceEngineBox: VoiceEngineBox
     @State private var voiceCaptureState: VoiceCaptureEngine.CaptureState = .idle
@@ -903,6 +921,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         _documentStore = StateObject(wrappedValue: DocumentStore(inMemory: inMemory))
         _lifeRhythm = StateObject(wrappedValue: LifeRhythmStore(inMemory: inMemory))
         _routineStore = StateObject(wrappedValue: RoutineStore(inMemory: inMemory))
+        _reminderActionStates = StateObject(wrappedValue: AssistantActionStateStore(inMemory: inMemory))
         _voiceEngineBox = State(initialValue: VoiceEngineBox(inMemory: inMemory))
         _snapshotCache = StateObject(wrappedValue: SnapshotCache(inMemory: inMemory))
     }
@@ -3512,6 +3531,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             return items
         }()
         let cleanProse = split.prose.trimmingCharacters(in: .whitespacesAndNewlines)
+        let assistantActions: [AssistantAction] = streamingThis ? [] : assistantMemo.actions
         let showBubbleContent = !cleanProse.isEmpty
             || split.streamingDoc != nil
             || !chipDocs.isEmpty
@@ -3670,6 +3690,39 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         createTaskFromAssistantReply(line, status: .awaitingReview)
                     } label: {
                         Label("标记待审阅", systemImage: "clock.badge.questionmark")
+                    }
+                }
+                .padding(.trailing, 12)
+            }
+
+            if !assistantActions.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(assistantActions) { action in
+                        // Keyed by the whole reply so a later identical request gets its own card.
+                        let stateKey = AssistantActions.storageKey(
+                            sessionID: activeSessionID,
+                            rawBlock: assistantMemo.displayText + "\n" + action.rawBlock
+                        )
+                        let matchedTitle: String? = {
+                            guard case .completeReminder(let title) = action.kind else { return nil }
+                            return AssistantActions.matchReminder(
+                                title: title,
+                                in: (contextBridge.snapshot?.pendingReminders ?? []).map(ReminderActionItem.init)
+                            )?.title
+                        }()
+                        ReminderActionCardView(
+                            action: action,
+                            matchedTitle: matchedTitle,
+                            status: reminderActionStates.status(forKey: stateKey),
+                            isExecuting: executingReminderActionKey == stateKey,
+                            palette: palette,
+                            onConfirm: {
+                                executeReminderAction(action, stateKey: stateKey)
+                            },
+                            onIgnore: {
+                                ignoreReminderAction(stateKey: stateKey)
+                            }
+                        )
                     }
                 }
                 .padding(.trailing, 12)
@@ -6792,14 +6845,20 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             cachedFollowUpChips = []
             return
         }
-        let split = UltronMessageMemo.assistantPayload(
+        let assistantMemo = UltronMessageMemo.assistantPayload(
             for: last.id,
             text: last.text,
             isStreaming: false
-        ).split
-        let suggestionSource = split.prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? last.text
-            : split.prose
+        )
+        let proseTrimmed = assistantMemo.split.prose.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suggestionSource = proseTrimmed.isEmpty
+            ? assistantMemo.displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+            : proseTrimmed
+        guard !suggestionSource.isEmpty else {
+            cachedFollowUpLineID = nil
+            cachedFollowUpChips = []
+            return
+        }
         cachedFollowUpLineID = last.id
         cachedFollowUpChips = FollowUpEngine.suggestions(
             for: suggestionSource,
@@ -6872,14 +6931,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             let memo = UltronMessageMemo.userPayload(for: line.text, splitQuote: Self.splitQuotedReply)
             cleanedSource = memo.displayBody
         } else {
-            let split = UltronMessageMemo.assistantPayload(
+            let assistantMemo = UltronMessageMemo.assistantPayload(
                 for: line.id,
                 text: line.text,
                 isStreaming: false
-            ).split
-            cleanedSource = split.prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? line.text
-                : split.prose
+            )
+            let proseTrimmed = assistantMemo.split.prose.trimmingCharacters(in: .whitespacesAndNewlines)
+            cleanedSource = proseTrimmed.isEmpty
+                ? assistantMemo.displayText
+                : proseTrimmed
         }
         let collapsed = cleanedSource
             .replacingOccurrences(of: "```", with: "")
@@ -8743,7 +8803,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             send(overrideText: prompt, attachContextChips: false)
 
         case .createTask(let title, let note):
-            let preview = sourceLine.map { Self.compactLinePreview($0.text) }
+            let preview = sourceLine.map { Self.compactLinePreview(AssistantActions.extract($0.text).display) }
             guard let created = taskStore.addTask(
                 title: title,
                 note: note,
@@ -8780,15 +8840,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 attachContextChips: false
             )
         } else {
-            let preview = Self.compactLinePreview(line.text, limit: 110)
+            let displayText = AssistantActions.extract(line.text).display
+            let preview = Self.compactLinePreview(displayText, limit: 110)
             let prompt = "[引用消息]\n> \(preview)\n\n请把上面这条回复精简重述成 3 条以内核心要点，结论先行。"
             send(overrideText: prompt, attachContextChips: false)
         }
     }
 
     private func createTaskFromAssistantReply(_ line: Line, status: UltronTaskStatus) {
-        let draftTask = Self.extractTaskFromReply(line.text, channelName: activeChannelDisplayName)
-        let preview = Self.compactLinePreview(line.text)
+        let displayText = AssistantActions.extract(line.text).display
+        let draftTask = Self.extractTaskFromReply(displayText, channelName: activeChannelDisplayName)
+        let preview = Self.compactLinePreview(displayText)
         guard let created = taskStore.addTask(
             title: draftTask.title,
             note: draftTask.note,
@@ -10011,11 +10073,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             composedSections.append("【频道背景 · \(staged.name)】\n\(staged.note.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
 
+        var attachedLocalScheduleContext = false
         if attachContextChips {
             if attachLocalSchedule && contextBridge.hasAnyAuthorization,
                let summary = contextBridge.snapshot?.formattedPanoramicSummary(rhythm: lifeRhythm),
                !summary.isEmpty {
                 composedSections.append("[本机脱敏全景上下文]\n\(summary)")
+                attachedLocalScheduleContext = true
             }
             if attachPersonalMemory {
                 if !memoryStore.enabledPreferenceEntries.isEmpty,
@@ -10045,6 +10109,20 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             if let channelRulesSnippet, !channelRulesSnippet.isEmpty {
                 composedSections.append(channelRulesSnippet)
             }
+        }
+        let didAttachLocalSchedule = attachedLocalScheduleContext
+            || leadUserText.contains("[本机脱敏")
+            || leadUserText.contains("[本机今明上下文参考]")
+        if revisionContext == nil,
+           AssistantActions.shouldAppendReminderInstructions(
+               remindersAuthorized: contextBridge.remindersAccess == .authorized,
+               attachedLocalSchedule: didAttachLocalSchedule,
+               userText: raw
+           ) {
+            let instruction = AssistantActions.buildReminderInstruction(
+                reminders: contextBridge.snapshot?.pendingReminders ?? []
+            )
+            composedSections.append(instruction)
         }
         let s = composedSections.joined(separator: "\n\n")
 
@@ -10524,9 +10602,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     ? lines[replyIndex]
                     : lines.last(where: { !$0.mine })
                 let finalReplyText = replyLine?.text ?? ""
-                let finalSplit = DocumentStreamSplitter.split(finalReplyText, isStreaming: false)
+                let finalDisplayText = AssistantActions.extract(finalReplyText).display
+                let finalSplit = DocumentStreamSplitter.split(finalDisplayText, isStreaming: false)
                 let cleanReplyPreview = finalSplit.prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? (finalSplit.completedDocs.first.map { "📄 \($0.title)" } ?? finalReplyText)
+                    ? (finalSplit.completedDocs.first.map { "📄 \($0.title)" } ?? finalDisplayText)
                     : finalSplit.prose
                 bindSessionIdentityOnceIfNeeded(replyPreview: cleanReplyPreview)
                 let verifiedSessionID: String? = {
@@ -12303,11 +12382,71 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         )
     }
 
+    private func executeReminderAction(_ action: AssistantAction, stateKey: String) {
+        guard executingReminderActionKey == nil else { return }
+        guard reminderActionStates.status(forKey: stateKey) == nil else { return }
+        Haptics.tap()
+        executingReminderActionKey = stateKey
+        Task { @MainActor in
+            defer {
+                if executingReminderActionKey == stateKey {
+                    executingReminderActionKey = nil
+                }
+            }
+            let nextStatus: AssistantActionStatus
+            switch action.kind {
+            case .completeReminder(let title):
+                switch await contextBridge.completeReminder(matchingTitle: title) {
+                case .completed:
+                    nextStatus = .completed
+                    Haptics.success()
+                case .notFound:
+                    nextStatus = .notFound
+                    Haptics.warning()
+                case .noPermission:
+                    nextStatus = .noPermission
+                    Haptics.warning()
+                case .failed:
+                    nextStatus = .failed
+                    Haptics.warning()
+                }
+            case .createReminder(let title, let dueDate, let hasDueTime):
+                switch await contextBridge.createReminder(
+                    title: title,
+                    dueDate: dueDate,
+                    includeTime: hasDueTime
+                ) {
+                case .created:
+                    nextStatus = .created
+                    Haptics.success()
+                case .noPermission:
+                    nextStatus = .noPermission
+                    Haptics.warning()
+                case .failed:
+                    nextStatus = .failed
+                    Haptics.warning()
+                }
+            }
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                reminderActionStates.setStatus(nextStatus, forKey: stateKey)
+            }
+        }
+    }
+
+    private func ignoreReminderAction(stateKey: String) {
+        guard executingReminderActionKey != stateKey else { return }
+        Haptics.soft()
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            reminderActionStates.setStatus(.ignored, forKey: stateKey)
+        }
+    }
+
     private func formattedCopyText(
         for line: Line,
         split: DocumentStreamSplitter.SplitResult
     ) -> String {
-        guard split.hasAnyDocumentMarkup else { return line.text }
+        let displayText = AssistantActions.extract(line.text).display
+        guard split.hasAnyDocumentMarkup else { return displayText }
         var parts: [String] = []
         let cleanProse = split.prose.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanProse.isEmpty {
@@ -12316,7 +12455,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         for draft in split.completedDocs {
             parts.append("# \(draft.title)\n\n\(draft.content)")
         }
-        return parts.isEmpty ? line.text : parts.joined(separator: "\n\n")
+        return parts.isEmpty ? displayText : parts.joined(separator: "\n\n")
     }
 
     private static func normalizeLookupKey(_ raw: String) -> String {

@@ -1674,6 +1674,134 @@ final class LocalContextBridge: ObservableObject {
         return succeeded
     }
 
+    enum ReminderCompleteOutcome: Equatable, Sendable {
+        case completed(ReminderDigest)
+        case notFound
+        case noPermission
+        case failed
+    }
+
+    enum ReminderCreateOutcome: Equatable, Sendable {
+        case created(ReminderDigest)
+        case noPermission
+        case failed
+    }
+
+    /// Re-fetches current incomplete reminders (without prompting for permission), matches `title`,
+    /// and completes the unique match via `setReminderCompleted`.
+    func completeReminder(matchingTitle title: String) async -> ReminderCompleteOutcome {
+        let candidates: [ReminderDigest]
+        if inMemory {
+            guard remindersAccess == .authorized else {
+                return .noPermission
+            }
+            candidates = snapshot?.pendingReminders ?? []
+        } else {
+            remindersAccess = Self.authorizationState(for: .reminder)
+            guard remindersAccess == .authorized else {
+                return .noPermission
+            }
+            let fresh = await resolveWorker().fetchCurrentIncompleteReminders()
+            replacePendingRemindersLocally(fresh)
+            candidates = fresh
+        }
+
+        guard let matched = AssistantActions.matchReminder(
+            title: title,
+            in: candidates.map(ReminderActionItem.init)
+        ),
+        let digest = candidates.first(where: { $0.id == matched.id }) else {
+            return .notFound
+        }
+
+        let ok = await setReminderCompleted(digest, completed: true)
+        return ok ? .completed(digest) : .failed
+    }
+
+    /// Creates a new Apple Reminder in the default reminder list (without prompting for permission).
+    /// When `dueDate` is provided, sets `dueDateComponents` and attaches an `EKAlarm` at the same instant.
+    func createReminder(
+        title: String,
+        dueDate: Date? = nil,
+        includeTime: Bool = true
+    ) async -> ReminderCreateOutcome {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else {
+            return .failed
+        }
+
+        if inMemory {
+            guard remindersAccess == .authorized else {
+                return .noPermission
+            }
+            let created = ReminderDigest(
+                id: "preview-reminder-\(UUID().uuidString)",
+                title: trimmedTitle,
+                dueDate: dueDate,
+                isHighPriority: false
+            )
+            applyReminderCompletionLocally(created, completed: false)
+            return .created(created)
+        }
+
+        remindersAccess = Self.authorizationState(for: .reminder)
+        guard remindersAccess == .authorized else {
+            return .noPermission
+        }
+
+        guard let created = await resolveWorker().createReminder(
+            title: trimmedTitle,
+            dueDate: dueDate,
+            includeTime: includeTime
+        ) else {
+            return .failed
+        }
+
+        applyReminderCompletionLocally(created, completed: false)
+        return .created(created)
+    }
+
+    private func replacePendingRemindersLocally(_ reminders: [ReminderDigest]) {
+        let now = Date()
+        guard let current = snapshot else {
+            let scheduleLoad = TodayBriefSnapshot.computeScheduleLoad(
+                todayEvents: [],
+                pendingReminders: reminders,
+                referenceDate: now
+            )
+            snapshot = TodayBriefSnapshot(
+                pendingReminders: reminders,
+                scheduleLoad: scheduleLoad,
+                updatedAt: now
+            )
+            return
+        }
+
+        let referenceDate = inMemory ? current.updatedAt : now
+        let shouldComputeLoad = current.scheduleLoad != nil
+            || current.hasCalendarData
+            || !reminders.isEmpty
+            || remindersAccess == .authorized
+        let nextScheduleLoad: ScheduleLoadDigest? = shouldComputeLoad
+            ? TodayBriefSnapshot.computeScheduleLoad(
+                todayEvents: current.todayEvents,
+                pendingReminders: reminders,
+                referenceDate: referenceDate
+            )
+            : nil
+
+        snapshot = TodayBriefSnapshot(
+            todayEvents: current.todayEvents,
+            tomorrowEvents: current.tomorrowEvents,
+            pendingReminders: reminders,
+            health: current.health,
+            scheduleLoad: nextScheduleLoad,
+            upcomingBirthdays: current.upcomingBirthdays,
+            ambient: current.ambient,
+            updatedAt: current.updatedAt
+        )
+    }
+
     private func applyReminderCompletionLocally(_ item: ReminderDigest, completed: Bool) {
         let now = Date()
         guard let current = snapshot else {
@@ -1926,6 +2054,47 @@ private actor EventKitBridgeWorker {
             return true
         } catch {
             return false
+        }
+    }
+
+    func fetchCurrentIncompleteReminders() async -> [ReminderDigest] {
+        store.reset()
+        return await fetchIncompleteReminders()
+    }
+
+    func createReminder(title: String, dueDate: Date?, includeTime: Bool) -> ReminderDigest? {
+        let defaultCalendar = store.defaultCalendarForNewReminders()
+            ?? store.calendars(for: .reminder).first(where: { $0.allowsContentModifications })
+        guard let calendar = defaultCalendar else {
+            return nil
+        }
+
+        let reminder = EKReminder(eventStore: store)
+        reminder.calendar = calendar
+        reminder.title = title
+        if let dueDate {
+            var gregorian = Calendar(identifier: .gregorian)
+            gregorian.timeZone = .current
+            let units: Set<Calendar.Component> = includeTime
+                ? [.year, .month, .day, .hour, .minute]
+                : [.year, .month, .day]
+            var comps = gregorian.dateComponents(units, from: dueDate)
+            comps.calendar = gregorian
+            comps.timeZone = .current
+            reminder.dueDateComponents = comps
+            reminder.addAlarm(EKAlarm(absoluteDate: dueDate))
+        }
+
+        do {
+            try store.save(reminder, commit: true)
+            return ReminderDigest(
+                id: reminder.calendarItemIdentifier,
+                title: Self.sanitizeTitle(reminder.title, fallback: title),
+                dueDate: dueDate,
+                isHighPriority: false
+            )
+        } catch {
+            return nil
         }
     }
 

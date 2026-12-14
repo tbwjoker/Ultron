@@ -20,7 +20,7 @@
 - **零卡死旗舰流畅度（iOS 26 深度性能与手势架构）**：
   - 固定全部输入框结构身份、非交互式输入框玻璃、120Hz 隔离手势叶子视图（拖动期间 `Home.body` 零重算）、`< 0.2 ms` 缓存追问与 Markdown 渲染、全异步 Keychain / 缓存 / 文档 I/O。
 - **纯原生 Swift · HTTPS + mTLS 极速直连（零内置 Tailscale / Go 依赖）**：
-  - 原生 `URLSession`（`.ephemeral`）+ `URLSessionWebSocketTask`，支持系统文件选择器与 Base64 剪贴板导入 `.p12 / .pfx / .ultroncert` 客户端证书，单飞令牌刷新 + 401 静默续期 + 6 维端侧只读桥接（日历、提醒、健康 7 日趋势、通讯录生日、粗略城市、安静时段与原生 `AppIntents`）。
+  - 原生 `URLSession`（`.ephemeral`）+ `URLSessionWebSocketTask`，支持系统文件选择器与 Base64 剪贴板导入 `.p12 / .pfx / .ultroncert` 客户端证书，单飞令牌刷新 + 401 静默续期 + 6 维端侧桥接（提醒事项可在确认卡上点按后勾掉/新建，其余只读；日历、提醒、健康 7 日趋势、通讯录生日、粗略城市、安静时段与原生 `AppIntents`）。
 
 ## 使用方式
 
