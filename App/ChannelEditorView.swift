@@ -733,7 +733,7 @@ struct ChannelEditorView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(palette.secondaryInk)
                     Spacer()
-                    Text(channelRules.isEmpty ? "可选" : "\(channelRules.count) 条")
+                    Text("\(channelRules.count)/20")
                         .font(.caption)
                         .foregroundStyle(palette.tertiaryInk)
                 }
@@ -795,6 +795,7 @@ struct ChannelEditorView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(tintColor)
                         .buttonStyle(.plain)
+                        .disabled(channelRules.count >= 20)
                     }
                 }
                 .padding(.vertical, 2)
@@ -871,7 +872,7 @@ struct ChannelEditorView: View {
 
     private func appendRule() {
         let candidate = newRuleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !candidate.isEmpty else { return }
+        guard !candidate.isEmpty, channelRules.count < 20 else { return }
         Haptics.soft()
         UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
             channelRules = ChannelProfile.sanitizeRules(channelRules + [candidate])

@@ -104,9 +104,14 @@ struct ChannelInstructionsSheetView: View {
     }
 
     private var hasChanges: Bool {
-        normalizedCurrentNote != normalizedInitialNote
+        guard isNoteWithinLimit else { return false }
+        return normalizedCurrentNote != normalizedInitialNote
             || defaultTone != initialDefaultTone
             || effectiveRules != normalizedInitialRules
+    }
+
+    private var isNoteWithinLimit: Bool {
+        note.trimmingCharacters(in: .whitespacesAndNewlines).count <= 600
     }
 
     private var advancedSummaryText: String? {
@@ -159,8 +164,8 @@ struct ChannelInstructionsSheetView: View {
                         commitSave()
                     }
                     .fontWeight(.semibold)
-                    .foregroundStyle(hasChanges ? Color.vermilion : palette.tertiaryInk)
-                    .disabled(!hasChanges)
+                    .foregroundStyle(hasChanges && isNoteWithinLimit ? Color.vermilion : palette.tertiaryInk)
+                    .disabled(!hasChanges || !isNoteWithinLimit)
                 }
             }
             .task {
@@ -195,7 +200,7 @@ struct ChannelInstructionsSheetView: View {
                 Spacer(minLength: 8)
 
                 if currentCount >= 480 {
-                    Text("\(min(currentCount, 600))/600")
+                    Text("\(currentCount)/600")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(currentCount > 600 ? Color.vermilion : palette.tertiaryInk)
                 }
@@ -343,7 +348,7 @@ struct ChannelInstructionsSheetView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(palette.secondaryInk)
                 Spacer()
-                Text(channelRules.isEmpty ? "可选" : "\(channelRules.count) 条")
+                Text("\(channelRules.count)/20")
                     .font(.caption)
                     .foregroundStyle(palette.tertiaryInk)
             }
@@ -405,6 +410,7 @@ struct ChannelInstructionsSheetView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(tintColor)
                     .buttonStyle(.plain)
+                    .disabled(channelRules.count >= 20)
                 }
             }
             .padding(.vertical, 2)
@@ -415,7 +421,7 @@ struct ChannelInstructionsSheetView: View {
 
     private func appendRule() {
         let candidate = newRuleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !candidate.isEmpty else { return }
+        guard !candidate.isEmpty, channelRules.count < 20 else { return }
         Haptics.soft()
         UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
             channelRules = ChannelProfile.sanitizeRules(channelRules + [candidate])

@@ -4012,7 +4012,7 @@ private struct RuleEditorSheet: View {
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(palette.secondaryInk)
                             Spacer()
-                            Text("\(min(trimmed.count, 300))/300")
+                            Text("\(trimmed.count)/300")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(trimmed.count > 300 ? Color.amberWarm : palette.tertiaryInk)
                         }
@@ -4080,14 +4080,14 @@ private struct RuleEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isEditing ? "保存" : "添加") {
-                        guard !trimmed.isEmpty else { return }
+                        guard !trimmed.isEmpty, trimmed.count <= 300 else { return }
                         if hapticsEnabled { Haptics.success() }
                         onSave(trimmed)
                         dismiss()
                     }
                     .fontWeight(.semibold)
-                    .foregroundStyle(trimmed.isEmpty ? palette.tertiaryInk : palette.ink)
-                    .disabled(trimmed.isEmpty)
+                    .foregroundStyle(trimmed.isEmpty || trimmed.count > 300 ? palette.tertiaryInk : palette.ink)
+                    .disabled(trimmed.isEmpty || trimmed.count > 300)
                 }
             }
             .onAppear {

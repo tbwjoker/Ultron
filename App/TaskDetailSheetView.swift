@@ -522,7 +522,14 @@ struct TaskDetailSheetView: View {
     }
 
     private func canSaveEdit(for task: UltronTask) -> Bool {
-        !sanitizedEditTitle.isEmpty && hasEditChanges(against: task)
+        let titleCount = editTitle.trimmingCharacters(in: .whitespacesAndNewlines).count
+        let noteCount = editNote.trimmingCharacters(in: .whitespacesAndNewlines).count
+        let dueCount = editDueLabel.trimmingCharacters(in: .whitespacesAndNewlines).count
+        return titleCount <= 160
+            && noteCount <= 400
+            && dueCount <= 40
+            && !sanitizedEditTitle.isEmpty
+            && hasEditChanges(against: task)
     }
 
     var body: some View {
