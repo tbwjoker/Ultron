@@ -2055,15 +2055,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     // Probe quietly without blocking the user interface.
                     probing = true
                     Task {
-                        defer { probing = false }
                         let usable = await gateway.stillConnected()
+                        probing = false
                         if !usable {
                             pendingSync = true
                             needsSync = true
                         }
                         if pendingSync && phase == .active && !isSending && !syncState.isSyncing {
                             pendingSync = false
-                            restore()
+                            let next = pendingChoice
+                            pendingChoice = nil
+                            restore(next)
                         }
                     }
                 }
