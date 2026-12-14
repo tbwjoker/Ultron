@@ -12,6 +12,7 @@ final class Fixture {
     var failAttachOnce=false
     var runningOnResume=false
     var opens=0
+    var dialStreamID:Int32=0
     var emptyProjection=false
     var onlyLive=false
     var overlap=false
@@ -104,7 +105,7 @@ final class Fixture {
     @MainActor static func main() async throws {
         for canonical in [false,true] {
             let f=Fixture(canonical)
-            let g=Gateway(tail:Tailnet())
+            let g=Gateway()
             g.fixture=f.open
             let list=try await g.list()
             precondition(list.count==1 && list[0].id=="stored1")
@@ -151,7 +152,7 @@ final class Fixture {
             precondition(g.selected==nil)
             print("PASS live socket reuse, broken socket recovery, list, restore, stream, disconnect without resubmission, missing history, new chat. canonical =",canonical)
         }
-        let picker=Gateway(tail:Tailnet())
+        let picker=Gateway()
         let sample=Fixture(true)
         picker.fixture=sample.open
         sample.onlyLive=true
@@ -164,17 +165,7 @@ final class Fixture {
         print("PASS empty stored + live only, overlapping IDs, ordering, hidden and archived excluded")
         let empty=try Conversation.list(["sessions":[["id":"zero","message_count":0],["id":"unknown"],["id":"content","message_count":0,"preview":"text"]]])
         precondition(empty.map(\.isEmpty)==[true,false,false])
-        let nodes=TailStatus(BackendState:"Running",AuthURL:nil,Peer:["one":.init(ID:"vps",TailscaleIPs:["100.70.1.2"])],SelfNode:nil)
-        let pin=TailStatus.fingerprint("vps")
-        precondition(!Tailnet.ready(nodes,origin:pin,relay:"missing",attempt:0))
-        precondition(Tailnet.ready(nodes,origin:pin,relay:"missing",attempt:6))
-        var tries=0
-        let ok=try await Channel.verifyReady {tries+=1;if tries<3 {throw GateError.unavailable};return true}
-        precondition(ok && tries==3)
-        tries=0
-        do {_=try await Channel.verifyReady {tries+=1;throw GateError.denied};fatalError()} catch GateError.denied {}
-        precondition(tries==1)
-        print("PASS empty classification, missing projection, delayed peers, 3rd status, no auth retry")
+        print("PASS empty classification")
         let rows=try Conversation.list(["sessions":[["id":"111abc","title":""],["id":"222def","preview":"你好"],["id":"333ghi","title":"周末旅行","preview":"海边散步"]]])
         precondition(Set(rows.map(\.label)).count==3 && rows[2].matches("海边") && rows[2].detail=="海边散步")
         print("PASS distinct missing titles, preview search, no attachment during listing")
@@ -185,7 +176,7 @@ final class Fixture {
         print("PASS markdown table, code and prior keychain format")
 
         // Activity lineage & thinking redaction tests
-        let lineageGateway=Gateway(tail:Tailnet())
+        let lineageGateway=Gateway()
         let lineageFixture=Fixture(true)
         lineageGateway.fixture=lineageFixture.open
 
@@ -255,7 +246,7 @@ final class Fixture {
         print("PASS activity lineage stream, thinking/reasoning exclusion, secret redaction")
 
         // 3. approval.request emits structured ApprovalNotice and still throws GateError.cancelled
-        let approvalGateway=Gateway(tail:Tailnet())
+        let approvalGateway=Gateway()
         let approvalFixture=Fixture(true)
         approvalGateway.fixture=approvalFixture.open
         let longPrompt=String(repeating:"请确认执行高风险动作",count:40)
@@ -285,7 +276,7 @@ final class Fixture {
         }
 
         // 4. clarify.request emits ApprovalNotice(.clarify) with length <= 240 and still throws GateError.cancelled
-        let clarifyGateway=Gateway(tail:Tailnet())
+        let clarifyGateway=Gateway()
         let clarifyFixture=Fixture(true)
         clarifyGateway.fixture=clarifyFixture.open
         clarifyFixture.scriptedEvents=[
@@ -446,7 +437,7 @@ final class Fixture {
         print("PASS StructuredUserMessage 4 kinds + old/new orders + Conversation.clean")
 
         // 6. Single-flight refresh coalescing, 401 silent auto-refresh recovery, and credential preservation
-        let authGW = Gateway(tail: Tailnet())
+        let authGW = Gateway()
         authGW.fixtureCredentials = Credentials(
             access_token: "tok-1",
             refresh_token: "ref-1",
@@ -634,31 +625,34 @@ final class Fixture {
         precondition(refreshCount == 1 && authGW.hasCredentials && authGW.fixtureCredentials?.refresh_token == "ref-soon")
         print("PASS single-flight refresh, 401 silent auto-refresh, credential preservation, silent prewarm")
 
-        // 7. GateError.tailnetNeedsLogin isolation & Tailnet.Snapshot
-        let needsLoginStatus = TailStatus(
-            BackendState: "NeedsLogin",
-            AuthURL: "https://login.tailscale.com/a/reauth123",
-            Peer: nil,
-            SelfNode: nil
-        )
-        precondition(Tailnet.shouldRequireTailnetLogin(needsLoginStatus))
-        let loginSnap = Tailnet.evaluateStatus(needsLoginStatus, origin: pin, relay: nil)
-        precondition(loginSnap.started && !loginSnap.ready && loginSnap.needsLogin && loginSnap.backendState == "NeedsLogin")
-        let runningSnap = Tailnet.evaluateStatus(nodes, origin: pin, relay: nil, verifiedPath: "腾讯中继 · 已连接")
-        precondition(runningSnap.started && runningSnap.ready && !runningSnap.needsLogin && runningSnap.summary == "腾讯中继 · 已连接")
-        let unstartedSnap = await Tailnet().snapshotStatus()
-        precondition(!unstartedSnap.started && !unstartedSnap.ready && !unstartedSnap.needsLogin && unstartedSnap.summary == "尚未连接")
-        do {
-            throw GateError.tailnetNeedsLogin
-        } catch GateError.denied {
-            fatalError("tailnetNeedsLogin must be isolated from GateError.denied")
-        } catch GateError.tailnetNeedsLogin {
-            // Expected isolated case
+        // 7. Site Local.json backwards compatibility (legacy pin/cert/relayPin vs root-only) & effectiveAuthRoot fallback
+        let legacySiteJSON = Data(#"{"root":"https://hermes.example.com","pin":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","cert":"-----BEGIN CERTIFICATE-----","relayPin":"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"}"#.utf8)
+        let parsedLegacySite = Site.parse(data: legacySiteJSON)
+        precondition(parsedLegacySite.root == "https://hermes.example.com" && parsedLegacySite.isConfigured)
+        let decodedLegacySite = try JSONDecoder().decode(Site.self, from: legacySiteJSON)
+        precondition(decodedLegacySite.root == "https://hermes.example.com" && decodedLegacySite.isConfigured)
+
+        let minimalSiteJSON = Data(#"{"root":"https://HERMES.Example.com:8443/"}"#.utf8)
+        let parsedMinimalSite = Site.parse(data: minimalSiteJSON)
+        precondition(parsedMinimalSite.root == "https://hermes.example.com:8443" && parsedMinimalSite.isConfigured)
+        let decodedMinimalSite = try JSONDecoder().decode(Site.self, from: minimalSiteJSON)
+        precondition(decodedMinimalSite.isConfigured)
+
+        for badSiteRaw in [
+            #"{"root":"http://hermes.example.com"}"#,
+            #"{"root":"https://hermes.example.com/path"}"#,
+            #"{"root":"https://unconfigured.invalid"}"#,
+            #"{"root":""}"#,
+            #"{}"#,
+            #"not-json"#
+        ] {
+            let badSite = Site.parse(data: Data(badSiteRaw.utf8))
+            precondition(!badSite.isConfigured && badSite.root == Site.unconfiguredRoot, "should reject site JSON: \(badSiteRaw)")
         }
-        print("PASS GateError.tailnetNeedsLogin isolation and Tailnet.Snapshot")
+        print("PASS Site Local.json legacy (pin/cert/relayPin) & root-only compatibility")
 
         // 8. Dead socket pre-send safe rebuild, idle probe rebuild, attach/list retry, and NEVER retry after prompt.submit
-        let resilientGW = Gateway(tail: Tailnet())
+        let resilientGW = Gateway()
         let resilientFix = Fixture(true)
         resilientGW.fixture = resilientFix.open
 
@@ -676,7 +670,7 @@ final class Fixture {
         precondition(turnOut == "收到" && resilientFix.opens == 3)
         precondition(resilientFix.sent.filter { $0 == "prompt.submit" }.count == 1)
 
-        // 8c. Dead socket (ZhaoxiAlive == 0 -> ws.running == false) before turn -> silently reopens & re-attaches
+        // 8c. Dead socket (ws.running == false) before turn -> silently reopens & re-attaches
         resilientFix.isAlive = false
         turnOut = ""
         try await resilientGW.turn("死链自愈") { turnOut = $0 }
@@ -717,22 +711,51 @@ final class Fixture {
         resilientFix.drop = false
         print("PASS dead/idle socket pre-send rebuild, attach/list retry, and zero resend after prompt.submit")
 
-        // 9. HTTPS + mTLS configuration validation, path allowlist, and fail-closed routing isolation
+        // 9. HTTPS + mTLS configuration validation, backwards compatibility, path allowlist, and fail-closed routing
         let testSuiteName = "app.zhaoxi.ultron.mtls.test.\(UUID().uuidString)"
         let isolatedDefaults = UserDefaults(suiteName: testSuiteName)!
         MTLSConfigStore.defaults = isolatedDefaults
         MTLSIdentityVault.defaults = isolatedDefaults
         MTLSIdentityVault.testIdentityProvider = { nil }
         defer {
+            Site.testOverride = nil
             MTLSIdentityVault.testIdentityProvider = nil
             MTLSConfigStore.defaults = .standard
             MTLSIdentityVault.defaults = .standard
             isolatedDefaults.removePersistentDomain(forName: testSuiteName)
         }
 
-        // 9a. MTLSConfigStore default mode is .tailscale
+        // 9a. MTLSConfigStore default requires client certificate, and decodes legacy 1.3.0 JSON cleanly
         precondition(MTLSConfigStore.load() == .default)
-        precondition(MTLSConfigStore.currentMode == .tailscale)
+        precondition(MTLSConfigStore.load().requireClientCertificate == true)
+
+        let rawHex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let legacyConfigJSON = Data("{\"mode\":\"direct_mtls\",\"endpoint\":\"https://legacy.example.com\",\"serverCertSHA256Pin\":\"\(rawHex64)\"}".utf8)
+        let decodedLegacyConfig = try JSONDecoder().decode(MTLSConfiguration.self, from: legacyConfigJSON)
+        precondition(decodedLegacyConfig.endpoint == "https://legacy.example.com")
+        precondition(decodedLegacyConfig.serverCertSHA256Pin == rawHex64)
+        precondition(decodedLegacyConfig.requireClientCertificate == true)
+        let decodedEmptyConfig = try JSONDecoder().decode(MTLSConfiguration.self, from: Data("{}".utf8))
+        precondition(decodedEmptyConfig == .default && decodedEmptyConfig.requireClientCertificate == true)
+
+        // 9a2. Gateway.effectiveAuthRoot & MTLSConfigStore.defaultEndpointHint resolution
+        Site.testOverride = Site(root: Site.unconfiguredRoot)
+        precondition(MTLSConfigStore.defaultEndpointHint == nil)
+        precondition(Gateway.effectiveAuthRoot == "")
+
+        MTLSConfigStore.save(MTLSConfiguration(
+            endpoint: "https://direct.example.com:8443/",
+            serverCertSHA256Pin: "",
+            requireClientCertificate: false
+        ))
+        precondition(Gateway.effectiveAuthRoot == "https://direct.example.com:8443")
+
+        Site.testOverride = Site(root: "https://auth-origin.example.com")
+        precondition(MTLSConfigStore.defaultEndpointHint == "https://auth-origin.example.com")
+        precondition(Gateway.effectiveAuthRoot == "https://auth-origin.example.com")
+        precondition(Gateway.root == "https://auth-origin.example.com")
+        Site.testOverride = nil
+        MTLSConfigStore.save(.default)
 
         // 9b. normalizedEndpoint valid & invalid cases
         precondition(MTLSConfigStore.normalizedEndpoint("https://hermes.example.com")?.absoluteString == "https://hermes.example.com")
@@ -763,7 +786,6 @@ final class Fixture {
         // 9c. normalizedServerPin valid & invalid cases
         precondition(MTLSConfigStore.normalizedServerPin("") == "")
         precondition(MTLSConfigStore.normalizedServerPin("   \n ") == "")
-        let rawHex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         precondition(MTLSConfigStore.normalizedServerPin(rawHex64) == rawHex64)
         let colonUpper = "01:23:45:67:89:AB:CD:EF 01:23:45:67:89:ab:cd:ef 0123:4567:89AB:CDEF 0123:4567:89AB:CDEF"
         precondition(MTLSConfigStore.normalizedServerPin(colonUpper) == rawHex64)
@@ -801,7 +823,7 @@ final class Fixture {
         let comps = expiryCal.dateComponents(in: TimeZone(secondsFromGMT: 0)!, from: parsedExpiry)
         precondition(comps.year == 2028 && comps.month == 12 && comps.day == 31 && comps.hour == 23 && comps.minute == 59)
 
-        // 9e. DirectMTLSChannel path allowlist (matches Network/channel.go)
+        // 9e. DirectMTLSChannel path allowlist
         precondition(DirectMTLSChannel.allowedMethod(for: "/auth/native/token", body: "{}", bearer: "") == "POST")
         precondition(DirectMTLSChannel.allowedMethod(for: "/auth/native/refresh", body: "{}", bearer: "") == "POST")
         precondition(DirectMTLSChannel.allowedMethod(for: "/api/auth/ws-ticket", body: "{}", bearer: "tok") == "POST")
@@ -825,11 +847,11 @@ final class Fixture {
             )
         }
 
-        // 9f. DirectMTLSChannel strictly fails closed with GateError.mtlsNotConfigured when identity/endpoint/pin invalid
+        // 9f. requireClientCertificate == true strictly fails closed with GateError.mtlsNotConfigured when identity/endpoint/pin invalid
         for badCfg in [
-            MTLSConfiguration(mode: .directMTLS, endpoint: "https://hermes.example.com", serverCertSHA256Pin: ""),
-            MTLSConfiguration(mode: .directMTLS, endpoint: "http://hermes.example.com", serverCertSHA256Pin: ""),
-            MTLSConfiguration(mode: .directMTLS, endpoint: "https://hermes.example.com", serverCertSHA256Pin: "badpin")
+            MTLSConfiguration(endpoint: "https://hermes.example.com", serverCertSHA256Pin: "", requireClientCertificate: true),
+            MTLSConfiguration(endpoint: "http://hermes.example.com", serverCertSHA256Pin: "", requireClientCertificate: true),
+            MTLSConfiguration(endpoint: "https://hermes.example.com", serverCertSHA256Pin: "badpin", requireClientCertificate: true)
         ] {
             do {
                 _ = try DirectMTLSChannel(configuration: badCfg)
@@ -839,24 +861,70 @@ final class Fixture {
             }
         }
 
-        // 9g. Gateway in .directMTLS mode without cert NEVER silently falls back to Tailscale
+        // 9g. requireClientCertificate == false allows valid HTTPS endpoints without client cert, still rejects invalid endpoint/pin
+        let httpsOnlyChannel = try DirectMTLSChannel(
+            configuration: MTLSConfiguration(
+                endpoint: "https://hermes.example.com:8443/",
+                serverCertSHA256Pin: "",
+                requireClientCertificate: false
+            )
+        )
+        precondition(httpsOnlyChannel.baseURL.absoluteString == "https://hermes.example.com:8443")
+        httpsOnlyChannel.invalidate()
+
+        let httpsPinnedChannel = try DirectMTLSChannel(
+            configuration: MTLSConfiguration(
+                endpoint: "https://hermes.example.com",
+                serverCertSHA256Pin: colonUpper,
+                requireClientCertificate: false
+            )
+        )
+        precondition(httpsPinnedChannel.baseURL.absoluteString == "https://hermes.example.com")
+        httpsPinnedChannel.invalidate()
+
+        for badOptionalCfg in [
+            MTLSConfiguration(endpoint: "", serverCertSHA256Pin: "", requireClientCertificate: false),
+            MTLSConfiguration(endpoint: "http://hermes.example.com", serverCertSHA256Pin: "", requireClientCertificate: false),
+            MTLSConfiguration(endpoint: "https://hermes.example.com/api", serverCertSHA256Pin: "", requireClientCertificate: false),
+            MTLSConfiguration(endpoint: "https://hermes.example.com", serverCertSHA256Pin: "badpin", requireClientCertificate: false)
+        ] {
+            do {
+                _ = try DirectMTLSChannel(configuration: badOptionalCfg)
+                fatalError("expected GateError.mtlsNotConfigured for invalid endpoint/pin even when requireClientCertificate == false")
+            } catch GateError.mtlsNotConfigured {
+                // Expected validation rejection
+            }
+        }
+
+        // 9h. MTLSConfigStore persistence & Gateway fail-closed behavior when client cert is required but missing
         MTLSConfigStore.save(MTLSConfiguration(
-            mode: .directMTLS,
             endpoint: "https://hermes.example.com:8443/",
-            serverCertSHA256Pin: colonUpper
+            serverCertSHA256Pin: colonUpper,
+            requireClientCertificate: false
+        ))
+        let savedOptional = MTLSConfigStore.load()
+        precondition(savedOptional.endpoint == "https://hermes.example.com:8443" && savedOptional.serverCertSHA256Pin == rawHex64 && !savedOptional.requireClientCertificate)
+
+        MTLSConfigStore.save(MTLSConfiguration(
+            endpoint: "https://hermes.example.com:8443/",
+            serverCertSHA256Pin: colonUpper,
+            requireClientCertificate: true
         ))
         let savedMTLS = MTLSConfigStore.load()
-        precondition(savedMTLS.mode == .directMTLS && savedMTLS.endpoint == "https://hermes.example.com:8443" && savedMTLS.serverCertSHA256Pin == rawHex64)
+        precondition(savedMTLS.endpoint == "https://hermes.example.com:8443" && savedMTLS.serverCertSHA256Pin == rawHex64 && savedMTLS.requireClientCertificate)
 
-        let mtlsTail = Tailnet()
-        let mtlsGW = Gateway(tail: mtlsTail)
+        let mtlsGW = Gateway()
         mtlsGW.fixtureCredentials = Credentials(
             access_token: "tok-mtls",
             refresh_token: "ref-mtls",
             provider: "self-hosted",
             expires_at: Date().timeIntervalSince1970 + 3600
         )
-        precondition(mtlsGW.transportMode == .directMTLS)
+
+        do {
+            _ = try await mtlsGW.probeConnection()
+            fatalError("expected GateError.mtlsNotConfigured from probeConnection")
+        } catch GateError.mtlsNotConfigured {}
 
         do {
             _ = try await mtlsGW.probeDirectMTLS()
@@ -874,16 +942,12 @@ final class Fixture {
         } catch GateError.mtlsNotConfigured {}
 
         do {
-            try await mtlsGW.turn("直连未配置不应回退") { _ in }
+            try await mtlsGW.turn("直连未配置不应放行") { _ in }
             fatalError("expected GateError.mtlsNotConfigured from turn")
         } catch GateError.mtlsNotConfigured {}
 
-        // Verify Tailscale was NEVER started or fallen back to!
-        let mtlsTailSnap = await mtlsTail.snapshotStatus()
-        precondition(!mtlsTailSnap.started && !mtlsTailSnap.ready)
-
-        await mtlsGW.reloadTransport(stopTailnetIfDirect: true)
+        mtlsGW.reloadTransport()
         precondition(mtlsGW.lastDiagnosticNote?.contains("transport.direct_mtls") == true)
-        print("PASS HTTPS+mTLS endpoint/pin validation, path allowlist, X.509 expiry parse, and fail-closed isolation")
+        print("PASS HTTPS+mTLS config/legacy decode, requireClientCertificate true/false, effectiveAuthRoot, path allowlist, X.509 expiry parse, and fail-closed isolation")
     }
 }

@@ -4,7 +4,7 @@ import Network
 import CryptoKit
 import Security
 
-enum GateError: Error { case unavailable, denied, tailnetNeedsLogin, mtlsNotConfigured, invalid, cancelled }
+enum GateError: Error { case unavailable, denied, mtlsNotConfigured, invalid, cancelled }
 struct Credentials: Codable {
     let access_token, refresh_token, provider: String
     let expires_at: Double
@@ -77,6 +77,10 @@ enum PKCE {
         callback.resume(with:result)
     }
     func authorize(verifier:String) async throws -> String {
+        guard let authRoot = Site.normalizedRoot(Gateway.effectiveAuthRoot),
+              let authorizeBase = URLComponents(string: authRoot + "/auth/native/authorize") else {
+            throw GateError.mtlsNotConfigured
+        }
         #if os(iOS)
         window = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
         #else
@@ -100,9 +104,13 @@ enum PKCE {
                         if case .failed = status { self?.finish(.failure(GateError.unavailable)) }
                         return
                     }
-                    var u = URLComponents(string:Gateway.root + "/auth/native/authorize")!
+                    var u = authorizeBase
                     u.queryItems = ["provider":"self-hosted","code_challenge_method":"S256","code_challenge":PKCE.challenge(verifier),"state":state,"redirect_uri":"http://127.0.0.1:\(port.rawValue)/callback"].map { URLQueryItem(name:$0.key,value:$0.value) }
-                    let browser = ASWebAuthenticationSession(url:u.url!,callbackURLScheme:nil) { [weak self] _,_ in
+                    guard let authorizeURL = u.url else {
+                        self.finish(.failure(GateError.unavailable))
+                        return
+                    }
+                    let browser = ASWebAuthenticationSession(url:authorizeURL,callbackURLScheme:nil) { [weak self] _,_ in
                         Task { @MainActor in self?.finish(.failure(GateError.cancelled)) }
                     }
                     browser.presentationContextProvider = self

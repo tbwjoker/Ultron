@@ -1,23 +1,22 @@
 import Foundation
 
-enum NetworkProbe {
-    // No start, up, listen or dial. This allocates an offline handle only.
-    static func embedded() -> Bool {
-        let node = tailscale_new()
-        guard node >= 0 else { return false }
-        let ok = tailscale_set_logfd(node, -1) == 0 && tailscale_set_ephemeral(node,1) == 0 && tailscale_set_hostname(node,"zhaoxi-preview") == 0
-        return tailscale_close(node) == 0 && ok
-    }
-    static func embeddedAsync() async -> Bool {
-        await Task.detached(priority: .utility) { embedded() }.value
-    }
-}
 @MainActor final class Gateway {
-    static let root = Site.current.root
-    let tail: Tailnet
+    /// Effective Authentik authorization origin: prefers valid `Site.current.root` (from Local.json),
+    /// otherwise falls back to the saved `MTLSConfigStore` HTTPS endpoint.
+    nonisolated static var effectiveAuthRoot: String {
+        if Site.current.isConfigured {
+            return Site.current.root
+        }
+        if let normalized = MTLSConfigStore.normalizedEndpoint(MTLSConfigStore.load().endpoint) {
+            return normalized.absoluteString
+        }
+        return ""
+    }
+    nonisolated static var root: String { effectiveAuthRoot }
     private var socket: ChatSocket?
     private var directChannel: DirectMTLSChannel?
     private var directChannelConfig: MTLSConfiguration?
+    private var directChannelHasIdentity = false
     private var sessionID: String?
     private var authority = false
     private var count = 0
@@ -64,48 +63,43 @@ enum NetworkProbe {
         switch error {
         case GateError.unavailable: return "unavailable"
         case GateError.denied: return "denied"
-        case GateError.tailnetNeedsLogin: return "tailnet_login"
         case GateError.mtlsNotConfigured: return "mtls_unconfigured"
         case GateError.invalid: return "invalid"
         case GateError.cancelled: return "cancelled"
         default: return "error"
         }
     }
-    var transportMode: TransportRouteMode { MTLSConfigStore.currentMode }
     var hasCredentials: Bool { memory != nil }
     private func resolvedDirectChannel() throws -> DirectMTLSChannel {
         let cfg = MTLSConfigStore.load()
-        if let existing = directChannel, directChannelConfig == cfg, MTLSIdentityVault.hasIdentity() {
+        let hasIdentity = MTLSIdentityVault.hasIdentity()
+        if let existing = directChannel,
+           directChannelConfig == cfg,
+           directChannelHasIdentity == hasIdentity,
+           (!cfg.requireClientCertificate || hasIdentity) {
             return existing
         }
         resetDirectChannel()
         let created = try DirectMTLSChannel(configuration: cfg)
         directChannel = created
         directChannelConfig = cfg
+        directChannelHasIdentity = hasIdentity
         return created
     }
     private func resetDirectChannel() {
         directChannel?.invalidate()
         directChannel = nil
         directChannelConfig = nil
+        directChannelHasIdentity = false
     }
-    /// Closes active sockets and reloads the transport layer after a route/certificate change.
-    /// Stops Tailscale completely when switching to `.directMTLS`.
-    func reloadTransport(stopTailnetIfDirect: Bool = true) async {
+    /// Closes active sockets and resets the cached HTTPS + mTLS channel after endpoint/certificate changes.
+    func reloadTransport() {
         close()
         resetDirectChannel()
-        if transportMode == .directMTLS {
-            if stopTailnetIfDirect {
-                _ = await tail.stop()
-            }
-            recordDiagnostic("transport.direct_mtls")
-        } else {
-            await tail.resetTransport()
-            recordDiagnostic("transport.tailscale")
-        }
+        recordDiagnostic("transport.direct_mtls")
     }
-    /// Probes the currently saved direct mTLS endpoint & certificate (even before switching active mode).
-    func probeDirectMTLS() async throws -> Int {
+    /// Probes the currently saved HTTPS + mTLS endpoint & certificate configuration and returns RTT in milliseconds.
+    func probeConnection() async throws -> Int {
         let probe = try DirectMTLSChannel(configuration: MTLSConfigStore.load())
         defer { probe.invalidate() }
         do {
@@ -116,6 +110,10 @@ enum NetworkProbe {
             recordDiagnostic("mtls.probe.\(Self.errorCode(error))")
             throw error
         }
+    }
+    /// Alias for `probeConnection()`.
+    func probeDirectMTLS() async throws -> Int {
+        try await probeConnection()
     }
     private func loadStoredCredentials() -> Credentials? {
         if let memory { return memory }
@@ -128,43 +126,33 @@ enum NetworkProbe {
         guard let v = loadStoredCredentials() else { return false }
         return !v.refresh_token.isEmpty
     }
-    init(tail:Tailnet) {
-        self.tail=tail
+    init() {
         #if !SESSION_TEST
-        if let creds=Vault.read() {
-            memory=creds
-            selected=creds.lastSession
+        if let creds = Vault.read() {
+            memory = creds
+            selected = creds.lastSession
         }
         #endif
     }
     private func post(
-        _ path:String,
-        _ body:[String:String],
-        bearer:String? = nil,
-        channel:Channel? = nil,
+        _ path: String,
+        _ body: [String: String],
+        bearer: String? = nil,
         direct: DirectMTLSChannel? = nil
     ) async throws -> Data {
-        let json=String(decoding:try JSONEncoder().encode(body),as:UTF8.self)
+        let json = String(decoding: try JSONEncoder().encode(body), as: UTF8.self)
         #if SESSION_TEST
         if let fixtureHTTP {
             return try await fixtureHTTP(path, json, bearer ?? "", "")
         }
         #endif
+        let activeDirect: DirectMTLSChannel
         if let direct {
-            return try await direct.call(path, body: json, bearer: bearer ?? "")
+            activeDirect = direct
+        } else {
+            activeDirect = try resolvedDirectChannel()
         }
-        if transportMode == .directMTLS {
-            let activeDirect = try resolvedDirectChannel()
-            return try await activeDirect.call(path, body: json, bearer: bearer ?? "")
-        }
-        let c: Channel
-        if let channel { c = channel } else { c = try await tail.channel() }
-        do {
-            return try await c.call(path,body:json,bearer:bearer ?? "")
-        } catch GateError.unavailable {
-            await tail.invalidateReadyCache()
-            throw GateError.unavailable
-        }
+        return try await activeDirect.call(path, body: json, bearer: bearer ?? "")
     }
     private func store(_ data:Data) throws {
         var v = try JSONDecoder().decode(Credentials.self,from:data)
@@ -180,7 +168,7 @@ enum NetworkProbe {
         memory = v
     }
     func login() async throws {
-        if transportMode == .directMTLS {
+        do {
             let direct = try resolvedDirectChannel()
             _ = try await direct.probeLatencyMs()
             let login = Login()
@@ -189,21 +177,12 @@ enum NetworkProbe {
             credentialGeneration += 1
             refreshTask?.cancel()
             refreshTask = nil
-            try store(await post("/auth/native/token", ["code": code, "code_verifier": verifier], channel: nil, direct: direct))
+            try store(await post("/auth/native/token", ["code": code, "code_verifier": verifier], direct: direct))
             recordDiagnostic("auth.login.mtls_ok")
-            return
+        } catch {
+            recordDiagnostic("auth.login.\(Self.errorCode(error))")
+            throw error
         }
-        let channel=try await tail.channel()
-        let relayed = try await channel.check()
-        await tail.recordVerifiedRoute(viaRelay: relayed)
-        let login = Login()
-        let verifier = PKCE.random()
-        let code = try await login.authorize(verifier:verifier)
-        credentialGeneration += 1
-        refreshTask?.cancel()
-        refreshTask = nil
-        try store(await post("/auth/native/token",["code":code,"code_verifier":verifier],channel:channel))
-        recordDiagnostic("auth.login.ok")
     }
     private func select(_ id:String?) throws {
         #if SESSION_TEST
@@ -233,16 +212,13 @@ enum NetworkProbe {
     private var streaming=false
     private var grace:Task<Void,Never>?
     func networkChangedDuringOperation() {
-        if transportMode == .directMTLS {
-            if streaming {
-                directChannel?.detachForNetworkChange()
-                directChannel = nil
-                directChannelConfig = nil
-            } else {
-                resetDirectChannel()
-            }
+        if streaming {
+            directChannel?.detachForNetworkChange()
+            directChannel = nil
+            directChannelConfig = nil
+            directChannelHasIdentity = false
         } else {
-            Task { await tail.resetTransport() }
+            resetDirectChannel()
         }
         guard streaming, grace == nil else {return}
         grace=Task { [weak self] in
@@ -273,11 +249,7 @@ enum NetworkProbe {
             return false
         } catch {
             close()
-            if transportMode == .directMTLS {
-                resetDirectChannel()
-            } else {
-                await tail.invalidateReadyCache()
-            }
+            resetDirectChannel()
             return false
         }
     }
@@ -308,15 +280,14 @@ enum NetworkProbe {
     }
     private func dial() async throws -> ChatSocket {
         #if SESSION_TEST
-        if let fixture {return fixture()}
+        if let fixture { return fixture() }
         #endif
         guard loadStoredCredentials() != nil else { throw GateError.denied }
         #if SESSION_TEST
         if fixtureHTTP != nil {
             do {
-                return try await dialWithAutoRefresh(on: nil, direct: nil)
+                return try await dialWithAutoRefresh(direct: nil)
             } catch GateError.unavailable {
-                await tail.invalidateReadyCache()
                 recordDiagnostic("dial.unavailable")
                 throw GateError.unavailable
             } catch GateError.denied {
@@ -325,44 +296,26 @@ enum NetworkProbe {
             }
         }
         #endif
-
-        if transportMode == .directMTLS {
-            do {
-                let direct = try resolvedDirectChannel()
-                return try await dialWithAutoRefresh(on: nil, direct: direct)
-            } catch GateError.mtlsNotConfigured {
-                recordDiagnostic("dial.mtls_unconfigured")
-                throw GateError.mtlsNotConfigured
-            } catch GateError.unavailable {
-                resetDirectChannel()
-                recordDiagnostic("dial.unavailable")
-                throw GateError.unavailable
-            } catch GateError.denied {
-                recordDiagnostic("dial.denied")
-                throw GateError.denied
-            }
-        }
-
-        let c = try await tail.channel()
         do {
-            return try await dialWithAutoRefresh(on: c, direct: nil)
+            let direct = try resolvedDirectChannel()
+            return try await dialWithAutoRefresh(direct: direct)
+        } catch GateError.mtlsNotConfigured {
+            recordDiagnostic("dial.mtls_unconfigured")
+            throw GateError.mtlsNotConfigured
         } catch GateError.unavailable {
-            await tail.invalidateReadyCache()
+            resetDirectChannel()
             recordDiagnostic("dial.unavailable")
             throw GateError.unavailable
-        } catch GateError.tailnetNeedsLogin {
-            recordDiagnostic("dial.tailnet_login")
-            throw GateError.tailnetNeedsLogin
         } catch GateError.denied {
             recordDiagnostic("dial.denied")
             throw GateError.denied
         }
     }
-    private func dialWithAutoRefresh(on c: Channel?, direct: DirectMTLSChannel? = nil) async throws -> ChatSocket {
-        var token = try await accessToken(channel: c, direct: direct)
+    private func dialWithAutoRefresh(direct: DirectMTLSChannel? = nil) async throws -> ChatSocket {
+        var token = try await accessToken(direct: direct)
         for attempt in 0..<2 {
             do {
-                let data = try await post("/api/auth/ws-ticket", [:], bearer: token, channel: c, direct: direct)
+                let data = try await post("/api/auth/ws-ticket", [:], bearer: token, direct: direct)
                 guard let ticket = (try JSONSerialization.jsonObject(with: data) as? Object)?["ticket"] as? String,
                       !ticket.isEmpty else { throw GateError.invalid }
                 if let direct {
@@ -370,37 +323,27 @@ enum NetworkProbe {
                     recordDiagnostic("dial.mtls_ok")
                     return .direct(ws)
                 }
-                let reply: Data
-                let tunnelChannel: Channel
                 #if SESSION_TEST
                 if let fixtureHTTP {
-                    reply = try await fixtureHTTP("/api/ws", "", token, ticket)
-                    tunnelChannel = c ?? Channel(node: -1)
-                } else if let c {
-                    reply = try await c.call("/api/ws", bearer: token, ticket: ticket)
-                    tunnelChannel = c
-                } else {
-                    throw GateError.unavailable
+                    let reply = try await fixtureHTTP("/api/ws", "", token, ticket)
+                    guard let id = Int32(String(decoding: reply, as: UTF8.self)), id > 0 else {
+                        throw GateError.invalid
+                    }
+                    let fake = Fixture(true)
+                    fake.dialStreamID = id
+                    recordDiagnostic("dial.ok")
+                    return .test(fake)
                 }
-                #else
-                guard let c else { throw GateError.unavailable }
-                reply = try await c.call("/api/ws", bearer: token, ticket: ticket)
-                tunnelChannel = c
                 #endif
-                guard let id = Int32(String(decoding: reply, as: UTF8.self)), id > 0 else {
-                    throw GateError.invalid
-                }
-                recordDiagnostic("dial.ok")
-                return .tunnel(tunnelChannel, id)
+                throw GateError.unavailable
             } catch GateError.denied where attempt == 0 && canAttemptSilentRefresh() {
                 recordDiagnostic("dial.401_retry")
-                token = try await accessToken(channel: c, direct: direct, forceRefresh: true, replacing: token)
+                token = try await accessToken(direct: direct, forceRefresh: true, replacing: token)
             }
         }
         throw GateError.denied
     }
     private func accessToken(
-        channel: Channel? = nil,
         direct: DirectMTLSChannel? = nil,
         forceRefresh: Bool = false,
         replacing failedToken: String? = nil,
@@ -434,7 +377,6 @@ enum NetworkProbe {
                 let data = try await self.post(
                     "/auth/native/refresh",
                     ["provider": "self-hosted", "refresh_token": refreshToken],
-                    channel: channel,
                     direct: direct
                 )
                 guard self.credentialGeneration == gen else { throw GateError.cancelled }
@@ -457,38 +399,36 @@ enum NetworkProbe {
         let remaining = v.expires_at - Date().timeIntervalSince1970
         guard remaining < 600 else { return }
         do {
-            _ = try await accessToken(channel: nil, forceRefresh: false, leadTime: 600)
+            _ = try await accessToken(direct: nil, forceRefresh: false, leadTime: 600)
         } catch {
             recordDiagnostic("auth.prewarm.\(Self.errorCode(error))")
         }
     }
     #if SESSION_TEST
     func testAccessToken(forceRefresh: Bool = false) async throws -> String {
-        try await accessToken(channel: nil, forceRefresh: forceRefresh)
+        try await accessToken(direct: nil, forceRefresh: forceRefresh)
     }
     func testDialStreamID() async throws -> Int32 {
         let ws = try await dial()
         switch ws {
-        case .tunnel(_, let id): return id
         case .direct: return -2
-        case .test: return 0
+        case .test(let f): return f.dialStreamID
         }
     }
     func testMarkSocketIdle(secondsAgo: Int) {
         lastSocketActivity = ContinuousClock().now - .seconds(secondsAgo)
     }
     #endif
-    private func privateRead(_ path:String) async throws -> Object {
+    private func privateRead(_ path: String) async throws -> Object {
         #if SESSION_TEST
-        if let fixtureRead {return try fixtureRead(path)}
+        if let fixtureRead { return try fixtureRead(path) }
         #endif
         guard loadStoredCredentials() != nil else { throw GateError.denied }
         #if SESSION_TEST
         if fixtureHTTP != nil {
             do {
-                return try await privateReadWithAutoRefresh(path, on: nil, direct: nil)
+                return try await privateReadWithAutoRefresh(path, direct: nil)
             } catch GateError.unavailable {
-                await tail.invalidateReadyCache()
                 recordDiagnostic("read.unavailable")
                 throw GateError.unavailable
             } catch GateError.denied {
@@ -497,41 +437,23 @@ enum NetworkProbe {
             }
         }
         #endif
-
-        if transportMode == .directMTLS {
-            do {
-                let direct = try resolvedDirectChannel()
-                return try await privateReadWithAutoRefresh(path, on: nil, direct: direct)
-            } catch GateError.mtlsNotConfigured {
-                recordDiagnostic("read.mtls_unconfigured")
-                throw GateError.mtlsNotConfigured
-            } catch GateError.unavailable {
-                resetDirectChannel()
-                recordDiagnostic("read.unavailable")
-                throw GateError.unavailable
-            } catch GateError.denied {
-                recordDiagnostic("read.denied")
-                throw GateError.denied
-            }
-        }
-
-        let channel = try await tail.channel()
         do {
-            return try await privateReadWithAutoRefresh(path, on: channel, direct: nil)
+            let direct = try resolvedDirectChannel()
+            return try await privateReadWithAutoRefresh(path, direct: direct)
+        } catch GateError.mtlsNotConfigured {
+            recordDiagnostic("read.mtls_unconfigured")
+            throw GateError.mtlsNotConfigured
         } catch GateError.unavailable {
-            await tail.invalidateReadyCache()
+            resetDirectChannel()
             recordDiagnostic("read.unavailable")
             throw GateError.unavailable
-        } catch GateError.tailnetNeedsLogin {
-            recordDiagnostic("read.tailnet_login")
-            throw GateError.tailnetNeedsLogin
         } catch GateError.denied {
             recordDiagnostic("read.denied")
             throw GateError.denied
         }
     }
-    private func privateReadWithAutoRefresh(_ path: String, on channel: Channel?, direct: DirectMTLSChannel? = nil) async throws -> Object {
-        var token = try await accessToken(channel: channel, direct: direct)
+    private func privateReadWithAutoRefresh(_ path: String, direct: DirectMTLSChannel? = nil) async throws -> Object {
+        var token = try await accessToken(direct: direct)
         for attempt in 0..<2 {
             do {
                 let bytes: Data
@@ -541,14 +463,11 @@ enum NetworkProbe {
                     #if SESSION_TEST
                     if let fixtureHTTP {
                         bytes = try await fixtureHTTP(path, "", token, "")
-                    } else if let channel {
-                        bytes = try await channel.call(path, bearer: token)
                     } else {
                         throw GateError.unavailable
                     }
                     #else
-                    guard let channel else { throw GateError.unavailable }
-                    bytes = try await channel.call(path, bearer: token)
+                    throw GateError.unavailable
                     #endif
                 }
                 guard let result = try JSONSerialization.jsonObject(with: bytes) as? Object else {
@@ -557,7 +476,7 @@ enum NetworkProbe {
                 return result
             } catch GateError.denied where attempt == 0 && canAttemptSilentRefresh() {
                 recordDiagnostic("read.401_retry")
-                token = try await accessToken(channel: channel, direct: direct, forceRefresh: true, replacing: token)
+                token = try await accessToken(direct: direct, forceRefresh: true, replacing: token)
             }
         }
         throw GateError.denied

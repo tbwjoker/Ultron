@@ -2,52 +2,7 @@ import Foundation
 import Security
 import CryptoKit
 
-struct Channel: Sendable {
-    let node: Int32
-    func resetPool() {
-        ZhaoxiReset(node)
-    }
-    func call(_ path:String, body:String="", bearer:String="", ticket:String="", stream:Int32=0) async throws -> Data {
-        try await Task.detached(priority:.userInitiated) {
-            let input:[String:Any]=["path":path,"body":body,"bearer":bearer,"ticket":ticket,"stream":stream,
-                                     "relayPin":Site.current.relayPin ?? "","pin":Site.current.pin,"cert":stream==0 ? Site.current.cert : ""]
-            let encoded=try JSONSerialization.data(withJSONObject:input)
-            var ptr:UnsafeMutablePointer<CChar>?
-            let code=ZhaoxiRequest(node,String(decoding:encoded,as:UTF8.self),&ptr)
-            defer { free(ptr) }
-            if code==401 { throw GateError.denied }
-            guard code == (path=="/api/ws" ? 101:200),let ptr else { throw GateError.unavailable }
-            return Data(bytes:ptr,count:strlen(ptr))
-        }.value
-    }
-    static func verifyReady(_ operation:() async throws -> Bool) async throws -> Bool {
-        for attempt in 0..<3 {
-            do {return try await operation()}
-            catch GateError.unavailable where attempt<2 {
-                try await Task.sleep(for:.milliseconds(500*(attempt+1)))
-            }
-        }
-        throw GateError.unavailable
-    }
-    func check() async throws -> Bool {
-        try await Self.verifyReady {try await checkOnce()}
-    }
-    private func checkOnce() async throws -> Bool {
-        let data=try await call("/api/status")
-        guard let status=try JSONSerialization.jsonObject(with:data) as? [String:Any],
-              status["auth_required"] as? Bool == true,
-              let providers=status["auth_providers"],
-              String(describing:providers).contains("self-hosted") else {throw GateError.denied}
-        return status["_viaRelay"] as? Bool == true
-    }
-}
-
 // MARK: - HTTPS + mTLS Direct Transport (Pure Foundation + Security + CryptoKit)
-
-enum TransportRouteMode: String, CaseIterable, Codable, Sendable {
-    case tailscale = "tailscale"
-    case directMTLS = "direct_mtls"
-}
 
 struct MTLSIdentitySummary: Equatable, Codable, Sendable {
     let commonName: String
@@ -57,15 +12,38 @@ struct MTLSIdentitySummary: Equatable, Codable, Sendable {
 }
 
 struct MTLSConfiguration: Equatable, Codable, Sendable {
-    var mode: TransportRouteMode
     var endpoint: String
     var serverCertSHA256Pin: String
+    var requireClientCertificate: Bool
 
     static let `default` = MTLSConfiguration(
-        mode: .tailscale,
         endpoint: "",
-        serverCertSHA256Pin: ""
+        serverCertSHA256Pin: "",
+        requireClientCertificate: true
     )
+
+    init(
+        endpoint: String = "",
+        serverCertSHA256Pin: String = "",
+        requireClientCertificate: Bool = true
+    ) {
+        self.endpoint = endpoint
+        self.serverCertSHA256Pin = serverCertSHA256Pin
+        self.requireClientCertificate = requireClientCertificate
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case endpoint
+        case serverCertSHA256Pin
+        case requireClientCertificate
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.endpoint = try container.decodeIfPresent(String.self, forKey: .endpoint) ?? ""
+        self.serverCertSHA256Pin = try container.decodeIfPresent(String.self, forKey: .serverCertSHA256Pin) ?? ""
+        self.requireClientCertificate = try container.decodeIfPresent(Bool.self, forKey: .requireClientCertificate) ?? true
+    }
 }
 
 enum MTLSConfigStore {
@@ -150,8 +128,9 @@ enum MTLSConfigStore {
         }
     }
 
-    static var currentMode: TransportRouteMode {
-        load().mode
+    static var defaultEndpointHint: String? {
+        guard Site.current.isConfigured else { return nil }
+        return Site.current.root
     }
 }
 
@@ -653,6 +632,7 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
     let baseURL: URL
     private let expectedHost: String
     private let serverPin: String
+    private let requireClientCertificate: Bool
     private let identityProvider: () -> (identity: SecIdentity, chain: [SecCertificate])?
     private var session: URLSession!
 
@@ -672,12 +652,13 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         guard let normalizedPin = MTLSConfigStore.normalizedServerPin(configuration.serverCertSHA256Pin) else {
             throw GateError.mtlsNotConfigured
         }
-        guard identityProvider() != nil else {
+        if configuration.requireClientCertificate, identityProvider() == nil {
             throw GateError.mtlsNotConfigured
         }
         self.baseURL = normalizedURL
         self.expectedHost = host.lowercased()
         self.serverPin = normalizedPin
+        self.requireClientCertificate = configuration.requireClientCertificate
         self.identityProvider = identityProvider
         super.init()
 
@@ -687,6 +668,7 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         sessionConfig.urlCache = nil
         sessionConfig.httpCookieStorage = nil
         sessionConfig.httpShouldSetCookies = false
+        sessionConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
         sessionConfig.timeoutIntervalForRequest = 20
         sessionConfig.timeoutIntervalForResource = 120
         self.session = URLSession(configuration: sessionConfig, delegate: self, delegateQueue: nil)
@@ -866,7 +848,7 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        // Strictly forbid HTTP redirects (matching Network/channel.go noRedirect).
+        // Strictly forbid HTTP redirects to prevent leaking bearer tokens or escaping the pinned host.
         completionHandler(nil)
     }
 
@@ -893,13 +875,17 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
     ) {
         let method = challenge.protectionSpace.authenticationMethod
         if method == NSURLAuthenticationMethodClientCertificate {
-            guard let loaded = identityProvider() else {
-                completionHandler(.cancelAuthenticationChallenge, nil)
+            if let loaded = identityProvider() {
+                let certs: [Any]? = loaded.chain.isEmpty ? nil : loaded.chain
+                let credential = URLCredential(identity: loaded.identity, certificates: certs, persistence: .none)
+                completionHandler(.useCredential, credential)
                 return
             }
-            let certs: [Any]? = loaded.chain.isEmpty ? nil : loaded.chain
-            let credential = URLCredential(identity: loaded.identity, certificates: certs, persistence: .none)
-            completionHandler(.useCredential, credential)
+            if requireClientCertificate {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            } else {
+                completionHandler(.useCredential, nil)
+            }
             return
         }
         if method == NSURLAuthenticationMethodServerTrust {
@@ -969,14 +955,12 @@ enum ChatSocket {
     #if SESSION_TEST
     case test(Fixture)
     #endif
-    case tunnel(Channel,Int32)
     case direct(DirectWebSocket)
-    var running:Bool {
+    var running: Bool {
         switch self {
         #if SESSION_TEST
         case .test(let f): return f.isAlive
         #endif
-        case .tunnel(_,let id): return ZhaoxiAlive(id) == 1
         case .direct(let ws): return ws.isAlive
         }
     }
@@ -985,25 +969,22 @@ enum ChatSocket {
         #if SESSION_TEST
         case .test(let f): f.onClose()
         #endif
-        case .tunnel(_,let id): Task.detached {ZhaoxiEnd(id)}
         case .direct(let ws): ws.close()
         }
     }
-    func send(_ body:String) async throws {
+    func send(_ body: String) async throws {
         switch self {
         #if SESSION_TEST
-        case .test(let f):try f.send(body)
+        case .test(let f): try f.send(body)
         #endif
-        case .tunnel(let c,let id):_ = try await c.call("send",body:body,stream:id)
         case .direct(let ws): try await ws.send(body)
         }
     }
     func read() async throws -> Data {
         switch self {
         #if SESSION_TEST
-        case .test(let f):return try f.read()
+        case .test(let f): return try f.read()
         #endif
-        case .tunnel(let c,let id):return try await c.call("read",stream:id)
         case .direct(let ws): return try await ws.read()
         }
     }

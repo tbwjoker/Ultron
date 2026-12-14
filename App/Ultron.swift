@@ -15,7 +15,6 @@ struct Item: Identifiable, Codable {
 
 enum SyncFailure: Equatable {
     case authExpired
-    case tailnetNeedsLogin
     case mtlsNotConfigured
     case invalidResponse
     case network(String)
@@ -201,7 +200,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 @MainActor struct Home: View {
     @Environment(\.colorScheme) private var theme
     @Environment(\.scenePhase) private var phase
-    @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @AppStorage(UltronSettingsKeys.speakReplies) private var speakReplies = false
@@ -289,16 +287,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var lastSeenSessionCount: [String: Int] = [:]
 
     // Connection & auth state
-    @State private var gateway = Gateway(tail: Tailnet())
+    @State private var gateway = Gateway()
     @StateObject private var paths = PathObserver()
     @State private var live = false
-    @State private var network = false
-    @State private var checking = false
-    @State private var waiting = false
-    @State private var started = false
-    @State private var tailnetReady = false
-    @State private var result = "尚未连接"
-    @State private var directMTLSLatencyMs: Int?
+    @State private var directLatencyMs: Int?
+    @State private var transportConfigRevision = 0
     @State private var authBusy = false
     @State private var authStatus = ""
     @State private var deltas: Int?
@@ -381,9 +374,24 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         _snapshotCache = StateObject(wrappedValue: SnapshotCache(inMemory: inMemory))
     }
 
-    private var tail: Tailnet { gateway.tail }
     private var palette: UltronPalette { UltronPalette(scheme: theme) }
-    private var configured: Bool { !Site.current.pin.isEmpty }
+    private var configured: Bool {
+        let _ = transportConfigRevision
+        #if DEBUG
+        if isPreviewMode { return true }
+        #endif
+        return MTLSConfigStore.normalizedEndpoint(MTLSConfigStore.load().endpoint) != nil
+            || Site.current.isConfigured
+    }
+    private var requiresClientCertInConfig: Bool {
+        let _ = transportConfigRevision
+        #if DEBUG
+        if isPreviewMode {
+            return previewMTLSConfiguration?.requireClientCertificate ?? true
+        }
+        #endif
+        return MTLSConfigStore.load().requireClientCertificate
+    }
     private var trimmed: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     #if DEBUG
@@ -899,30 +907,23 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var settingsSheetView: some View {
-        let onAppearSync: (() -> Void)? = isPreviewMode ? nil : { syncTailnetSnapshot() }
-        let diagnostic: String? = isPreviewMode ? "12:04:18 · dial.ok" : gateway.lastDiagnosticNote
-        let tailnetFlag: Bool? = (gateway.transportMode == .tailscale || isPreviewMode) ? tailnetReady : nil
-        let onModeChanged: ((TransportRouteMode) -> Void)? = isPreviewMode ? nil : { mode in
-            handleTransportModeChanged(mode)
+        let diagnostic: String? = isPreviewMode ? "12:04:18 · dial.mtls_ok" : gateway.lastDiagnosticNote
+        let onConfigChanged: (() -> Void)? = isPreviewMode ? nil : {
+            handleTransportConfigChanged()
         }
         let onProbe: (() async throws -> Int) = isPreviewMode
             ? { 64 }
             : {
-                let ms = try await gateway.probeDirectMTLS()
-                directMTLSLatencyMs = ms
+                let ms = try await gateway.probeConnection()
+                directLatencyMs = ms
                 return ms
             }
         return SettingsView(
             live: live,
             configured: configured,
-            networkReady: network,
-            checkingTail: checking,
-            tailStarted: started,
-            tailResult: result,
             authBusy: authBusy,
             authStatus: authStatus,
             deltas: deltas,
-            onCheckTail: { checkTail(true) },
             onLogin: performLogin,
             onForget: performForget,
             tasks: $tasks,
@@ -933,12 +934,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             lifeRhythm: lifeRhythm,
             voiceEngine: voiceEngine,
             initialDestination: settingsInitialDestination,
-            onAppearSyncTailnet: onAppearSync,
             diagnosticNote: diagnostic,
-            tailnetConnected: tailnetFlag,
-            onTransportModeChanged: onModeChanged,
-            onProbeDirectMTLS: onProbe,
-            initialDirectMTLSLatencyMs: directMTLSLatencyMs,
+            onTransportConfigChanged: onConfigChanged,
+            onProbeConnection: onProbe,
+            initialLatencyMs: directLatencyMs,
             previewMTLSConfiguration: resolvedPreviewMTLSConfiguration,
             previewMTLSIdentity: resolvedPreviewMTLSIdentity
         )
@@ -983,13 +982,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             lifeRhythm.reloadFromStorage()
             recordNightActiveAnchorIfNeeded(label: "夜间打开 Ultron")
             handlePendingIntentAction()
-            if gateway.transportMode == .tailscale {
-                if configured {
-                    tail.warmUp()
-                }
-                syncTailnetSnapshot()
-                if waiting && !checking { checkTail(false) }
-            }
             if live {
                 Task { await gateway.ensureFreshTokenSilently() }
             }
@@ -1017,9 +1009,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             cancelSilentHistoryPrewarm()
             needsSync = gateway.selected != nil
             if !isSending { gateway.close() }
-            if gateway.transportMode == .tailscale {
-                Task { await tail.resetTransport() }
-            }
         }
     }
 
@@ -2751,26 +2740,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         }
                         .buttonStyle(PressScaleStyle())
 
-                    case .tailnetNeedsLogin:
+                    case .mtlsNotConfigured:
                         Button {
                             Haptics.tap()
                             openSettings(destination: .accountAndNetwork)
                         } label: {
-                            Text("去授权私网")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(Color.white)
-                                .padding(.horizontal, 20)
-                                .padding(.vertical, 11)
-                                .background(Color.vermilion, in: Capsule())
-                        }
-                        .buttonStyle(PressScaleStyle())
-
-                    case .mtlsNotConfigured:
-                        Button {
-                            Haptics.tap()
-                            openSettings(destination: .directMTLS)
-                        } label: {
-                            Text("去配置 mTLS")
+                            Text("去配置连接")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(Color.white)
                                 .padding(.horizontal, 20)
@@ -3140,9 +3115,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         Text("连接你的 Hermes")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(palette.ink)
-                        Text(gateway.transportMode == .directMTLS
-                             ? "经 HTTPS + mTLS 与 Authentik 安全接入"
-                             : "经内置 Tailscale 私网与 Authentik 安全接入")
+                        Text("经原生 HTTPS 与 Authentik 安全接入")
                             .font(.caption)
                             .foregroundStyle(palette.secondaryInk)
                     }
@@ -4064,22 +4037,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .background(Color.vermilion, in: Capsule())
                 .buttonStyle(PressScaleStyle(scale: 0.94))
 
-            case .tailnetNeedsLogin:
-                Button("去授权") {
-                    Haptics.tap()
-                    openSettings(destination: .accountAndNetwork)
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.vermilion, in: Capsule())
-                .buttonStyle(PressScaleStyle(scale: 0.94))
-
             case .mtlsNotConfigured:
                 Button("去配置") {
                     Haptics.tap()
-                    openSettings(destination: .directMTLS)
+                    openSettings(destination: .accountAndNetwork)
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Color.white)
@@ -4644,7 +4605,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func failureIcon(_ failure: SyncFailure) -> String {
         switch failure {
         case .authExpired: return "person.crop.circle.badge.exclamationmark"
-        case .tailnetNeedsLogin: return "network.badge.shield.half.filled"
         case .mtlsNotConfigured: return "lock.doc"
         case .invalidResponse: return "exclamationmark.triangle"
         case .network: return "wifi.slash"
@@ -4655,8 +4615,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func failureTitle(_ failure: SyncFailure) -> String {
         switch failure {
         case .authExpired: return "登录状态已过期"
-        case .tailnetNeedsLogin: return "Tailscale 需要重新授权"
-        case .mtlsNotConfigured: return "HTTPS + mTLS 尚未配置"
+        case .mtlsNotConfigured:
+            return requiresClientCertInConfig ? "请先完成连接端点与证书配置" : "请先配置 HTTPS 连接端点"
         case .invalidResponse: return "服务返回异常"
         case .network(let title): return title
         case .approvalUnsupported: return "此操作需要确认"
@@ -4666,10 +4626,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func failureDetail(_ failure: SyncFailure) -> String {
         switch failure {
         case .authExpired: return "刷新登录态未能通过，请前往设置重新通过 Authentik 登录。"
-        case .tailnetNeedsLogin: return "当前内置 Tailscale 节点需要重新授权后才能接入私网。"
-        case .mtlsNotConfigured: return "已切换到 HTTPS + mTLS 直连，请先填写端点并导入客户端证书（不会回退 Tailscale）。"
-        case .invalidResponse: return "Hermes 返回的数据格式异常，并非私网连接中断。请稍后同步核对。"
-        case .network: return "未能通过私网连上 Hermes。客户端不会降级公网，也不会重复发送消息。"
+        case .mtlsNotConfigured:
+            return requiresClientCertInConfig
+                ? "请前往「设置 → 连接与账户」填写合法 HTTPS 端点并导入 .p12 客户端证书（若无需 mTLS 可关闭强制开关）。"
+                : "请前往「设置 → 连接与账户」填写合法 HTTPS 端点。"
+        case .invalidResponse: return "Hermes 返回的数据格式异常，并非网络连接中断。请稍后同步核对。"
+        case .network: return "暂时无法经原生 HTTPS 连上 Hermes。客户端不会重复发送消息，请检查网络或连接设置。"
         case .approvalUnsupported: return "当前版本暂不支持在手机端审批该操作。"
         }
     }
@@ -4677,13 +4639,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func failureShortHint(_ failure: SyncFailure) -> String {
         switch failure {
         case .authExpired: return "重新登录后即可恢复续聊。"
-        case .tailnetNeedsLogin: return "完成私网授权后自动恢复。"
-        case .mtlsNotConfigured: return "补齐端点与客户端证书后即可直连。"
+        case .mtlsNotConfigured:
+            return requiresClientCertInConfig ? "补齐 HTTPS 端点与客户端证书后即可直连。" : "填写合法 HTTPS 端点后即可直连。"
         case .invalidResponse: return "并非断网，请核对服务端状态或查看诊断。"
         case .network:
             return gateway.selected == nil
                 ? "未建立新会话，可恢复草稿或检查连接设置。"
-                : "未切换公网，也不会重复发送，请核对后重试。"
+                : "不会重复发送消息，请核对后重试。"
         case .approvalUnsupported: return "当前版本暂不支持操作审批。"
         }
     }
@@ -4733,28 +4695,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         #endif
 
         live = gateway.hasCredentials
-        if gateway.transportMode == .directMTLS {
-            if live {
-                Task { await gateway.ensureFreshTokenSilently() }
-            }
-        } else {
-            if configured {
-                tail.warmUp()
-            }
-            syncTailnetSnapshot()
-            Task {
-                network = await NetworkProbe.embeddedAsync()
-            }
-            Task {
-                try? await Task.sleep(for: .milliseconds(1600))
-                guard !Task.isCancelled, gateway.transportMode == .tailscale else { return }
-                syncTailnetSnapshot()
-            }
-            if live {
-                Task { await gateway.ensureFreshTokenSilently() }
-            }
-        }
         if live {
+            Task { await gateway.ensureFreshTokenSilently() }
             // 0ms instant hydration of cached history list
             let cachedHistory = snapshotCache.loadConversations()
             if !cachedHistory.isEmpty {
@@ -4784,41 +4726,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
-    private func syncTailnetSnapshot() {
+    private func handleTransportConfigChanged() {
         guard !isPreviewMode else { return }
-        guard gateway.transportMode == .tailscale else { return }
-        Task {
-            let snap = await tail.snapshotStatus()
-            guard gateway.transportMode == .tailscale else { return }
-            started = snap.started
-            tailnetReady = snap.ready
-            if !checking {
-                result = snap.summary
-            }
-        }
-    }
-
-    private func handleTransportModeChanged(_ mode: TransportRouteMode) {
-        guard !isPreviewMode else { return }
-        Task {
-            await gateway.reloadTransport(stopTailnetIfDirect: true)
-            if mode == .directMTLS {
-                started = false
-                tailnetReady = false
-                waiting = false
-                checking = false
-                result = "尚未连接"
-            } else {
-                directMTLSLatencyMs = nil
-                if configured {
-                    tail.warmUp()
-                }
-                network = await NetworkProbe.embeddedAsync()
-                syncTailnetSnapshot()
-            }
-            if live && phase == .active {
-                await gateway.ensureFreshTokenSilently()
-            }
+        directLatencyMs = nil
+        transportConfigRevision += 1
+        gateway.reloadTransport()
+        if live && phase == .active {
+            Task { await gateway.ensureFreshTokenSilently() }
         }
     }
 
@@ -4878,14 +4792,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         var tx = Transaction(animation: nil)
         tx.disablesAnimations = true
         withTransaction(tx) {
-            network = true
             live = true
-            result = "腾讯中继 · Hermes TLS 已验证"
-            started = true
-            tailnetReady = true
-            directMTLSLatencyMs = nil
-            previewMTLSConfiguration = nil
-            previewMTLSIdentity = nil
+            directLatencyMs = 64
+            previewMTLSConfiguration = PreviewScene.sampleV13MTLSConfiguration
+            previewMTLSIdentity = PreviewScene.sampleV13MTLSIdentity
             settingsInitialDestination = .root
             deltas = 38
             history = PreviewScene.sampleHistory
@@ -4983,7 +4893,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 currentTitle = "全部"
                 currentSessionDate = Date()
                 needsSync = true
-                syncState = .failed(.network("私网暂时无法连接"))
+                syncState = .failed(.network("暂时无法连接 Hermes"))
             case .syncing:
                 previewSessionID = PreviewScene.projectChannelSessionID
                 lines = []
@@ -5268,8 +5178,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     signals: PreviewScene.samplePanoramicLifeSignals,
                     focusName: "深度工作"
                 )
-                tailnetReady = true
-                result = "腾讯中继 · Hermes TLS 已验证"
                 lines = []
                 settingsInitialDestination = .root
                 settings = true
@@ -5287,9 +5195,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 memoryStore.seedPreview(PreviewScene.sampleV13MemoryEntriesWithRules)
                 previewMTLSConfiguration = PreviewScene.sampleV13MTLSConfiguration
                 previewMTLSIdentity = PreviewScene.sampleV13MTLSIdentity
-                directMTLSLatencyMs = 64
+                directLatencyMs = 64
                 lines = []
-                settingsInitialDestination = .directMTLS
+                settingsInitialDestination = .accountAndNetwork
                 settings = true
             }
         }
@@ -5650,7 +5558,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             do {
                 let resumed = try await gateway.resume(targetID)
                 guard !Task.isCancelled && gen == syncGeneration else { return }
-                syncTailnetSnapshot()
                 silentRetryPending = false
                 snapshotCache.saveLines(resumed.lines, for: resumed.stored)
                 let merged = mergeSyncedLines(existing: lines, incoming: resumed.lines)
@@ -5678,10 +5585,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 guard gen == syncGeneration else { return }
                 switchingToSessionID = nil
                 syncState = .failed(.authExpired)
-            } catch GateError.tailnetNeedsLogin {
-                guard gen == syncGeneration else { return }
-                switchingToSessionID = nil
-                syncState = .failed(.tailnetNeedsLogin)
             } catch GateError.mtlsNotConfigured {
                 guard gen == syncGeneration else { return }
                 switchingToSessionID = nil
@@ -6612,7 +6515,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     at: 0
                 )
             }
-            let demoReply = Line(mine: false, text: "已收到（预览模式演示回复）。实际使用时将通过私网发往你的 Hermes。")
+            let demoReply = Line(mine: false, text: "已收到（预览模式演示回复）。实际使用时将经原生 HTTPS 发往你的 Hermes。")
             lineTimestamps[demoReply.id] = Date()
             UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
                 acknowledgedUserLineID = userLine.id
@@ -6737,7 +6640,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 silentRetryPending = false
                 silentRetrySessionID = nil
                 syncState = .idle
-                syncTailnetSnapshot()
                 Haptics.soft()
 
                 if shouldSpeakReply && speakReplies && phase == .active && !finalReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -6759,11 +6661,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 pendingUserLineID = nil
                 if gateway.selected == nil { lastFailedNewChatDraft = raw }
                 syncState = .failed(.authExpired)
-            } catch GateError.tailnetNeedsLogin {
-                bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
-                pendingUserLineID = nil
-                if gateway.selected == nil { lastFailedNewChatDraft = raw }
-                syncState = .failed(.tailnetNeedsLogin)
             } catch GateError.mtlsNotConfigured {
                 bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s)
                 pendingUserLineID = nil
@@ -6892,7 +6789,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             do {
                 let snapshot = try await gateway.resume(id)
                 guard !Task.isCancelled && gen == syncGeneration else { return }
-                syncTailnetSnapshot()
                 silentRetryPending = false
                 silentRetrySessionID = nil
                 snapshotCache.saveLines(snapshot.lines, for: snapshot.stored)
@@ -6942,10 +6838,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 guard gen == syncGeneration else { return }
                 silentRetryPending = false
                 syncState = .failed(.authExpired)
-            } catch GateError.tailnetNeedsLogin {
-                guard gen == syncGeneration else { return }
-                silentRetryPending = false
-                syncState = .failed(.tailnetNeedsLogin)
             } catch GateError.mtlsNotConfigured {
                 guard gen == syncGeneration else { return }
                 silentRetryPending = false
@@ -6965,9 +6857,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     syncState = .idle
                     silentRetryPending = true
                     silentRetrySessionID = id
-                    if gateway.transportMode == .tailscale {
-                        Task { await tail.resetTransport() }
-                    }
                     if attempt < 3 {
                         scheduleSilentRestoreBackoff(sessionID: id, attempt: attempt)
                     }
@@ -7062,7 +6951,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             do {
                 let rows = try await gateway.list(archived: false)
                 guard !Task.isCancelled && gen == historyTaskGeneration else { return }
-                syncTailnetSnapshot()
                 let hadBaseline = !lastSeenSessionUpdatedAt.isEmpty
                 for row in rows {
                     if hadBaseline,
@@ -7236,52 +7124,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
-    // MARK: - Tailscale & Authentik Settings Operations
-
-    private func checkTail(_ browser: Bool) {
-        guard gateway.transportMode == .tailscale else { return }
-        guard !checking else { return }
-        started = true
-        waiting = false
-        checking = true
-        result = "正在检测…"
-
-        Task {
-            defer {
-                checking = false
-                syncTailnetSnapshot()
-            }
-            do {
-                switch try await tail.check(allowBrowser: browser) {
-                case .login(let url):
-                    result = "完成浏览器授权后返回，应用会自动检测。"
-                    tailnetReady = false
-                    waiting = true
-                    openURL(url)
-                case .message(let text):
-                    result = text
-                    if text.hasPrefix("VPS 已响应") || text == "正在验证私网路径" {
-                        do {
-                            let channel = try await tail.channel()
-                            let relayed = try await channel.check()
-                            let path = Site.current.relayPin == nil ? text : (relayed ? "腾讯中继" : "Oracle 私网备用")
-                            let verified = path + " · Hermes TLS 已验证"
-                            await tail.recordVerifiedPath(verified)
-                            result = verified
-                            tailnetReady = true
-                            Haptics.success()
-                        } catch {
-                            tailnetReady = false
-                            result = text + " · Hermes 私网验证失败"
-                        }
-                    }
-                }
-            } catch {
-                tailnetReady = false
-                result = "连接失败，请检查网络和 Tailscale 授权。"
-            }
-        }
-    }
+    // MARK: - Authentik & Account Settings Operations
 
     private func performLogin() {
         guard !authBusy else { return }
@@ -7293,7 +7136,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             do {
                 try await gateway.login()
                 gateway.close()
-                syncTailnetSnapshot()
                 replySpeaker.stop()
                 queueDrainTask?.cancel()
                 queuedPrompts.removeAll()
@@ -7343,13 +7185,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     loadHistory(silent: true)
                 }
             } catch GateError.mtlsNotConfigured {
-                authStatus = "请先在上方填写合法 HTTPS 端点并导入客户端证书，再完成 Authentik 登录。"
-            } catch GateError.tailnetNeedsLogin {
-                authStatus = "请先完成 Tailscale 私网授权，再登录 Authentik。"
+                authStatus = MTLSConfigStore.load().requireClientCertificate
+                    ? "请先在上方填写合法 HTTPS 端点并导入 .p12 客户端证书（或关闭强制 mTLS），再完成 Authentik 登录。"
+                    : "请先在上方填写合法 HTTPS 端点，再完成 Authentik 登录。"
+            } catch GateError.cancelled {
+                authStatus = "已取消 Authentik 登录。"
             } catch {
-                authStatus = gateway.transportMode == .directMTLS
-                    ? "未完成登录，请先确认 HTTPS + mTLS 直连就绪并检查钥匙串权限。"
-                    : "未完成登录，请先确认 Tailscale 私网就绪并检查钥匙串权限。"
+                authStatus = "未完成登录，请先确认 HTTPS 连接与证书配置就绪并检查钥匙串权限。"
             }
         }
     }

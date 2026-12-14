@@ -14,8 +14,8 @@ INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.productivity
 INFOPLIST_KEY_UILaunchScreen_Generation = YES
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait
-MARKETING_VERSION = 1.3.0
-CURRENT_PROJECT_VERSION = 14
+MARKETING_VERSION = 1.4.0
+CURRENT_PROJECT_VERSION = 15
 INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = Ultron 仅在设备本地只读整理今明两天的日程摘要，由你决定是否随消息发给私有 Hermes 助理。
 INFOPLIST_KEY_NSRemindersFullAccessUsageDescription = Ultron 仅在设备本地只读整理未完成的提醒事项摘要，由你决定是否随消息发给私有 Hermes 助理。
 INFOPLIST_KEY_NSHealthShareUsageDescription = Ultron 仅在设备本地只读汇总近 7 日睡眠趋势、HRV、步数、体能训练与正念等精力摘要，由你决定是否随晨报发给私有 Hermes 助理。
@@ -28,14 +28,7 @@ ENABLE_HARDENED_RUNTIME = YES
 ENABLE_APP_SANDBOX = YES
 ENABLE_INCOMING_NETWORK_CONNECTIONS = YES
 ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES
-TSROOT = $(HOME)/Library/Caches/PersonalAssistant/zhaoxi-net
-HEADER_SEARCH_PATHS = "$(TSROOT)"
-SWIFT_OBJC_BRIDGING_HEADER = App/Bridge.h
-TSLIB[sdk=macosx*] = libtailscale.a
-TSLIB[sdk=iphoneos*] = libtailscale_ios.a
-TSLIB[sdk=iphonesimulator*] = libtailscale_ios_sim_arm64.a
-OTHER_LDFLAGS = "$(TSROOT)/$(TSLIB)" -framework Security -framework CoreFoundation -framework SystemConfiguration -framework CoreServices
-OTHER_LDFLAGS[sdk=iphone*] = "$(TSROOT)/$(TSLIB)" -framework Security -framework CoreFoundation -framework SystemConfiguration -framework MobileCoreServices
+OTHER_LDFLAGS = -framework Security -framework CoreFoundation
 ALWAYS_SEARCH_USER_PATHS = NO
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
 ASSETCATALOG_COMPILER_APPICON_NAME[sdk=iphone*] = AppIcon

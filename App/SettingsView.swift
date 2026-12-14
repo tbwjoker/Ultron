@@ -58,7 +58,7 @@ struct SettingsView: View {
         var searchKeywords: [String] {
             switch self {
             case .accountAndNetwork:
-                return ["账户", "私网", "连接通道", "通道", "直连", "mtls", "mTLS", "证书", "https", "p12", "pfx", "指纹", "tailscale", "authentik", "登录", "连接", "中继", "腾讯", "oracle", "诊断", "account", "network", "transport"]
+                return ["账户", "连接", "直连", "https", "HTTPS", "mtls", "mTLS", "证书", "客户端证书", "p12", "pfx", "指纹", "sha256", "authentik", "Authentik", "登录", "端点", "代理", "诊断", "account", "network", "transport", "tls"]
             case .rules:
                 return ["规则", "rules", "边界", "约束", "示例", "个人助理"]
             case .capabilities:
@@ -82,7 +82,7 @@ struct SettingsView: View {
             case .snapshotCache:
                 return ["本机秒开缓存", "缓存", "清空缓存", "秒开", "快照", "cache", "隐私"]
             case .networkProtection:
-                return ["网络与私网保护", "私网直连", "连接通道", "直连", "mtls", "mTLS", "双向证书", "tls", "证书", "安全", "tailscale", "腾讯中继", "oracle", "关于"]
+                return ["网络与连接安全", "网络", "连接安全", "连接", "直连", "https", "HTTPS", "mtls", "mTLS", "双向证书", "客户端证书", "tls", "证书", "指纹", "安全", "代理", "关于", "security"]
             case .version:
                 return ["版本", "version", "关于", "build"]
             }
@@ -91,14 +91,9 @@ struct SettingsView: View {
 
     let live: Bool
     let configured: Bool
-    let networkReady: Bool
-    let checkingTail: Bool
-    let tailStarted: Bool
-    let tailResult: String
     let authBusy: Bool
     let authStatus: String
     let deltas: Int?
-    let onCheckTail: () -> Void
     let onLogin: () -> Void
     let onForget: () -> Void
     @Binding var tasks: [Item]
@@ -109,11 +104,9 @@ struct SettingsView: View {
     @ObservedObject var lifeRhythm: LifeRhythmStore
     @ObservedObject var voiceEngine: VoiceCaptureEngine
     let initialDestination: InitialDestination
-    let onAppearSyncTailnet: (() -> Void)?
     let diagnosticNote: String?
-    let tailnetConnected: Bool?
-    let onTransportModeChanged: ((TransportRouteMode) -> Void)?
-    let onProbeDirectMTLS: (() async throws -> Int)?
+    let onTransportConfigChanged: (() -> Void)?
+    let onProbeConnection: (() async throws -> Int)?
     private let isPreviewIsolated: Bool
 
     @AppStorage(UltronSettingsKeys.speakReplies) private var speakReplies = false
@@ -132,20 +125,15 @@ struct SettingsView: View {
     @State private var confirmForget = false
     @State private var mtlsConfig: MTLSConfiguration
     @State private var mtlsIdentity: MTLSIdentitySummary?
-    @State private var mtlsLastLatencyMs: Int?
-    @State private var probingMTLS = false
+    @State private var lastLatencyMs: Int?
+    @State private var probingConnection = false
 
     init(
         live: Bool,
         configured: Bool,
-        networkReady: Bool,
-        checkingTail: Bool,
-        tailStarted: Bool,
-        tailResult: String,
         authBusy: Bool,
         authStatus: String,
         deltas: Int?,
-        onCheckTail: @escaping () -> Void,
         onLogin: @escaping () -> Void,
         onForget: @escaping () -> Void,
         tasks: Binding<[Item]>,
@@ -156,25 +144,18 @@ struct SettingsView: View {
         lifeRhythm: LifeRhythmStore,
         voiceEngine: VoiceCaptureEngine,
         initialDestination: InitialDestination = .root,
-        onAppearSyncTailnet: (() -> Void)? = nil,
         diagnosticNote: String? = nil,
-        tailnetConnected: Bool? = nil,
-        onTransportModeChanged: ((TransportRouteMode) -> Void)? = nil,
-        onProbeDirectMTLS: (() async throws -> Int)? = nil,
-        initialDirectMTLSLatencyMs: Int? = nil,
+        onTransportConfigChanged: (() -> Void)? = nil,
+        onProbeConnection: (() async throws -> Int)? = nil,
+        initialLatencyMs: Int? = nil,
         previewMTLSConfiguration: MTLSConfiguration? = nil,
         previewMTLSIdentity: MTLSIdentitySummary? = nil
     ) {
         self.live = live
         self.configured = configured
-        self.networkReady = networkReady
-        self.checkingTail = checkingTail
-        self.tailStarted = tailStarted
-        self.tailResult = tailResult
         self.authBusy = authBusy
         self.authStatus = authStatus
         self.deltas = deltas
-        self.onCheckTail = onCheckTail
         self.onLogin = onLogin
         self.onForget = onForget
         self._tasks = tasks
@@ -185,11 +166,9 @@ struct SettingsView: View {
         self.lifeRhythm = lifeRhythm
         self.voiceEngine = voiceEngine
         self.initialDestination = initialDestination
-        self.onAppearSyncTailnet = onAppearSyncTailnet
         self.diagnosticNote = diagnosticNote
-        self.tailnetConnected = tailnetConnected
-        self.onTransportModeChanged = onTransportModeChanged
-        self.onProbeDirectMTLS = onProbeDirectMTLS
+        self.onTransportConfigChanged = onTransportConfigChanged
+        self.onProbeConnection = onProbeConnection
 
         #if DEBUG
         let previewIsolated = previewMTLSConfiguration != nil
@@ -206,13 +185,7 @@ struct SettingsView: View {
         let initialIdentity: MTLSIdentitySummary?
         #if DEBUG
         if previewIsolated {
-            if let previewMTLSConfiguration {
-                initialConfig = previewMTLSConfiguration
-            } else if initialDestination == .directMTLS {
-                initialConfig = MTLSConfiguration(mode: .directMTLS, endpoint: "", serverCertSHA256Pin: "")
-            } else {
-                initialConfig = .default
-            }
+            initialConfig = previewMTLSConfiguration ?? .default
             initialIdentity = previewMTLSIdentity
         } else {
             initialConfig = MTLSConfigStore.load()
@@ -227,7 +200,7 @@ struct SettingsView: View {
 
         _mtlsConfig = State(initialValue: initialConfig)
         _mtlsIdentity = State(initialValue: initialIdentity)
-        _mtlsLastLatencyMs = State(initialValue: initialDirectMTLSLatencyMs)
+        _lastLatencyMs = State(initialValue: initialLatencyMs)
 
         let path: [Destination]
         switch initialDestination {
@@ -266,127 +239,58 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.0"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
         return build.isEmpty ? ver : "\(ver) (\(build))"
     }
 
-    private var tailVerifiedFromResult: Bool {
-        tailResult.contains("已验证")
-            || tailResult.contains("已响应")
-            || tailResult.contains("已就绪")
-            || tailResult.contains("运行中")
-    }
-
-    private var isTailnetOnline: Bool {
-        if let tailnetConnected {
-            return tailnetConnected
-        }
-        if tailVerifiedFromResult {
-            return true
-        }
-        let trimmed = tailResult.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isPlaceholder = trimmed.isEmpty || trimmed == "尚未连接"
-        return live && configured && networkReady && isPlaceholder
-    }
-
-    private var liveTailnetStatusLabel: String {
-        if !configured { return "离线预览" }
-        if !networkReady { return "内置网络未就绪" }
-        if checkingTail { return "正在检测私网…" }
-
-        let trimmed = tailResult.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.contains("腾讯中继") {
-            return "私网已就绪 · 腾讯中继"
-        }
-        if trimmed.contains("Oracle") {
-            return "私网已就绪 · Oracle 备用"
-        }
-        if trimmed.contains("直连") {
-            return "私网已就绪 · 直连"
-        }
-        if trimmed.contains("DERP") {
-            return "私网已就绪 · DERP"
-        }
-        if trimmed.contains("Peer Relay") {
-            return "私网已就绪 · Peer Relay"
-        }
-        if tailVerifiedFromResult {
-            return trimmed
-        }
-        if isTailnetOnline {
-            return "私网运行中"
-        }
-        if trimmed.isEmpty || trimmed == "尚未连接" {
-            return tailStarted ? "私网连接中" : "等待连接私网"
-        }
-        return trimmed
-    }
-
-    private var transportMode: TransportRouteMode {
-        mtlsConfig.mode
-    }
-
-    private var isMTLSEndpointValid: Bool {
+    private var isEndpointValid: Bool {
         MTLSConfigStore.normalizedEndpoint(mtlsConfig.endpoint) != nil
     }
 
-    private var isMTLSPinValid: Bool {
+    private var isPinValid: Bool {
         MTLSConfigStore.normalizedServerPin(mtlsConfig.serverCertSHA256Pin) != nil
     }
 
-    private var isDirectMTLSReady: Bool {
-        isMTLSEndpointValid && isMTLSPinValid && mtlsIdentity != nil
+    private var isUsingClientCertificate: Bool {
+        mtlsConfig.requireClientCertificate || mtlsIdentity != nil
     }
 
-    private var directMTLSStatusLabel: String {
-        if !configured { return "离线预览" }
-        if probingMTLS { return "正在检测 HTTPS + mTLS…" }
-        if !isMTLSEndpointValid && mtlsIdentity == nil {
-            return "待填写端点并导入客户端证书"
+    private var isConnectionReady: Bool {
+        isEndpointValid && isPinValid && (!mtlsConfig.requireClientCertificate || mtlsIdentity != nil)
+    }
+
+    private var connectionStatusLabel: String {
+        if probingConnection {
+            return isUsingClientCertificate ? "正在检测 HTTPS + mTLS…" : "正在检测 HTTPS 连接…"
         }
-        if !isMTLSEndpointValid {
-            return "待填写合法 https:// 端点"
+        if !isEndpointValid {
+            return "待配置 HTTPS 端点"
         }
-        if mtlsIdentity == nil {
+        if mtlsConfig.requireClientCertificate && mtlsIdentity == nil {
             return "待导入客户端证书"
         }
-        if !isMTLSPinValid {
+        if !isPinValid {
             return "服务端指纹格式有误"
         }
-        if let ms = mtlsLastLatencyMs {
-            return "HTTPS + mTLS 已就绪 · \(ms) ms"
+        let prefix = isUsingClientCertificate ? "HTTPS + mTLS 已就绪" : "HTTPS 已就绪"
+        if let ms = lastLatencyMs {
+            return "\(prefix) · \(ms) ms"
         }
-        return "HTTPS + mTLS 已就绪"
-    }
-
-    private var activeTransportStatusLabel: String {
-        transportMode == .directMTLS ? directMTLSStatusLabel : liveTailnetStatusLabel
-    }
-
-    private var isActiveTransportBusy: Bool {
-        transportMode == .directMTLS ? probingMTLS : checkingTail
-    }
-
-    private var isActiveTransportReady: Bool {
-        transportMode == .directMTLS ? isDirectMTLSReady : isTailnetOnline
+        return prefix
     }
 
     private var accountTitle: String {
-        if !configured { return "本机预览模式" }
-        if live { return "已登录 Hermes" }
-        return "Authentik 未登录"
+        live ? "已登录 Hermes" : "尚未登录"
     }
 
     private var accountAuthBadgeText: String? {
-        guard configured else { return nil }
-        return live ? "Authentik" : "待登录"
+        live ? "Authentik" : "待登录"
     }
 
     private var accountStatusDotColor: Color {
-        if !configured { return palette.tertiaryInk }
-        if live && isActiveTransportReady { return .jade }
-        if live || isActiveTransportReady { return .amberWarm }
+        if live && isConnectionReady { return .jade }
+        if live || isConnectionReady { return .amberWarm }
         return palette.tertiaryInk
     }
 
@@ -506,11 +410,11 @@ struct SettingsView: View {
             )
             .animation(
                 UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-                value: activeTransportStatusLabel
+                value: connectionStatusLabel
             )
             .animation(
                 UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-                value: transportMode
+                value: mtlsConfig.requireClientCertificate
             )
             .animation(
                 UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
@@ -520,9 +424,6 @@ struct SettingsView: View {
                 if !isPreviewIsolated {
                     mtlsConfig = MTLSConfigStore.load()
                     mtlsIdentity = MTLSIdentityVault.summary()
-                }
-                if mtlsConfig.mode == .tailscale {
-                    onAppearSyncTailnet?()
                 }
                 if !lifeRhythm.inMemory {
                     lifeRhythm.reloadFromStorage()
@@ -629,7 +530,7 @@ struct SettingsView: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(palette.ink)
 
-            Text("试试搜索「规则」「mTLS」「证书」「安静时段」或「私网」")
+            Text("试试搜索「规则」「HTTPS」「mTLS」「证书」或「安静时段」")
                 .font(.caption)
                 .foregroundStyle(palette.secondaryInk)
         }
@@ -643,78 +544,69 @@ struct SettingsView: View {
         )
     }
 
-    // MARK: - Group 1: Account & Adaptive Transport Top Card
+    // MARK: - Group 1: Account & Direct HTTPS + mTLS Top Card
 
     private var accountAndNetworkCard: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            settingsGroup(title: transportMode == .directMTLS ? "账户与连接" : "账户与私网") {
-                NavigationLink(value: Destination.accountAndNetwork) {
-                    HStack(spacing: 13) {
-                        ZStack {
-                            Circle()
-                                .fill(palette.surfaceSoft)
-                                .frame(width: 40, height: 40)
-                            Image(systemName: live ? "person.crop.circle.badge.checkmark" : "person.crop.circle")
-                                .font(.system(size: 18, weight: .regular))
-                                .foregroundStyle(palette.ink.opacity(0.82))
-                        }
-
-                        VStack(alignment: .leading, spacing: 3.5) {
-                            HStack(spacing: 6) {
-                                Text(accountTitle)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(palette.ink)
-                                    .lineLimit(1)
-
-                                if let badge = accountAuthBadgeText {
-                                    Text(badge)
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(live ? palette.secondaryInk : Color.amberWarm)
-                                        .padding(.horizontal, 6.5)
-                                        .padding(.vertical, 2)
-                                        .background(
-                                            live ? palette.surfaceSoft : palette.amberWash,
-                                            in: Capsule()
-                                        )
-                                }
-                            }
-
-                            HStack(spacing: 6) {
-                                if isActiveTransportBusy || authBusy {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                } else {
-                                    Circle()
-                                        .fill(accountStatusDotColor)
-                                        .frame(width: 6.5, height: 6.5)
-                                }
-                                Text(activeTransportStatusLabel)
-                                    .font(.caption)
-                                    .foregroundStyle(palette.secondaryInk)
-                                    .lineLimit(1)
-                                    .contentTransition(.opacity)
-                            }
-                        }
-
-                        Spacer(minLength: 8)
-
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(palette.tertiaryInk)
+        settingsGroup(title: "账户与连接") {
+            NavigationLink(value: Destination.accountAndNetwork) {
+                HStack(spacing: 13) {
+                    ZStack {
+                        Circle()
+                            .fill(palette.surfaceSoft)
+                            .frame(width: 40, height: 40)
+                        Image(systemName: live ? "person.crop.circle.badge.checkmark" : "person.crop.circle")
+                            .font(.system(size: 18, weight: .regular))
+                            .foregroundStyle(palette.ink.opacity(0.82))
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 13)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(SettingsRowButtonStyle(palette: palette))
-            }
 
-            if transportMode == .tailscale {
-                Text("当前使用内置 Tailscale 私网 · 点入可切换至 HTTPS + mTLS 极速直连")
-                    .font(.caption)
-                    .foregroundStyle(palette.tertiaryInk)
-                    .padding(.horizontal, 6)
+                    VStack(alignment: .leading, spacing: 3.5) {
+                        HStack(spacing: 6) {
+                            Text(accountTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+
+                            if let badge = accountAuthBadgeText {
+                                Text(badge)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(live ? palette.secondaryInk : Color.amberWarm)
+                                    .padding(.horizontal, 6.5)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        live ? palette.surfaceSoft : palette.amberWash,
+                                        in: Capsule()
+                                    )
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            if probingConnection || authBusy {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                Circle()
+                                    .fill(accountStatusDotColor)
+                                    .frame(width: 6.5, height: 6.5)
+                            }
+                            Text(connectionStatusLabel)
+                                .font(.caption)
+                                .foregroundStyle(palette.secondaryInk)
+                                .lineLimit(1)
+                                .contentTransition(.opacity)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(SettingsRowButtonStyle(palette: palette))
         }
     }
 
@@ -857,8 +749,8 @@ struct SettingsView: View {
             NavigationLink(value: Destination.networkProtection) {
                 SettingsNavRowContent(
                     icon: "lock.shield",
-                    title: "网络与私网保护",
-                    trailing: transportMode == .directMTLS ? "HTTPS + mTLS" : "私网直连",
+                    title: "网络与连接安全",
+                    trailing: isUsingClientCertificate ? "HTTPS + mTLS" : "原生 HTTPS",
                     palette: palette
                 )
             }
@@ -1068,14 +960,9 @@ struct SettingsView: View {
     private func destinationView(for destination: Destination) -> some View {
         switch destination {
         case .accountAndNetwork:
-            AccountAndNetworkSettingsView(
+            AccountAndTransportSettingsView(
                 live: live,
                 configured: configured,
-                networkReady: networkReady,
-                checkingTail: checkingTail,
-                tailStarted: tailStarted,
-                liveTailnetStatusLabel: liveTailnetStatusLabel,
-                isTailnetOnline: isTailnetOnline,
                 authBusy: authBusy,
                 authStatus: authStatus,
                 deltas: deltas,
@@ -1086,12 +973,8 @@ struct SettingsView: View {
                 palette: palette,
                 mtlsConfig: $mtlsConfig,
                 mtlsIdentity: $mtlsIdentity,
-                mtlsLastLatencyMs: $mtlsLastLatencyMs,
-                probingMTLS: $probingMTLS,
-                onCheckTail: {
-                    fireTapHaptic()
-                    onCheckTail()
-                },
+                lastLatencyMs: $lastLatencyMs,
+                probingConnection: $probingConnection,
                 onLogin: {
                     fireTapHaptic()
                     onLogin()
@@ -1104,9 +987,8 @@ struct SettingsView: View {
                     fireTapHaptic()
                     navigationPath.append(.scratchpad)
                 },
-                onSyncTailnet: onAppearSyncTailnet,
-                onTransportModeChanged: onTransportModeChanged,
-                onProbeDirectMTLS: onProbeDirectMTLS
+                onTransportConfigChanged: onTransportConfigChanged,
+                onProbeConnection: onProbeConnection
             )
 
         case .rules:
@@ -1153,11 +1035,10 @@ struct SettingsView: View {
 
         case .networkProtection:
             NetworkProtectionSettingsView(
-                liveTailnetStatusLabel: liveTailnetStatusLabel,
-                isTailnetOnline: isTailnetOnline,
-                transportMode: transportMode,
-                directMTLSStatusLabel: directMTLSStatusLabel,
-                isDirectMTLSReady: isDirectMTLSReady,
+                connectionStatusLabel: connectionStatusLabel,
+                isConnectionReady: isConnectionReady,
+                requireClientCertificate: mtlsConfig.requireClientCertificate,
+                hasClientCertificate: mtlsIdentity != nil,
                 palette: palette
             )
 
@@ -1407,7 +1288,7 @@ private struct SettingsMenuRow<MenuContent: View>: View {
     }
 }
 
-// MARK: - Subpage 1: Account & Transport Settings (Tailscale / HTTPS + mTLS)
+// MARK: - Subpage 1: Account & Direct HTTPS + mTLS Transport Settings
 
 private struct PendingPKCS12Import: Identifiable {
     let id = UUID()
@@ -1415,7 +1296,7 @@ private struct PendingPKCS12Import: Identifiable {
     let data: Data
 }
 
-private struct AccountAndNetworkSettingsView: View {
+private struct AccountAndTransportSettingsView: View {
     private enum MTLSField: Hashable {
         case endpoint
         case serverPin
@@ -1430,11 +1311,6 @@ private struct AccountAndNetworkSettingsView: View {
 
     let live: Bool
     let configured: Bool
-    let networkReady: Bool
-    let checkingTail: Bool
-    let tailStarted: Bool
-    let liveTailnetStatusLabel: String
-    let isTailnetOnline: Bool
     let authBusy: Bool
     let authStatus: String
     let deltas: Int?
@@ -1445,18 +1321,15 @@ private struct AccountAndNetworkSettingsView: View {
     let palette: UltronPalette
     @Binding var mtlsConfig: MTLSConfiguration
     @Binding var mtlsIdentity: MTLSIdentitySummary?
-    @Binding var mtlsLastLatencyMs: Int?
-    @Binding var probingMTLS: Bool
-    let onCheckTail: () -> Void
+    @Binding var lastLatencyMs: Int?
+    @Binding var probingConnection: Bool
     let onLogin: () -> Void
     let onRequestForget: () -> Void
     let onOpenScratchpad: () -> Void
-    let onSyncTailnet: (() -> Void)?
-    let onTransportModeChanged: ((TransportRouteMode) -> Void)?
-    let onProbeDirectMTLS: (() async throws -> Int)?
+    let onTransportConfigChanged: (() -> Void)?
+    let onProbeConnection: (() async throws -> Int)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var segmentNamespace
     @FocusState private var focusedField: MTLSField?
 
     @State private var showDiagnostics = false
@@ -1469,16 +1342,11 @@ private struct AccountAndNetworkSettingsView: View {
     @State private var pendingImport: PendingPKCS12Import?
     @State private var confirmRemoveIdentity = false
     @State private var certStatusMessage: String?
-    @State private var mtlsProbeError: String?
+    @State private var probeError: String?
 
     init(
         live: Bool,
         configured: Bool,
-        networkReady: Bool,
-        checkingTail: Bool,
-        tailStarted: Bool,
-        liveTailnetStatusLabel: String,
-        isTailnetOnline: Bool,
         authBusy: Bool,
         authStatus: String,
         deltas: Int?,
@@ -1489,23 +1357,16 @@ private struct AccountAndNetworkSettingsView: View {
         palette: UltronPalette,
         mtlsConfig: Binding<MTLSConfiguration>,
         mtlsIdentity: Binding<MTLSIdentitySummary?>,
-        mtlsLastLatencyMs: Binding<Int?>,
-        probingMTLS: Binding<Bool>,
-        onCheckTail: @escaping () -> Void,
+        lastLatencyMs: Binding<Int?>,
+        probingConnection: Binding<Bool>,
         onLogin: @escaping () -> Void,
         onRequestForget: @escaping () -> Void,
         onOpenScratchpad: @escaping () -> Void,
-        onSyncTailnet: (() -> Void)?,
-        onTransportModeChanged: ((TransportRouteMode) -> Void)?,
-        onProbeDirectMTLS: (() async throws -> Int)?
+        onTransportConfigChanged: (() -> Void)?,
+        onProbeConnection: (() async throws -> Int)?
     ) {
         self.live = live
         self.configured = configured
-        self.networkReady = networkReady
-        self.checkingTail = checkingTail
-        self.tailStarted = tailStarted
-        self.liveTailnetStatusLabel = liveTailnetStatusLabel
-        self.isTailnetOnline = isTailnetOnline
         self.authBusy = authBusy
         self.authStatus = authStatus
         self.deltas = deltas
@@ -1516,15 +1377,13 @@ private struct AccountAndNetworkSettingsView: View {
         self.palette = palette
         self._mtlsConfig = mtlsConfig
         self._mtlsIdentity = mtlsIdentity
-        self._mtlsLastLatencyMs = mtlsLastLatencyMs
-        self._probingMTLS = probingMTLS
-        self.onCheckTail = onCheckTail
+        self._lastLatencyMs = lastLatencyMs
+        self._probingConnection = probingConnection
         self.onLogin = onLogin
         self.onRequestForget = onRequestForget
         self.onOpenScratchpad = onOpenScratchpad
-        self.onSyncTailnet = onSyncTailnet
-        self.onTransportModeChanged = onTransportModeChanged
-        self.onProbeDirectMTLS = onProbeDirectMTLS
+        self.onTransportConfigChanged = onTransportConfigChanged
+        self.onProbeConnection = onProbeConnection
         _endpointDraft = State(initialValue: mtlsConfig.wrappedValue.endpoint)
         _pinDraft = State(initialValue: mtlsConfig.wrappedValue.serverCertSHA256Pin)
         _showServerPinSection = State(initialValue: !mtlsConfig.wrappedValue.serverCertSHA256Pin.isEmpty)
@@ -1546,12 +1405,12 @@ private struct AccountAndNetworkSettingsView: View {
         return formatter
     }()
 
-    private var mode: TransportRouteMode {
-        mtlsConfig.mode
+    private var toggleTint: Color {
+        SettingsChrome.toggleTint(for: palette)
     }
 
-    private var isDirectMTLS: Bool {
-        mode == .directMTLS
+    private var defaultEndpointHint: String? {
+        isPreviewIsolated ? nil : MTLSConfigStore.defaultEndpointHint
     }
 
     private var trimmedEndpointDraft: String {
@@ -1588,83 +1447,60 @@ private struct AccountAndNetworkSettingsView: View {
         return candidate != mtlsConfig.serverCertSHA256Pin
     }
 
-    private var isSavedDirectMTLSReady: Bool {
+    private var isSavedEndpointValid: Bool {
         MTLSConfigStore.normalizedEndpoint(mtlsConfig.endpoint) != nil
-            && MTLSConfigStore.normalizedServerPin(mtlsConfig.serverCertSHA256Pin) != nil
-            && mtlsIdentity != nil
     }
 
-    private var directMTLSStatusLine: String {
-        if !configured { return "离线预览" }
-        if probingMTLS { return "正在检测 mTLS 直连…" }
-        if let ms = mtlsLastLatencyMs, isSavedDirectMTLSReady {
-            return "HTTPS + mTLS 已就绪 · \(ms) ms"
+    private var isSavedPinValid: Bool {
+        MTLSConfigStore.normalizedServerPin(mtlsConfig.serverCertSHA256Pin) != nil
+    }
+
+    private var isUsingClientCertificate: Bool {
+        mtlsConfig.requireClientCertificate || mtlsIdentity != nil
+    }
+
+    private var isSavedConnectionReady: Bool {
+        isSavedEndpointValid
+            && isSavedPinValid
+            && (!mtlsConfig.requireClientCertificate || mtlsIdentity != nil)
+    }
+
+    private var effectiveConfigured: Bool {
+        configured || isSavedEndpointValid || isEndpointDraftValid || Site.current.isConfigured
+    }
+
+    private var connectionStatusLine: String {
+        if probingConnection {
+            return isUsingClientCertificate ? "正在检测 HTTPS + mTLS…" : "正在检测 HTTPS 连接…"
         }
-        if MTLSConfigStore.normalizedEndpoint(mtlsConfig.endpoint) == nil && mtlsIdentity == nil {
-            return "待填写端点并导入客户端证书"
+        if !isSavedEndpointValid {
+            return "待配置 HTTPS 端点"
         }
-        if MTLSConfigStore.normalizedEndpoint(mtlsConfig.endpoint) == nil {
-            return "待填写合法 https:// 端点"
-        }
-        if mtlsIdentity == nil {
+        if mtlsConfig.requireClientCertificate && mtlsIdentity == nil {
             return "待导入客户端证书"
         }
-        if MTLSConfigStore.normalizedServerPin(mtlsConfig.serverCertSHA256Pin) == nil {
+        if !isSavedPinValid {
             return "服务端指纹格式有误"
         }
-        return "HTTPS + mTLS 已配置"
-    }
-
-    private var isActiveModeBusy: Bool {
-        isDirectMTLS ? probingMTLS : checkingTail
-    }
-
-    private var isActiveModeReady: Bool {
-        isDirectMTLS ? isSavedDirectMTLSReady : isTailnetOnline
+        let prefix = isUsingClientCertificate ? "HTTPS + mTLS 已就绪" : "HTTPS 已就绪"
+        if let ms = lastLatencyMs {
+            return "\(prefix) · \(ms) ms"
+        }
+        return prefix
     }
 
     private var summaryDotColor: Color {
-        if !configured { return palette.tertiaryInk }
-        if live && isActiveModeReady { return .jade }
-        if live || isActiveModeReady { return .amberWarm }
+        if live && isSavedConnectionReady { return .jade }
+        if live || isSavedConnectionReady { return .amberWarm }
         return palette.tertiaryInk
     }
 
-    private var summaryTitle: String {
-        if !configured { return "本机预览模式" }
-        if isDirectMTLS {
-            if live && isSavedDirectMTLSReady {
-                if let ms = mtlsLastLatencyMs {
-                    return "HTTPS + mTLS 已就绪 · \(ms) ms"
-                }
-                return "已直连你的 Hermes"
-            }
-            if live { return "请完善 mTLS 直连配置" }
-            if isSavedDirectMTLSReady { return "mTLS 已就绪，等待登录" }
-            return "配置 HTTPS + mTLS 直连"
-        } else {
-            if live && isTailnetOnline { return "已连接你的 Hermes" }
-            if live { return "已登录 Hermes" }
-            if isTailnetOnline { return "私网已就绪，等待登录" }
-            return "等待建立私网连接"
-        }
-    }
-
     private var summarySubtitle: String {
-        if !configured { return "当前缺少服务配置，对话仅作离线本机临时演示。" }
-        if isDirectMTLS {
-            if live && isSavedDirectMTLSReady {
-                return "所有对话、历史与令牌刷新均经由 HTTPS + mTLS 双向证书直连你的私有服务。"
-            }
-            if isSavedDirectMTLSReady {
-                return "HTTPS 端点与客户端证书均已就绪，下一步可使用 Authentik 登录。"
-            }
-            return "填写私有 HTTPS 端点并导入 .p12 客户端证书，即可直接走系统网络低延迟直连。"
-        } else {
-            if live { return "所有对话、历史与令牌刷新均仅经由内置 Tailscale 私网直连。" }
-            if isTailnetOnline { return "内置 Tailscale 私网路径已可用，下一步可使用 Authentik 登录。" }
-            return "先建立内置 Tailscale 私网连接，再通过 Authentik 登录账户。"
-        }
+        #if os(iOS)
+        "经由 iOS 原生 HTTPS (TLS 1.3) 与系统代理直连你的私有 Hermes 服务。"
+        #else
+        "经由原生 HTTPS (TLS 1.3) 与系统代理直连你的私有 Hermes 服务。"
+        #endif
     }
 
     private var diagnosticNormalizedEndpoint: String {
@@ -1674,14 +1510,34 @@ private struct AccountAndNetworkSettingsView: View {
         return "未配置"
     }
 
+    private var requireClientCertificateBinding: Binding<Bool> {
+        Binding(
+            get: { mtlsConfig.requireClientCertificate },
+            set: { enabled in
+                guard enabled != mtlsConfig.requireClientCertificate else { return }
+                focusedField = nil
+                if hapticsEnabled { Haptics.soft() }
+                var updated = mtlsConfig
+                updated.requireClientCertificate = enabled
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    mtlsConfig = updated
+                    lastLatencyMs = nil
+                    probeError = nil
+                }
+                if !isPreviewIsolated {
+                    MTLSConfigStore.save(updated)
+                }
+                onTransportConfigChanged?()
+            }
+        )
+    }
+
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 20) {
-                transportModeSelector
-
-                // Overview card
+                // Overview status card
                 HStack(alignment: .top, spacing: 14) {
-                    AssistantMark(breathing: isActiveModeBusy || authBusy)
+                    AssistantMark(breathing: probingConnection || authBusy)
                         .frame(width: 40, height: 40)
                         .padding(.top, 2)
 
@@ -1690,8 +1546,8 @@ private struct AccountAndNetworkSettingsView: View {
                             Circle()
                                 .fill(summaryDotColor)
                                 .frame(width: 7, height: 7)
-                            Text(summaryTitle)
-                                .font(.headline)
+                            Text(connectionStatusLine)
+                                .font(.headline.monospacedDigit())
                                 .foregroundStyle(palette.ink)
                                 .contentTransition(.opacity)
                         }
@@ -1710,17 +1566,28 @@ private struct AccountAndNetworkSettingsView: View {
                         .stroke(palette.hairline, lineWidth: 0.6)
                 )
 
-                if isDirectMTLS {
-                    directMTLSSections
-                } else {
-                    tailscaleSection
-                }
+                // 1. HTTPS Endpoint Input
+                mtlsEndpointSection
 
+                // 2. Mandatory Client Certificate (mTLS) Toggle
+                mtlsRequirementSection
+
+                // 3. Client Certificate (.p12 / .pfx)
+                mtlsCertificateSection
+
+                // 4. Optional Server Certificate SHA-256 Pin
+                mtlsServerPinSection
+
+                // 5. One-tap Connection Probe
+                connectionProbeSection
+
+                // 6. Authentik Account
                 authentikSection
 
+                // 7. Collapsible Sanitized Technical Diagnostics
                 diagnosticsSection
 
-                if !configured {
+                if !effectiveConfigured && !live {
                     VStack(spacing: 0) {
                         Button(action: onOpenScratchpad) {
                             SettingsNavRowContent(
@@ -1781,14 +1648,12 @@ private struct AccountAndNetworkSettingsView: View {
             ) { importedSummary in
                 UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                     mtlsIdentity = importedSummary
-                    mtlsLastLatencyMs = nil
-                    mtlsProbeError = nil
+                    lastLatencyMs = nil
+                    probeError = nil
                     certStatusMessage = nil
                     pendingImport = nil
                 }
-                if mtlsConfig.mode == .directMTLS {
-                    onTransportModeChanged?(.directMTLS)
-                }
+                onTransportConfigChanged?()
             } onCancel: {
                 pendingImport = nil
             }
@@ -1803,175 +1668,7 @@ private struct AccountAndNetworkSettingsView: View {
         }
     }
 
-    // MARK: - Transport Mode Segmented Selector
-
-    private var transportModeSelector: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text("连接通道")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(palette.secondaryInk)
-                .padding(.horizontal, 6)
-
-            HStack(spacing: 4) {
-                modeSegmentButton(mode: .tailscale, title: "内置 Tailscale 私网")
-                modeSegmentButton(mode: .directMTLS, title: "HTTPS + mTLS 极速直连")
-            }
-            .padding(3.5)
-            .background(
-                palette.surfaceSoft,
-                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .stroke(palette.hairline, lineWidth: 0.6)
-            )
-            .disabled(authBusy || probingMTLS)
-            .opacity((authBusy || probingMTLS) ? 0.6 : 1)
-        }
-    }
-
-    private func modeSegmentButton(mode target: TransportRouteMode, title: String) -> some View {
-        let selected = (mode == target)
-
-        return Button {
-            selectTransportMode(target)
-        } label: {
-            Text(title)
-                .font(.footnote.weight(selected ? .semibold : .medium))
-                .foregroundStyle(selected ? palette.ink : palette.secondaryInk)
-                .lineLimit(1)
-                .minimumScaleFactor(0.84)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 9.5)
-                .background {
-                    if selected {
-                        RoundedRectangle(cornerRadius: 11.5, style: .continuous)
-                            .fill(palette.surface)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 11.5, style: .continuous)
-                                    .stroke(palette.hairline, lineWidth: 0.6)
-                            )
-                            .shadow(color: palette.contactShadow, radius: 4, x: 0, y: 1.5)
-                            .modifier(SegmentMatchedGeometryModifier(
-                                id: "ultron-transport-segment",
-                                namespace: segmentNamespace,
-                                enabled: !reduceMotion
-                            ))
-                    }
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    // MARK: - Tailscale Section (only shown in .tailscale mode)
-
-    private var tailscaleSection: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text("Tailscale 私网")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(palette.secondaryInk)
-                .padding(.horizontal, 6)
-
-            VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    SettingsMonoIcon("network", palette: palette)
-                    Text("私网状态")
-                        .font(.subheadline)
-                        .foregroundStyle(palette.ink)
-                    Spacer(minLength: 8)
-                    if checkingTail {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Text(liveTailnetStatusLabel)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(isTailnetOnline ? Color.jade : palette.secondaryInk)
-                            .multilineTextAlignment(.trailing)
-                            .contentTransition(.opacity)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13.5)
-
-                SettingsCardDivider(palette: palette, leadingInset: 52)
-
-                Button(action: onCheckTail) {
-                    HStack(spacing: 12) {
-                        SettingsMonoIcon(
-                            isTailnetOnline ? "arrow.clockwise" : "bolt.horizontal.circle",
-                            palette: palette
-                        )
-                        Text(tailStarted || isTailnetOnline ? "重新检测私网或授权" : "连接 Tailscale 私网")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(palette.ink)
-                        Spacer()
-                        if checkingTail {
-                            Text("检测中…")
-                                .font(.caption)
-                                .foregroundStyle(palette.tertiaryInk)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 13.5)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(SettingsRowButtonStyle(palette: palette))
-                .disabled(!networkReady || checkingTail || authBusy || !configured)
-                .opacity((!networkReady || checkingTail || authBusy || !configured) ? 0.5 : 1)
-            }
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .stroke(palette.hairline, lineWidth: 0.6)
-            )
-
-            Text("授权后 Ultron 作为独立设备加入你的私网，不接管系统 VPN，也不会降级走公网。")
-                .font(.caption)
-                .foregroundStyle(palette.tertiaryInk)
-                .padding(.horizontal, 8)
-        }
-    }
-
-    // MARK: - Direct HTTPS + mTLS Sections (only shown in .directMTLS mode)
-
-    private var directMTLSSections: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            // Reassuring zero-profile explanation banner
-            HStack(alignment: .top, spacing: 11) {
-                SettingsMonoIcon("key.horizontal", palette: palette)
-                    .padding(.top, 1)
-
-                Text("像 SSH 密钥一样仅在 Ultron 应用内导入 .p12 客户端证书，\(Text("无需在 iPhone 系统设置里安装描述文件或信任证书").fontWeight(.medium).foregroundStyle(palette.ink))；直接走系统代理/梯子，不启动 Tailscale。")
-                    .font(.caption)
-                    .foregroundStyle(palette.secondaryInk)
-                    .lineSpacing(3.5)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 15)
-            .padding(.vertical, 13)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(palette.hairline, lineWidth: 0.6)
-            )
-
-            // 1. HTTPS Endpoint Input
-            mtlsEndpointSection
-
-            // 2. Client Certificate (.p12 / .pfx)
-            mtlsCertificateSection
-
-            // 3. Optional Server Certificate SHA-256 Pin
-            mtlsServerPinSection
-
-            // 4. One-tap Direct mTLS Probe
-            mtlsProbeSection
-        }
-    }
+    // MARK: - Direct HTTPS + mTLS Sections
 
     private var mtlsEndpointSection: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -1997,7 +1694,7 @@ private struct AccountAndNetworkSettingsView: View {
                         .focused($focusedField, equals: .endpoint)
                         .onChange(of: endpointDraft) { _, _ in
                             endpointSavedFeedback = false
-                            mtlsProbeError = nil
+                            probeError = nil
                         }
                         .onSubmit {
                             focusedField = nil
@@ -2034,6 +1731,42 @@ private struct AccountAndNetworkSettingsView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 13.5)
 
+                if trimmedEndpointDraft.isEmpty, let hint = defaultEndpointHint {
+                    SettingsCardDivider(palette: palette, leadingInset: 52)
+                    HStack(spacing: 10) {
+                        Text("检测到本机默认服务地址")
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryInk)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 6)
+
+                        Button {
+                            focusedField = nil
+                            endpointDraft = hint
+                            commitEndpoint(showFeedback: true)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.down.doc")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                Text("填入本机默认端点")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .foregroundStyle(palette.ink)
+                            .padding(.horizontal, 10.5)
+                            .padding(.vertical, 5)
+                            .background(palette.surfaceSoft, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .stroke(palette.hairline, lineWidth: 0.65)
+                            )
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.96))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10.5)
+                }
+
                 if !trimmedEndpointDraft.isEmpty && !isEndpointDraftValid {
                     SettingsCardDivider(palette: palette, leadingInset: 52)
                     Text(
@@ -2065,9 +1798,52 @@ private struct AccountAndNetworkSettingsView: View {
         }
     }
 
+    private var mtlsRequirementSection: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("双向证书策略")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(palette.secondaryInk)
+                .padding(.horizontal, 6)
+
+            VStack(spacing: 0) {
+                SettingsToggleRow(
+                    icon: "key.horizontal",
+                    title: "强制客户端证书 (mTLS)",
+                    subtitle: nil,
+                    isOn: requireClientCertificateBinding,
+                    tint: toggleTint,
+                    palette: palette
+                )
+                .disabled(probingConnection || authBusy)
+
+                SettingsCardDivider(palette: palette, leadingInset: 52)
+
+                Group {
+                    if mtlsConfig.requireClientCertificate {
+                        Text("像 SSH 密钥一样仅在 Ultron 应用内导入 .p12 客户端证书，\(Text("无需在 iPhone 系统设置里安装描述文件或信任证书").fontWeight(.medium).foregroundStyle(palette.ink))；未导入前严格拒绝发包。")
+                    } else {
+                        Text("仅通过标准 HTTPS (TLS 1.3) + 系统代理 / 系统 VPN 与 Authentik 身份认证直连；若已导入客户端证书仍会自动提交。")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(palette.secondaryInk)
+                .lineSpacing(3.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(palette.hairline, lineWidth: 0.6)
+            )
+        }
+    }
+
     private var mtlsCertificateSection: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text("客户端证书 (.p12 / .pfx)")
+            Text(mtlsConfig.requireClientCertificate ? "客户端证书 (.p12 / .pfx)" : "客户端证书 (.p12 / .pfx · 可选)")
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(palette.secondaryInk)
                 .padding(.horizontal, 6)
@@ -2160,7 +1936,7 @@ private struct AccountAndNetworkSettingsView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(SettingsRowButtonStyle(palette: palette))
-                    .disabled(probingMTLS || authBusy)
+                    .disabled(probingConnection || authBusy)
 
                     SettingsCardDivider(palette: palette, leadingInset: 52)
 
@@ -2184,7 +1960,7 @@ private struct AccountAndNetworkSettingsView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(SettingsRowButtonStyle(palette: palette))
-                    .disabled(probingMTLS || authBusy)
+                    .disabled(probingConnection || authBusy)
                 } else {
                     Button {
                         if hapticsEnabled { Haptics.tap() }
@@ -2202,6 +1978,14 @@ private struct AccountAndNetworkSettingsView: View {
                                     .foregroundStyle(palette.secondaryInk)
                             }
                             Spacer(minLength: 8)
+                            if !mtlsConfig.requireClientCertificate {
+                                Text("可选")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(palette.secondaryInk)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(palette.surfaceSoft, in: Capsule())
+                            }
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(palette.tertiaryInk)
@@ -2211,7 +1995,7 @@ private struct AccountAndNetworkSettingsView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(SettingsRowButtonStyle(palette: palette))
-                    .disabled(probingMTLS || authBusy)
+                    .disabled(probingConnection || authBusy)
                 }
 
                 if let certStatusMessage, !certStatusMessage.isEmpty {
@@ -2285,7 +2069,7 @@ private struct AccountAndNetworkSettingsView: View {
                         .focused($focusedField, equals: .serverPin)
                         .onChange(of: pinDraft) { _, _ in
                             pinSavedFeedback = false
-                            mtlsProbeError = nil
+                            probeError = nil
                         }
                         .onSubmit {
                             focusedField = nil
@@ -2363,9 +2147,9 @@ private struct AccountAndNetworkSettingsView: View {
         )
     }
 
-    private var mtlsProbeSection: some View {
+    private var connectionProbeSection: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text("直连检测")
+            Text("连接检测")
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(palette.secondaryInk)
                 .padding(.horizontal, 6)
@@ -2377,18 +2161,18 @@ private struct AccountAndNetworkSettingsView: View {
                         .font(.subheadline)
                         .foregroundStyle(palette.ink)
                     Spacer(minLength: 8)
-                    if probingMTLS {
+                    if probingConnection {
                         ProgressView()
                             .controlSize(.small)
-                    } else if mtlsProbeError != nil {
+                    } else if probeError != nil {
                         Text("未通过")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(Color.amberWarm)
                     } else {
-                        Text(directMTLSStatusLine)
+                        Text(connectionStatusLine)
                             .font(.subheadline.weight(.medium).monospacedDigit())
                             .foregroundStyle(
-                                (mtlsLastLatencyMs != nil && isSavedDirectMTLSReady)
+                                (lastLatencyMs != nil && isSavedConnectionReady)
                                     ? Color.jade
                                     : palette.secondaryInk
                             )
@@ -2399,9 +2183,9 @@ private struct AccountAndNetworkSettingsView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 13.5)
 
-                if let mtlsProbeError, !mtlsProbeError.isEmpty {
+                if let probeError, !probeError.isEmpty {
                     SettingsCardDivider(palette: palette, leadingInset: 52)
-                    Text(mtlsProbeError)
+                    Text(probeError)
                         .font(.caption)
                         .foregroundStyle(Color.amberWarm)
                         .lineSpacing(2.5)
@@ -2414,15 +2198,15 @@ private struct AccountAndNetworkSettingsView: View {
                 SettingsCardDivider(palette: palette, leadingInset: 52)
 
                 Button {
-                    runMTLSProbe()
+                    runConnectionProbe()
                 } label: {
                     HStack(spacing: 12) {
                         SettingsMonoIcon("bolt.horizontal.circle", palette: palette)
-                        Text("检测 mTLS 直连")
+                        Text("检测连接")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(palette.ink)
                         Spacer()
-                        if probingMTLS {
+                        if probingConnection {
                             Text("检测中…")
                                 .font(.caption)
                                 .foregroundStyle(palette.tertiaryInk)
@@ -2433,8 +2217,8 @@ private struct AccountAndNetworkSettingsView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(SettingsRowButtonStyle(palette: palette))
-                .disabled(probingMTLS || authBusy)
-                .opacity((probingMTLS || authBusy) ? 0.5 : 1)
+                .disabled(probingConnection || authBusy)
+                .opacity((probingConnection || authBusy) ? 0.5 : 1)
             }
             .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             .overlay(
@@ -2444,12 +2228,10 @@ private struct AccountAndNetworkSettingsView: View {
         }
     }
 
-    // MARK: - Authentik Account Section (Shared Across Modes)
+    // MARK: - Authentik Account Section
 
     private var authentikSection: some View {
-        let loginDisabled = isDirectMTLS
-            ? (authBusy || probingMTLS || !configured)
-            : (authBusy || checkingTail || !configured)
+        let loginDisabled = authBusy || probingConnection || !effectiveConfigured
 
         return VStack(alignment: .leading, spacing: 7) {
             Text("Authentik 身份账户")
@@ -2524,9 +2306,9 @@ private struct AccountAndNetworkSettingsView: View {
             Text(
                 live
                     ? "登录凭据仅加密保存在此设备钥匙串中。清除本机登录不会撤销服务器会话。"
-                    : (isDirectMTLS
-                        ? "浏览器完成 Authentik 认证后，令牌兑换与后续全部消息将经 HTTPS + mTLS 双向证书直连私有服务。"
-                        : "浏览器完成 Authentik 认证后，令牌兑换与后续全部消息仅走内置 Tailscale 私网。")
+                    : (isUsingClientCertificate
+                        ? "浏览器完成 Authentik 认证后，令牌兑换与后续全部消息将经原生 HTTPS + mTLS 双向证书直连你的私有服务。"
+                        : "浏览器完成 Authentik 认证后，令牌兑换与后续全部消息将经原生 HTTPS (TLS 1.3) 与系统代理直连你的私有服务。")
             )
             .font(.caption)
             .foregroundStyle(palette.tertiaryInk)
@@ -2564,24 +2346,23 @@ private struct AccountAndNetworkSettingsView: View {
             if showDiagnostics {
                 SettingsCardDivider(palette: palette, leadingInset: 16)
                 VStack(spacing: 10) {
-                    if isDirectMTLS {
-                        diagnosticRow(label: "连接通道", value: "HTTPS + mTLS 极速直连")
-                        diagnosticRow(label: "直连端点", value: diagnosticNormalizedEndpoint, monospaced: true)
-                        diagnosticRow(
-                            label: "客户端证书",
-                            value: mtlsIdentity.map { "已导入 · \($0.sha256Prefix)" } ?? "未导入",
-                            monospaced: mtlsIdentity != nil
-                        )
-                        diagnosticRow(
-                            label: "服务端校验",
-                            value: mtlsConfig.serverCertSHA256Pin.isEmpty ? "系统 CA" : "SHA-256 指纹固定"
-                        )
-                        if let ms = mtlsLastLatencyMs {
-                            diagnosticRow(label: "最近实测延迟", value: "\(ms) ms", monospaced: true)
-                        }
-                    } else {
-                        diagnosticRow(label: "服务根地址", value: Gateway.root, monospaced: true)
-                        diagnosticRow(label: "连接通道", value: "内置 Tailscale 私网")
+                    diagnosticRow(
+                        label: "连接方式",
+                        value: isUsingClientCertificate ? "原生 HTTPS (TLS 1.3) + mTLS" : "原生 HTTPS (TLS 1.3)"
+                    )
+                    diagnosticRow(label: "直连端点", value: diagnosticNormalizedEndpoint, monospaced: true)
+                    diagnosticRow(
+                        label: "客户端证书",
+                        value: mtlsIdentity.map { "已导入 · \($0.sha256Prefix)" }
+                            ?? (mtlsConfig.requireClientCertificate ? "未导入（强制）" : "未导入（可选）"),
+                        monospaced: mtlsIdentity != nil
+                    )
+                    diagnosticRow(
+                        label: "服务端校验",
+                        value: mtlsConfig.serverCertSHA256Pin.isEmpty ? "系统受信任 CA" : "SHA-256 指纹固定"
+                    )
+                    if let ms = lastLatencyMs {
+                        diagnosticRow(label: "最近实测延迟", value: "\(ms) ms", monospaced: true)
                     }
                     if let deltas {
                         diagnosticRow(label: "上次回复增量帧", value: "\(deltas)", monospaced: true)
@@ -2611,28 +2392,6 @@ private struct AccountAndNetworkSettingsView: View {
 
     // MARK: - Actions & Helpers
 
-    private func selectTransportMode(_ target: TransportRouteMode) {
-        guard target != mtlsConfig.mode else { return }
-        focusedField = nil
-        commitEndpoint(showFeedback: false)
-        commitPin(showFeedback: false)
-        if hapticsEnabled { Haptics.soft() }
-
-        var updated = mtlsConfig
-        updated.mode = target
-        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-            mtlsConfig = updated
-            mtlsProbeError = nil
-        }
-        if !isPreviewIsolated {
-            MTLSConfigStore.save(updated)
-        }
-        onTransportModeChanged?(target)
-        if target == .tailscale {
-            onSyncTailnet?()
-        }
-    }
-
     private func commitEndpoint(showFeedback: Bool) {
         let trimmed = trimmedEndpointDraft
         let nextValue: String
@@ -2650,14 +2409,12 @@ private struct AccountAndNetworkSettingsView: View {
             var updated = mtlsConfig
             updated.endpoint = nextValue
             mtlsConfig = updated
-            mtlsLastLatencyMs = nil
-            mtlsProbeError = nil
+            lastLatencyMs = nil
+            probeError = nil
             if !isPreviewIsolated {
                 MTLSConfigStore.save(updated)
             }
-            if updated.mode == .directMTLS {
-                onTransportModeChanged?(.directMTLS)
-            }
+            onTransportConfigChanged?()
         }
         if showFeedback {
             if hapticsEnabled { Haptics.soft() }
@@ -2675,14 +2432,12 @@ private struct AccountAndNetworkSettingsView: View {
             var updated = mtlsConfig
             updated.serverCertSHA256Pin = normalized
             mtlsConfig = updated
-            mtlsLastLatencyMs = nil
-            mtlsProbeError = nil
+            lastLatencyMs = nil
+            probeError = nil
             if !isPreviewIsolated {
                 MTLSConfigStore.save(updated)
             }
-            if updated.mode == .directMTLS {
-                onTransportModeChanged?(.directMTLS)
-            }
+            onTransportConfigChanged?()
         }
         if showFeedback {
             if hapticsEnabled { Haptics.soft() }
@@ -2736,17 +2491,15 @@ private struct AccountAndNetworkSettingsView: View {
         if hapticsEnabled { Haptics.warning() }
         UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
             mtlsIdentity = nil
-            mtlsLastLatencyMs = nil
-            mtlsProbeError = nil
+            lastLatencyMs = nil
+            probeError = nil
             certStatusMessage = nil
         }
-        if mtlsConfig.mode == .directMTLS {
-            onTransportModeChanged?(.directMTLS)
-        }
+        onTransportConfigChanged?()
     }
 
-    private func runMTLSProbe() {
-        guard !probingMTLS else { return }
+    private func runConnectionProbe() {
+        guard !probingConnection else { return }
         focusedField = nil
         if hapticsEnabled { Haptics.tap() }
 
@@ -2755,15 +2508,21 @@ private struct AccountAndNetworkSettingsView: View {
         let activeIdentity = isPreviewIsolated ? mtlsIdentity : MTLSIdentityVault.summary()
         mtlsIdentity = activeIdentity
 
-        guard endpointOK, activeIdentity != nil else {
-            mtlsLastLatencyMs = nil
-            mtlsProbeError = "请先填写合法 https:// 端点并导入客户端证书"
+        guard endpointOK else {
+            lastLatencyMs = nil
+            probeError = "配置未完成：请先填写合法的 https:// 端点"
+            if hapticsEnabled { Haptics.warning() }
+            return
+        }
+        if mtlsConfig.requireClientCertificate && activeIdentity == nil {
+            lastLatencyMs = nil
+            probeError = "配置未完成：已开启强制 mTLS，请先导入 .p12 / .pfx 客户端证书"
             if hapticsEnabled { Haptics.warning() }
             return
         }
         guard pinOK else {
-            mtlsLastLatencyMs = nil
-            mtlsProbeError = "服务端 SHA-256 指纹格式有误，请填写 64 位十六进制或留空"
+            lastLatencyMs = nil
+            probeError = "配置未完成：服务端 SHA-256 指纹需为 64 位十六进制或留空"
             if hapticsEnabled { Haptics.warning() }
             return
         }
@@ -2772,15 +2531,15 @@ private struct AccountAndNetworkSettingsView: View {
         commitPin(showFeedback: false)
 
         let probeConfig = mtlsConfig
-        let probeHandler = onProbeDirectMTLS
+        let probeHandler = onProbeConnection
         let previewIsolated = isPreviewIsolated
-        let fallbackPreviewMs = mtlsLastLatencyMs ?? 64
+        let fallbackPreviewMs = lastLatencyMs ?? 64
 
-        probingMTLS = true
-        mtlsProbeError = nil
+        probingConnection = true
+        probeError = nil
 
         Task { @MainActor in
-            defer { probingMTLS = false }
+            defer { probingConnection = false }
             do {
                 let latencyMs: Int
                 if let probeHandler {
@@ -2793,16 +2552,24 @@ private struct AccountAndNetworkSettingsView: View {
                     defer { channel.invalidate() }
                     latencyMs = try await channel.probeLatencyMs()
                 }
-                mtlsLastLatencyMs = max(1, latencyMs)
-                mtlsProbeError = nil
+                lastLatencyMs = max(1, latencyMs)
+                probeError = nil
                 if hapticsEnabled { Haptics.success() }
             } catch GateError.mtlsNotConfigured {
-                mtlsLastLatencyMs = nil
-                mtlsProbeError = "请先填写合法 https:// 端点并导入客户端证书"
+                lastLatencyMs = nil
+                probeError = probeConfig.requireClientCertificate
+                    ? "配置未完成：请填写合法 https:// 端点并导入客户端证书"
+                    : "配置未完成：请先填写合法 https:// 端点"
+                if hapticsEnabled { Haptics.warning() }
+            } catch GateError.denied {
+                lastLatencyMs = nil
+                probeError = "服务端未返回预期的 Hermes 认证配置，请核对反代路径与端点"
                 if hapticsEnabled { Haptics.warning() }
             } catch {
-                mtlsLastLatencyMs = nil
-                mtlsProbeError = "mTLS 握手或私网服务未就绪"
+                lastLatencyMs = nil
+                probeError = probeConfig.requireClientCertificate
+                    ? "TLS / mTLS 握手或私有 Hermes 服务未就绪，请检查证书、系统代理或服务端状态"
+                    : "HTTPS 握手或私有 Hermes 服务未就绪，请检查网络、系统代理或服务端状态"
                 if hapticsEnabled { Haptics.warning() }
             }
         }
@@ -2839,20 +2606,6 @@ private struct AccountAndNetworkSettingsView: View {
             .foregroundStyle(palette.ink.opacity(0.86))
             .lineLimit(1)
             .truncationMode(.middle)
-        }
-    }
-}
-
-private struct SegmentMatchedGeometryModifier: ViewModifier {
-    let id: String
-    let namespace: Namespace.ID
-    let enabled: Bool
-
-    func body(content: Content) -> some View {
-        if enabled {
-            content.matchedGeometryEffect(id: id, in: namespace)
-        } else {
-            content
         }
     }
 }
@@ -4033,31 +3786,28 @@ struct MemoryPrivacySettingsView: View {
     }
 }
 
-// MARK: - Subpage 6: Network & Private Protection View
+// MARK: - Subpage 6: Network & Connection Security View
 
 struct NetworkProtectionSettingsView: View {
-    let liveTailnetStatusLabel: String
-    let isTailnetOnline: Bool
-    let transportMode: TransportRouteMode
-    let directMTLSStatusLabel: String?
-    let isDirectMTLSReady: Bool
+    let connectionStatusLabel: String
+    let isConnectionReady: Bool
+    let requireClientCertificate: Bool
+    let hasClientCertificate: Bool
     var paletteOverride: UltronPalette? = nil
 
     @Environment(\.colorScheme) private var scheme
 
     init(
-        liveTailnetStatusLabel: String = "私网直连",
-        isTailnetOnline: Bool = true,
-        transportMode: TransportRouteMode = .tailscale,
-        directMTLSStatusLabel: String? = nil,
-        isDirectMTLSReady: Bool = false,
+        connectionStatusLabel: String = "HTTPS + mTLS 已就绪",
+        isConnectionReady: Bool = true,
+        requireClientCertificate: Bool = true,
+        hasClientCertificate: Bool = true,
         palette: UltronPalette? = nil
     ) {
-        self.liveTailnetStatusLabel = liveTailnetStatusLabel
-        self.isTailnetOnline = isTailnetOnline
-        self.transportMode = transportMode
-        self.directMTLSStatusLabel = directMTLSStatusLabel
-        self.isDirectMTLSReady = isDirectMTLSReady
+        self.connectionStatusLabel = connectionStatusLabel
+        self.isConnectionReady = isConnectionReady
+        self.requireClientCertificate = requireClientCertificate
+        self.hasClientCertificate = hasClientCertificate
         self.paletteOverride = palette
     }
 
@@ -4065,25 +3815,18 @@ struct NetworkProtectionSettingsView: View {
         paletteOverride ?? UltronPalette(scheme: scheme)
     }
 
-    private var activeStatusReady: Bool {
-        transportMode == .directMTLS ? isDirectMTLSReady : isTailnetOnline
+    private var isUsingMTLS: Bool {
+        requireClientCertificate || hasClientCertificate
     }
 
     private var activeStatusTitle: String {
-        transportMode == .directMTLS ? "当前通道 · HTTPS + mTLS 极速直连" : "当前通道 · 内置 Tailscale 私网"
-    }
-
-    private var activeStatusDetail: String {
-        if transportMode == .directMTLS {
-            return directMTLSStatusLabel ?? "HTTPS + mTLS 双向证书直连"
-        }
-        return liveTailnetStatusLabel
+        isUsingMTLS ? "当前通道 · 原生 HTTPS + mTLS 直连" : "当前通道 · 原生 HTTPS 直连"
     }
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 20) {
-                // Active transport status pill card
+                // Active connection status pill card
                 HStack(spacing: 12) {
                     SettingsMonoIcon("lock.shield", palette: palette)
                     VStack(alignment: .leading, spacing: 3) {
@@ -4092,10 +3835,10 @@ struct NetworkProtectionSettingsView: View {
                             .foregroundStyle(palette.ink)
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(activeStatusReady ? Color.jade : palette.tertiaryInk)
+                                .fill(isConnectionReady ? Color.jade : palette.tertiaryInk)
                                 .frame(width: 6.5, height: 6.5)
-                            Text(activeStatusDetail)
-                                .font(.caption)
+                            Text(connectionStatusLabel)
+                                .font(.caption.monospacedDigit())
                                 .foregroundStyle(palette.secondaryInk)
                         }
                     }
@@ -4108,24 +3851,24 @@ struct NetworkProtectionSettingsView: View {
                         .stroke(palette.hairline, lineWidth: 0.6)
                 )
 
-                // Mode 1: Embedded Tailscale + Tencent Relay
+                // Section 1: Native HTTPS (TLS 1.3) & System Proxy Inheritance
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("模式一 · 内置 Tailscale 私网与腾讯中继")
+                    Text("原生 HTTPS 与系统代理")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(palette.secondaryInk)
                         .padding(.horizontal, 6)
 
                     VStack(spacing: 0) {
                         protectionRow(
-                            icon: "network",
-                            title: "沙盒内独立 Tailscale 节点",
-                            detail: "Ultron 在应用沙盒内运行独立 Tailscale 节点，不接管系统 VPN，也不影响手机上其他应用的代理与路由。"
+                            icon: "bolt",
+                            title: "原生 HTTPS (TLS 1.3) 与 HTTP/2",
+                            detail: "采用零磁盘缓存的临时网络会话直连你的私有 Hermes 反代端点，无需后台常驻虚拟网卡，冷启零额外等待。"
                         )
                         SettingsCardDivider(palette: palette, leadingInset: 52)
                         protectionRow(
-                            icon: "arrow.triangle.branch",
-                            title: "腾讯中继优先 · Oracle 备用",
-                            detail: "优先通过腾讯日本私网中继建立低抖动通道；中继建连失败时自动回退至 Oracle 原私网节点。"
+                            icon: "network",
+                            title: "原生继承系统代理 · 无内置 VPN",
+                            detail: "应用内不运行内置 VPN 或第三方隧道内核，自动继承 iOS 系统代理、分流规则或系统级 VPN，不干扰其他应用的网络路由。"
                         )
                     }
                     .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -4135,9 +3878,9 @@ struct NetworkProtectionSettingsView: View {
                     )
                 }
 
-                // Mode 2: HTTPS + mTLS Mutual Certificate Direct
+                // Section 2: Optional mTLS Client Certificate
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("模式二 · HTTPS + mTLS 双向证书直连")
+                    Text("可选 mTLS 客户端私钥证书")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(palette.secondaryInk)
                         .padding(.horizontal, 6)
@@ -4145,14 +3888,14 @@ struct NetworkProtectionSettingsView: View {
                     VStack(spacing: 0) {
                         protectionRow(
                             icon: "key.horizontal",
-                            title: "应用内客户端证书 · 零系统描述文件",
-                            detail: "仅在 Ultron 应用内导入 .p12 / .pfx 客户端证书并写入设备数据保护钥匙串，无需在系统设置中安装描述文件或信任根证书。"
+                            title: "硬件数据保护钥匙串 · 零系统描述文件",
+                            detail: "仅在 Ultron 应用内导入 .p12 / .pfx 客户端证书并写入设备硬件数据保护钥匙串（仅本机解锁可用），无需在系统设置里安装描述文件或信任根证书。"
                         )
                         SettingsCardDivider(palette: palette, leadingInset: 52)
                         protectionRow(
-                            icon: "bolt",
-                            title: "原生 HTTP/2 与系统网络加速",
-                            detail: "采用零磁盘缓存的临时会话直连反代端点，天然继承系统代理与网络加速；切至此模式时自动停用并跳过 Tailscale。"
+                            icon: "hand.raised",
+                            title: "强制模式严格 Fail-Closed",
+                            detail: "默认开启「强制客户端证书 (mTLS)」时，未导入有效证书前严格拒绝发包；若选择关闭，则以标准 HTTPS + Authentik 身份认证连接，已导入证书仍会自动提交。"
                         )
                     }
                     .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -4162,9 +3905,9 @@ struct NetworkProtectionSettingsView: View {
                     )
                 }
 
-                // Shared Fail-Closed Security Guarantees
+                // Section 3: Server Pinning & Strict Redirect/Boundary Rules
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("双通道共同安全底线")
+                    Text("证书校验与请求边界")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(palette.secondaryInk)
                         .padding(.horizontal, 6)
@@ -4172,14 +3915,14 @@ struct NetworkProtectionSettingsView: View {
                     VStack(spacing: 0) {
                         protectionRow(
                             icon: "checkmark.seal",
-                            title: "TLS 1.3 端到端与证书校验",
-                            detail: "两种模式均强制 TLS 1.3；支持服务端证书 SHA-256 指纹固定或系统受信任 CA 严格校验，并禁止一切 HTTP 重定向。"
+                            title: "服务端证书校验与 SHA-256 指纹固定",
+                            detail: "默认严格执行系统受信任 CA 证书链校验；使用自签反代证书时可填写 64 位叶子证书 SHA-256 指纹进行固定校验。"
                         )
                         SettingsCardDivider(palette: palette, leadingInset: 52)
                         protectionRow(
-                            icon: "hand.raised",
-                            title: "严格 Fail-Closed · 绝不静默降级裸公网",
-                            detail: "证书缺失、校验不匹配或通道未就绪时立即中止连接，绝不跨模式静默回退，也绝不降级至裸公网；客户端本地不保存任何模型密钥。"
+                            icon: "lock.shield",
+                            title: "禁止 HTTP 重定向与本地零密钥",
+                            detail: "严格禁止一切 HTTP 重定向以防止 Bearer 令牌泄露或跳离目标主机；客户端本地不保存任何模型密钥，所有推理均在你的私有服务器完成。"
                         )
                     }
                     .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -4197,7 +3940,7 @@ struct NetworkProtectionSettingsView: View {
         }
         .ultronScrollEdgeSoft(.vertical)
         .background(palette.paper.ignoresSafeArea())
-        .navigationTitle("网络与私网保护")
+        .navigationTitle("网络与连接安全")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif

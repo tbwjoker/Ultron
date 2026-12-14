@@ -72,8 +72,8 @@ enum PreviewScene: String {
             ),
             Conversation(
                 id: "demo-3",
-                title: "家庭网络与私网路由笔记",
-                opening: "比较一下直连和中继在移动网络切网时的表现",
+                title: "家庭网络与 HTTPS 直连笔记",
+                opening: "比较一下 HTTPS + mTLS 直连在移动网络切网时的表现",
                 answer: "关键是把无害探活和 UI 渲染解耦，避免每次切回前台都清空画面。",
                 date: now.addingTimeInterval(-26 * 3600),
                 count: 8
@@ -169,10 +169,10 @@ enum PreviewScene: String {
             ),
             ChannelProfile(
                 id: "demo-3",
-                name: "私网笔记",
+                name: "直连笔记",
                 icon: "network",
                 tint: .jade,
-                note: "Tailscale 节点连通性、中继切换与本地网络排查记录",
+                note: "HTTPS + mTLS 直连延迟、证书校验与移动网络切网排查记录",
                 isPrimary: false,
                 updatedAt: now.addingTimeInterval(-26 * 3600)
             )
@@ -412,7 +412,7 @@ enum PreviewScene: String {
             ),
             MemoryEntry(
                 category: .work,
-                text: "平时同时维护 SwiftUI 私人助理客户端与私网服务端，重视真机手感与透明边界。",
+                text: "平时同时维护 SwiftUI 私人助理客户端与私有服务端，重视真机手感与透明边界。",
                 enabled: true,
                 updatedAt: now.addingTimeInterval(-14400)
             ),
@@ -765,10 +765,10 @@ enum PreviewScene: String {
             ),
             ChannelProfile(
                 id: "demo-3",
-                name: "私网笔记",
+                name: "直连笔记",
                 icon: "network",
                 tint: .jade,
-                note: "HTTPS + mTLS 直连与 Tailscale 中继排查记录",
+                note: "HTTPS + mTLS 直连延迟与客户端证书排查记录",
                 isPrimary: false,
                 updatedAt: now.addingTimeInterval(-26 * 60)
             )
@@ -818,7 +818,7 @@ enum PreviewScene: String {
             Line(mine: true, text: quotedReplyPrompt),
             Line(
                 mine: false,
-                text: "已按你的节奏排顺，评审开场可以直接说：「1.3.0 的双通道直连与液态玻璃微交互已经合入，今天我们重点核对真机手感与边界细节。」"
+                text: "已按你的节奏排顺，评审开场可以直接说：「原生 HTTPS + mTLS 极速直连与液态玻璃微交互已经合入，今天我们重点核对真机手感与边界细节。」"
             )
         ]
     }
@@ -843,16 +843,16 @@ enum PreviewScene: String {
 
     static var sampleV13MTLSConfiguration: MTLSConfiguration {
         MTLSConfiguration(
-            mode: .directMTLS,
             endpoint: "https://hermes.example.internal",
-            serverCertSHA256Pin: ""
+            serverCertSHA256Pin: "",
+            requireClientCertificate: true
         )
     }
 
     static var sampleV13MTLSIdentity: MTLSIdentitySummary {
         MTLSIdentitySummary(
             commonName: "ultron-iphone-16",
-            sha256Prefix: "A4F9 3C81 7E2D 09B4",
+            sha256Prefix: "A4F9:3C81:7E2D:09B4",
             expiresAt: Date().addingTimeInterval(240 * 86_400),
             installedAt: Date().addingTimeInterval(-12 * 86_400)
         )

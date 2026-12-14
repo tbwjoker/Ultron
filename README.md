@@ -1,20 +1,20 @@
 # Ultron
 
-一个用 SwiftUI 编写的个人 AI 私人助理客户端，连接自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac，参考 Claude Duet 与 Muse 的温润纸感与原生 Liquid Glass 交互设计。当前版本 **1.3.0 (build 14)**。
+一个 100% 纯 SwiftUI 编写的个人 AI 私人助理客户端，经由原生 **HTTPS + mTLS** 直连自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac，参考 Claude Duet 与 Muse 的温润纸感与原生 Liquid Glass 交互设计。当前版本 **1.4.0 (build 15)**。
 
 <img src="Preview.png" width="290" alt="Ultron 对话示例"> <img src="History.png" width="290" alt="最近对话">
 
-*(上方仓库附带图为早期模拟器演示示意，实际界面以当前 1.3.0 源码为准。)*
+*(上方仓库附带图为早期模拟器演示示意，实际界面以当前 1.4.0 源码为准。)*
 
-## 1.3.0 核心特性
+## 1.4.0 核心特性
 
-- **双通道零感连接（可并存切换，严格 Fail-Closed）**：
-  - **内置 Tailscale 私网（默认）**：内置 `tsnet` + 腾讯日本中继优先与 Oracle 私网竞速回退 + TLS 1.3 证书固定。Go 层常驻后台读协程自动响应服务端 Ping 并通过 `ZhaoxiAlive` 实时探活，`ZhaoxiReset` 切网/前后台自动清池，`gvisor/gonet` 连接与握手错误可正常触发回退。
-  - **HTTPS + mTLS 极速直连（可选）**：支持在应用内直接导入 `.p12 / .pfx` 客户端证书写入 iPhone 数据保护钥匙串（`app.zhaoxi.personal.mtls`，不留明文密码，**无需在 iPhone 系统设置安装描述文件或手动信任证书**），走 iOS 原生 `URLSession` + `URLSessionWebSocketTask` 继承系统代理/梯子节点与 TLS 1.3/HTTP2，并支持可选服务端叶子证书 64 位 SHA-256 指纹固定；切换至该模式后会自动停用并隐藏内置 Tailscale。
-  - **绝不跨模式静默降级**，未配置完整证书或端点前拒绝发包。
+- **彻底移除内置 Tailscale / Go 静态库（纯原生 Swift，IPA 瘦身 70%）**：
+  - 零内置 VPN、零 Go/CGo 运行时、零 `libtailscale` 静态库依赖；构建只需标准 Xcode，冷启即开，IPA 体积从 11.6 MB 缩减至约 3.5 MB。
+  - **原生 HTTPS (TLS 1.3) + 可选 mTLS 双向证书**：直接采用 iOS / macOS 原生 `URLSession`（`.ephemeral` 无磁盘缓存）与 `URLSessionWebSocketTask`，100% 继承系统代理（Surge / Clash / 系统 VPN）与 HTTP/2 + TLS 1.3 优化，禁止 HTTP 重定向。
+  - **应用内 `.p12 / .pfx` 客户端证书导入**：将专属客户端私钥锁进数据保护钥匙串（`app.zhaoxi.personal.mtls`，不留明文密码，**无需在 iPhone 系统设置安装描述文件或信任证书**）；默认开启「强制客户端证书 (mTLS)」（未导入前严格 fail-closed 拒绝发包），也可按需关闭以仅通过标准 HTTPS + 系统代理/VPN + Authentik 身份认证连接；支持可选服务端叶子证书 64 位 SHA-256 指纹固定。
 - **零打扰保活与防误报登录过期**：
   - 后台静默同步全程隐形，顶栏不再闪烁「同步中…」或瞬态网络调试条，只在 Ultron 真正为你回复时呈现柔和的「正在仔细思考 → 正在处理 → 正在撰写」状态。
-  - 令牌刷新采用严格单飞锁（Single-Flight）避免 Rotating Refresh Token 并发竞态，启动/回前台静默续期，遇 HTTP 401 自动静默换票重试 1 次；Tailscale `NeedsLogin` 与 Authentik 401 独立隔离；发送前自动探活/安全重建连接，**严守 `prompt.submit` 写入后绝不重复发送**。
+  - WebSocket 内置后台 `receive` 与 20 秒 `sendPing` 心跳保活及实时 `isAlive` 感知；令牌刷新采用严格单飞锁（Single-Flight）避免 Rotating Refresh Token 并发竞态，启动/回前台静默续期，遇 HTTP 401 自动静默换票重试 1 次；发送前自动探活/安全重建连接，**严守 `prompt.submit` 写入后绝不重复发送**。
 - **Claude Duet 级液态玻璃与自然微交互**：
   - 统一 `GlassEffectContainer` 驱动的「双行 ↔ 单行水滴+输入框」滚动流体合体形变、全屏跟手抽屉手势、`↓` 回底按钮赤陶未读点。
   - 端侧上下文提示词纯 Foundation 自动折叠解析（新旧历史 100% 兼容）：用户气泡只呈现自然人话，右下附带可展开的脱敏上下文胶囊。
@@ -26,59 +26,44 @@
 
 ## 使用方式
 
-- 未配置 `App/Local.json` 且未配置 mTLS 端点时提供本机界面预览。
-- 配置好私网参数或 mTLS 后，从右上角进入「设置 → 连接与账户」：
-  - **Tailscale 模式**：先授权 Tailscale 私网节点，再使用 Authentik（OIDC Authorization Code + PKCE S256）登录。登录凭据加密存于本机数据保护钥匙串（`app.zhaoxi.personal.hermes` / `owner`），清除本机登录不会撤销服务器会话。
-  - **HTTPS + mTLS 模式**：切换连接通道至「HTTPS + mTLS 极速直连」，填写 `https://` 端点并从「文件」导入 `.p12 / .pfx` 客户端证书，一键测速就绪后即可直接对话并自动停用内置 Tailscale。
-- 浏览器授权仍通过原始 HTTPS 域名访问 `GET /auth/native/authorize`、`GET /auth/callback` 与身份提供方；其余令牌兑换、刷新、取票与会话读写均经所选加密通道执行。
-
-## 对话记录与恢复
-
-- 左上角打开频道与历史抽屉（支持全屏跟手右滑），合并 `stored` 与 `live` 列表去重排序；支持归档（服务器垃圾桶，可一键恢复与撤销，无永久删除）。
-- 本机秒开缓存仅在开启时以硬件数据保护方式加密存储近期会话渲染快照（排除系统备份），确保冷启 0ms 可读、后台静默对齐服务端最新状态。
-- 支持行内 Markdown、围栏代码块（独立复制）、基础管道表格、引用回复与折叠端侧上下文查看。
+1. 打开 **设置 → 连接与账户**：
+   - 填写你的 HTTPS 端点（如 `https://hermes.yourdomain.com`，如打包了 `App/Local.json` 也可一键填入默认 `root`）；
+   - **推荐（默认开启「强制客户端证书 mTLS」）**：从「文件」App 导入 `.p12 / .pfx` 客户端证书并输入一次导出密码；若使用正规 CA 证书（Let's Encrypt 等），服务端 SHA-256 指纹留空即可；
+   - 如暂未启用 mTLS、通过系统代理/系统 VPN + Authentik 登录，可关闭「强制客户端证书」开关；
+   - 点「检测连接」验证连通与毫秒延迟，再通过 Authentik（OIDC Authorization Code + PKCE S256）登录。登录凭据加密存于本机数据保护钥匙串（`app.zhaoxi.personal.hermes` / `owner`）。
 
 ## 本地构建
 
-开发环境采用 Apple Silicon、Xcode 27.2、Go 1.27.5。最低系统目标为 iOS 17 和 macOS 15（iOS 26+ / macOS 26+ 启用原生 Liquid Glass API，旧版自动回落精致玻璃材质）。
+开发环境采用 Apple Silicon、Xcode 27.2，最低系统目标为 iOS 17 和 macOS 15（iOS 26+ / macOS 26+ 启用原生 Liquid Glass API，旧版自动回落玻璃材质）。无需 Go 或任何第三方构建脚本：
 
 ```sh
-./Scripts/build-network.sh
 open PersonalAssistant.xcodeproj
 ```
 
-选择 `Ultron` scheme。真机需配置自己的签名团队和 Bundle ID（保持 `app.zhaoxi.personal` 可延续已有钥匙串与节点目录）。网络脚本从固定的 `libtailscale` 提交导出源码，在本机缓存目录（`~/Library/Caches/PersonalAssistant`）加入 `Network/` 下的桥接代码，以 `ts_omit_logtail` 标签离线/在线编译三个 arm64 静态库。
+选择 `Ultron` scheme 即可直接编译运行（真机需配置自己的签名团队，保持 Bundle ID `app.zhaoxi.personal` 可无缝延续既有钥匙串登录态）。
 
-## 私有配置
+## 可选预置配置（`App/Local.json`）
 
-缺少配置时仅提供本机预览。在 `App/Local.json` 中填写自己的公开连接参数（该文件被 Git 忽略，禁止提交至仓库，且禁止放入密钥、口令、OAuth 客户端秘密或 Tailscale 授权密钥）：
+该文件被 Git 忽略，禁止提交至仓库，亦禁止放入任何密钥或口令。只需提供默认 Authentik 授权与端点根地址（向后兼容旧版含 `pin`/`cert`/`relayPin` 字段的 JSON，其余字段自动忽略）：
 
 ```json
 {
-  "root": "https://assistant.example.org",
-  "pin": "SHA256_HEX_OF_TAILSCALE_STABLE_NODE_ID",
-  "cert": "BASE64_DER_OF_PUBLIC_SERVER_CERTIFICATE"
+  "root": "https://assistant.example.org"
 }
 ```
-
-可选字段 `relayPin` 标识腾讯中继节点，建连优先尝试中继并在 900ms 竞速或传输故障时自动回退原私网入口，证书与身份校验失败严格停止。Tailscale 节点状态保存在 `Application Support/ZhaoxiTailnet`（排除系统备份）。
 
 ## 验证
 
 ```sh
-./Scripts/check-channel.sh
-./Scripts/check-network.sh
 ./Scripts/check-sessions.sh
 # 在已启动的独立 iOS 模拟器复测
-SIM_DEVICE=UDID ./Scripts/check-network.sh
 SIM_DEVICE=UDID ./Scripts/check-sessions.sh
 ```
 
-测试覆盖 Go 竞态检测（`go test -race`）、中继故障回退（含 `gvisor/gonet` `connect`/RST）、WebSocket 后台 Ping 保活与 `ZhaoxiAlive` / `ZhaoxiReset`、PKCE 与单飞令牌刷新、401 自动恢复、mTLS 端点/指纹校验与 fail-closed 隔离、端侧上下文折叠解析、`prompt.submit` 写入后零重发回归及 Markdown 解析。测试不访问正式 Hermes。
+纯 Swift 回归测试覆盖 `Site` 兼容解析、HTTPS 端点与 64 位 SHA-256 指纹校验、mTLS `requireClientCertificate` fail-closed 隔离、API 路径白名单、PKCE、单飞令牌刷新、401 自动恢复、端侧上下文折叠解析、`prompt.submit` 写入后零重发回归及 Markdown 解析。测试不访问正式 Hermes。
 
-## 当前限制与依赖
+## 当前限制
 
 - 服务端原生 APNs 推送与远程审批回调尚未接入，保持单 Target 无 `.entitlements` 以兼容个人重签。
 - 消息单帧上限为 4 MiB；不展示模型内部推理原文。
-- 依赖包括 [libtailscale](https://github.com/tailscale/libtailscale/tree/6e39932dde8ba75d13a79281cb0792d78e74e79f)、`tailscale.com` v1.106.3 与 [coder/websocket](https://github.com/coder/websocket/tree/v1.8.15)，许可见 `LICENSE.libtailscale` 与 `LICENSE.websocket`。
 - 可使用 `python3 Scripts/check-push.py /path/to/signed.ipa` 离线检查重签包是否包含 `aps-environment`。
