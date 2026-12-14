@@ -66,6 +66,11 @@ private enum ComposerActionState: Equatable {
     case sending
 }
 
+private enum ToastPlacement: Equatable {
+    case top
+    case bottom
+}
+
 private struct ToastNotice: Identifiable, Equatable {
     let id = UUID()
     let icon: String
@@ -73,6 +78,26 @@ private struct ToastNotice: Identifiable, Equatable {
     let text: String
     let actionTitle: String?
     let action: (() -> Void)?
+    let showsDismissButton: Bool
+    let placement: ToastPlacement
+
+    init(
+        icon: String,
+        iconColor: Color,
+        text: String,
+        actionTitle: String? = nil,
+        action: (() -> Void)? = nil,
+        showsDismissButton: Bool = false,
+        placement: ToastPlacement = .top
+    ) {
+        self.icon = icon
+        self.iconColor = iconColor
+        self.text = text
+        self.actionTitle = actionTitle
+        self.action = action
+        self.showsDismissButton = showsDismissButton
+        self.placement = placement
+    }
 
     static func == (lhs: ToastNotice, rhs: ToastNotice) -> Bool {
         lhs.id == rhs.id
@@ -760,6 +785,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var channelEditorTarget: ChannelEditorTarget?
     @State private var channelEditorInitialExpanded = false
     @State private var channelEditorInitialFocusInstructions = false
+    @State private var channelInstructionsTarget: ChannelActionTarget?
+    @State private var channelCustomizeTarget: ChannelActionTarget?
 
     // Cloud sync, read-only context bridge, personal memory, tasks, life rhythm, isolated voice engine, speech & 0ms snapshot cache
     @StateObject private var cloudSync: CloudSyncEngine
@@ -842,6 +869,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var cleanupHistoryTask: Task<Void, Never>?
     @State private var historyTaskGeneration = 0
     @State private var trashLoading = false
+    @State private var hasLoadedTrash = false
     @State private var pendingTrashReload = false
     @State private var historyError = ""
     @State private var trashError = ""
@@ -1381,6 +1409,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .combined(with: .opacity)
     }
 
+    private var bottomToastTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .move(edge: .bottom)
+            .combined(with: .scale(scale: 0.96, anchor: .bottom))
+            .combined(with: .opacity)
+    }
+
     // MARK: - Root Body (Claude Duet Interactive Swipe Drawer + Main Stage)
 
     var body: some View {
@@ -1475,6 +1510,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 channelEditorInitialFocusInstructions = false
             }) { target in
                 channelEditorSheet(for: target)
+            }
+            .sheet(item: $channelInstructionsTarget) { target in
+                channelInstructionsSheet(for: target)
+            }
+            .sheet(item: $channelCustomizeTarget) { target in
+                channelCustomizeSheet(for: target)
             }
             .sheet(item: $presentedDocument, onDismiss: {
                 flushPendingSheetHandoff()
@@ -1574,7 +1615,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         unreadIDs: channels.unreadChannelIDs,
                         selectPrimary: selectPrimaryChannelFromDrawer,
                         restoreArchived: { item in archiveConversation(item, false) },
-                        syncSummary: cloudSyncDrawerSummary
+                        syncSummary: cloudSyncDrawerSummary,
+                        hasLoadedTrash: hasLoadedTrash
                     )
                 }
 
@@ -1585,7 +1627,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             handleConversationLink(url)
                         })
 
-                    if let toastNotice {
+                    if let toastNotice, resolvedToastPlacement(for: toastNotice) == .top {
                         toastPill(toastNotice)
                             .padding(.horizontal, 16)
                             .padding(.top, 72)
@@ -1681,6 +1723,21 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     palette: palette,
                     reduceMotion: reduceMotion
                 ))
+
+                ZStack(alignment: .bottom) {
+                    if let toastNotice, resolvedToastPlacement(for: toastNotice) == .bottom {
+                        bottomToastBar(toastNotice)
+                            .id(toastNotice.id)
+                            .frame(maxWidth: 740)
+                            .padding(.horizontal, 16)
+                            .transition(bottomToastTransition)
+                    }
+                }
+                .padding(.bottom, bottomToastOffset)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .animation(UltronMotion.resolve(UltronMotion.drawer, reduceMotion: reduceMotion), value: showHistory)
+                .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: dockCollapsedByScroll)
+                .zIndex(50)
             }
             .coordinateSpace(name: "ultron-root")
         }
@@ -7120,6 +7177,53 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
+    private func resolvedToastPlacement(for notice: ToastNotice) -> ToastPlacement {
+        guard notice.placement == .bottom else { return .top }
+        if !showHistory
+            && selectedTab == .chat
+            && (!pendingServerRequests.isEmpty || activeApprovalNotice != nil || isReplyFocusActive) {
+            return .top
+        }
+        return .bottom
+    }
+
+    private var bottomToastOffset: CGFloat {
+        if showHistory {
+            return 16
+        }
+        switch selectedTab {
+        case .chat:
+            if showsExpandedDockClearance(for: .chat) {
+                return 8 + UltronDockMetrics.barHeight + 8 + UltronDockMetrics.composerMinHeight + 8
+            }
+            if showsCollapsedDroplet {
+                return 8 + max(UltronDockMetrics.dropletSize, UltronDockMetrics.composerMinHeight) + 8
+            }
+            return 8 + UltronDockMetrics.composerMinHeight + 8
+        case .today:
+            if showsExpandedDockClearance(for: .today) {
+                return 8 + UltronDockMetrics.barHeight + 8 + UltronDockMetrics.composerMinHeight + 8
+            }
+            if showsCollapsedDroplet {
+                return 8 + max(UltronDockMetrics.dropletSize, UltronDockMetrics.composerMinHeight) + 8
+            }
+            return 8 + UltronDockMetrics.composerMinHeight + 8
+        case .memory:
+            if showsExpandedDockRow {
+                return 8 + UltronDockMetrics.barHeight + 8
+            }
+            return 8 + UltronDockMetrics.dropletSize + 8
+        }
+    }
+
+    private func dismissToastNow() {
+        toastTask?.cancel()
+        toastTask = nil
+        UltronMotion.perform(UltronMotion.crossfade, reduceMotion: reduceMotion) {
+            toastNotice = nil
+        }
+    }
+
     private func toastPill(_ notice: ToastNotice) -> some View {
         HStack(spacing: 8) {
             Image(systemName: notice.icon)
@@ -7141,10 +7245,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 Button {
                     Haptics.soft()
                     let action = notice.action
-                    toastTask?.cancel()
-                    UltronMotion.perform(UltronMotion.crossfade, reduceMotion: reduceMotion) {
-                        toastNotice = nil
-                    }
+                    dismissToastNow()
                     action?()
                 } label: {
                     Text(verbatim: actionTitle)
@@ -7153,10 +7254,91 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
                 .buttonStyle(.plain)
             }
+
+            if notice.showsDismissButton {
+                Button {
+                    Haptics.soft()
+                    dismissToastNow()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryInk)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8.5)
-        .ultronGlass(.regular, in: Capsule(), interactive: notice.actionTitle != nil, palette: palette)
+        .ultronGlass(
+            .regular,
+            in: Capsule(),
+            interactive: notice.actionTitle != nil || notice.showsDismissButton,
+            palette: palette
+        )
+    }
+
+    private func bottomToastBar(_ notice: ToastNotice) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: notice.icon)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(notice.iconColor)
+
+            Text(verbatim: notice.text)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(palette.ink)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let actionTitle = notice.actionTitle {
+                Button {
+                    Haptics.soft()
+                    let action = notice.action
+                    dismissToastNow()
+                    action?()
+                } label: {
+                    Text(verbatim: actionTitle)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if notice.showsDismissButton {
+                Button {
+                    Haptics.soft()
+                    dismissToastNow()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryInk)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
+            }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, (notice.showsDismissButton || notice.actionTitle != nil) ? 8 : 14)
+        .frame(minHeight: 44)
+        .background(
+            palette.surface,
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 0.9)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: palette.shadow, radius: 12, x: 0, y: 4)
+        .accessibilityElement(children: .contain)
     }
 
     // MARK: - Helper Formatting
@@ -7223,6 +7405,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                   !showHistory,
                   !settings,
                   channelEditorTarget == nil,
+                  channelInstructionsTarget == nil,
+                  channelCustomizeTarget == nil,
                   presentedDocument == nil,
                   presentedChannelHub == nil,
                   presentedWorkspace == nil,
@@ -7399,6 +7583,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         iconColor: Color = .jade,
         duration: Double = 1.8,
         actionTitle: String? = nil,
+        showsDismissButton: Bool = false,
+        placement: ToastPlacement = .top,
         action: (() -> Void)? = nil
     ) {
         Haptics.soft()
@@ -7408,7 +7594,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             iconColor: iconColor,
             text: text,
             actionTitle: actionTitle,
-            action: action
+            action: action,
+            showsDismissButton: showsDismissButton,
+            placement: placement
         )
         UltronMotion.perform(UltronMotion.toast, reduceMotion: reduceMotion) {
             toastNotice = notice
@@ -7678,6 +7866,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             deltas = 38
             history = PreviewScene.sampleHistory
             trashHistory = PreviewScene.sampleTrash
+            hasLoadedTrash = true
             channels.seedPreview(PreviewScene.sampleChannels)
             snapshotCache.seedPreview(
                 conversations: PreviewScene.sampleHistory,
@@ -7769,6 +7958,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             channelEditorTarget = nil
             channelEditorInitialExpanded = false
             channelEditorInitialFocusInstructions = false
+            channelInstructionsTarget = nil
+            channelCustomizeTarget = nil
             pendingUserLineID = nil
             acknowledgedUserLineID = nil
             previewSessionID = nil
@@ -9864,24 +10055,112 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         )
     }
 
-    private func openEditChannelInstructionsFromDrawer(_ item: Conversation) {
+    private func channelInstructionsSheet(for target: ChannelActionTarget) -> some View {
+        let existing = channels.profile(for: target.conversation.id) ?? target.profile
+        let isPrimary = existing?.isPrimary == true
+        let displayName: String = {
+            if let existing, !existing.trimmedName.isEmpty {
+                return existing.trimmedName
+            }
+            return isPrimary ? ChannelStore.primaryChannelName : target.conversation.label
+        }()
+
+        return ChannelInstructionsSheetView(
+            channelName: displayName,
+            tint: existing?.tint ?? .vermilion,
+            initialNote: existing?.note ?? "",
+            initialDefaultTone: existing?.defaultTone,
+            initialRules: existing?.channelRules ?? []
+        ) { note, defaultTone, rules in
+            let latest = channels.profile(for: target.conversation.id) ?? existing
+            let resolvedIsPrimary = latest?.isPrimary ?? false
+            let resolvedName: String = {
+                if let latest, !latest.trimmedName.isEmpty {
+                    return latest.trimmedName
+                }
+                return resolvedIsPrimary ? ChannelStore.primaryChannelName : target.conversation.label
+            }()
+            let updated = ChannelProfile(
+                id: target.conversation.id,
+                name: resolvedName,
+                icon: latest?.icon ?? "sparkles",
+                tint: latest?.tint ?? .vermilion,
+                note: note,
+                isPrimary: resolvedIsPrimary,
+                updatedAt: Date(),
+                defaultTone: defaultTone,
+                channelRules: rules,
+                isArchived: latest?.isArchived ?? false
+            )
+            channels.upsert(updated)
+            showToast("已保存频道指令", placement: showHistory ? .bottom : .top)
+        }
+    }
+
+    private func channelCustomizeSheet(for target: ChannelActionTarget) -> some View {
+        let existing = channels.profile(for: target.conversation.id) ?? target.profile
+        let isPrimary = existing?.isPrimary == true
+        let initialName: String = {
+            if isPrimary {
+                return ChannelStore.primaryChannelName
+            }
+            if let existing, !existing.trimmedName.isEmpty {
+                return existing.trimmedName
+            }
+            return target.conversation.label
+        }()
+
+        return ChannelCustomizeSheetView(
+            initialName: initialName,
+            initialIcon: existing?.icon ?? "sparkles",
+            initialTint: existing?.tint ?? .vermilion,
+            isPrimary: isPrimary
+        ) { name, icon, tint in
+            let latest = channels.profile(for: target.conversation.id) ?? existing
+            let resolvedIsPrimary = latest?.isPrimary ?? false
+            let resolvedName = resolvedIsPrimary ? ChannelStore.primaryChannelName : name
+            let updated = ChannelProfile(
+                id: target.conversation.id,
+                name: resolvedName,
+                icon: icon,
+                tint: tint,
+                note: latest?.note ?? "",
+                isPrimary: resolvedIsPrimary,
+                updatedAt: Date(),
+                defaultTone: latest?.defaultTone,
+                channelRules: latest?.channelRules ?? [],
+                isArchived: latest?.isArchived ?? false
+            )
+            channels.upsert(updated)
+            if activeSessionID == target.conversation.id {
+                currentTitle = updated.trimmedName
+            }
+            showToast("已更新频道外观", placement: showHistory ? .bottom : .top)
+        }
+    }
+
+    private func openChannelInstructions(for item: Conversation) {
         typing = false
-        channelEditorInitialExpanded = false
-        channelEditorInitialFocusInstructions = true
-        channelEditorTarget = .editSession(
+        channelInstructionsTarget = ChannelActionTarget(
             conversation: item,
-            existing: channels.profile(for: item.id)
+            profile: channels.profile(for: item.id)
         )
     }
 
-    private func openCustomizeChannelFromDrawer(_ item: Conversation) {
+    private func openChannelCustomize(for item: Conversation) {
         typing = false
-        channelEditorInitialExpanded = true
-        channelEditorInitialFocusInstructions = false
-        channelEditorTarget = .editSession(
+        channelCustomizeTarget = ChannelActionTarget(
             conversation: item,
-            existing: channels.profile(for: item.id)
+            profile: channels.profile(for: item.id)
         )
+    }
+
+    private func openEditChannelInstructionsFromDrawer(_ item: Conversation) {
+        openChannelInstructions(for: item)
+    }
+
+    private func openCustomizeChannelFromDrawer(_ item: Conversation) {
+        openChannelCustomize(for: item)
     }
 
     private func openEditCurrentChannel(expandPicker: Bool = false, focusInstructions: Bool = false) {
@@ -10624,14 +10903,24 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             composedSections.append(toneSnippet)
         }
         if !leadUserText.contains("[频道专属规则]") {
-            let channelRulesSnippet: String? = activeChannelProfile?.resolvedRulesSnippet()
+            let targetChannelProfile = targetSessionID.flatMap { channels.profile(for: $0) }
+            let channelInstructionsSnippet: String? = targetChannelProfile?.resolvedInstructionsSnippet()
                 ?? stagedChannel.flatMap { pending in
-                    let cleaned = ChannelProfile.sanitizeRules(pending.channelRules)
-                    guard !cleaned.isEmpty else { return nil }
-                    return "[频道专属规则]\n" + cleaned.map { "- \($0)" }.joined(separator: "\n")
+                    let noteAlreadyAttached = (overrideText == nil && !pending.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        || leadUserText.contains("【频道背景")
+                    return ChannelProfile(
+                        id: "pending",
+                        name: pending.name,
+                        icon: pending.icon,
+                        tint: pending.tint,
+                        note: noteAlreadyAttached ? "" : pending.note,
+                        isPrimary: pending.isPrimary,
+                        defaultTone: pending.defaultTone,
+                        channelRules: pending.channelRules
+                    ).resolvedInstructionsSnippet()
                 }
-            if let channelRulesSnippet, !channelRulesSnippet.isEmpty {
-                composedSections.append(channelRulesSnippet)
+            if let channelInstructionsSnippet, !channelInstructionsSnippet.isEmpty {
+                composedSections.append(channelInstructionsSnippet)
             }
         }
         let didAttachLocalSchedule = attachedLocalScheduleContext
@@ -11892,12 +12181,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             do {
                 let archivedRows = try await gateway.list(archived: true)
                 trashHistory = archivedRows
+                hasLoadedTrash = true
                 if let primary = channels.primaryProfile(),
                    archivedRows.contains(where: { $0.id == primary.id }) {
-                    channels.detachSession(primary.id)
+                    channels.markArchived(primary.id)
                 }
             } catch {
-                trashError = "暂时无法读取垃圾桶，请稍后再试。"
+                trashError = "暂时无法读取已归档频道，请稍后再试。"
             }
         }
     }
@@ -11951,12 +12241,22 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             history.removeAll { $0.id == item.id }
             trashHistory.removeAll { $0.id == item.id }
             channels.detachSession(item.id)
-            showToast("已删除")
+            showToast("已删除", icon: "trash", iconColor: palette.secondaryInk, placement: showHistory ? .bottom : .top)
             return
         }
         #endif
 
-        guard !gatewayBusy else { return }
+        guard !gatewayBusy else {
+            showToast(
+                "当前有请求正在进行，请稍后再试",
+                icon: "clock",
+                iconColor: .amberWarm,
+                duration: 3.0,
+                showsDismissButton: true,
+                placement: .bottom
+            )
+            return
+        }
         let isCurrent = activeSessionID == item.id
         historyLoading = true
 
@@ -11967,36 +12267,52 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 try await gateway.setArchived(item.id, true)
                 archivedOnly = true
                 draftsBySession.removeValue(forKey: "session:\(item.id)")
-                channels.clearUnread(item.id)
-                channels.detachSession(item.id)
+                channels.markArchived(item.id)
                 if isCurrent { resetAfterRemovingCurrentConversation() }
                 snapshotCache.removeLines(for: item.id)
                 history.removeAll { $0.id == item.id }
                 snapshotCache.saveConversations(history)
                 try await gateway.deleteSession(item.id)
+                channels.detachSession(item.id)
                 trashHistory.removeAll { $0.id == item.id }
-                showToast("已删除", icon: "trash", iconColor: .jade)
+                showToast(
+                    "已删除",
+                    icon: "trash",
+                    iconColor: palette.secondaryInk,
+                    duration: 2.4,
+                    placement: showHistory ? .bottom : .top
+                )
             } catch {
                 if archivedOnly && !trashHistory.contains(where: { $0.id == item.id }) {
                     trashHistory.insert(item, at: 0)
                 }
                 showToast(
                     archivedOnly ? "没删掉，已放进「已归档」" : "删除失败，请稍后再试",
-                    icon: "exclamationmark.triangle", iconColor: .amberWarm, duration: 4.0
+                    icon: "exclamationmark.triangle",
+                    iconColor: .amberWarm,
+                    duration: 4.0,
+                    showsDismissButton: true,
+                    placement: .bottom
                 )
             }
         }
     }
 
     private func archiveConversation(_ item: Conversation, _ archived: Bool) {
+        let rawName = channels.displayName(for: item).trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortName = rawName.isEmpty
+            ? "频道"
+            : (rawName.count > 18 ? String(rawName.prefix(17)) + "…" : rawName)
+
         #if DEBUG
         if isPreviewMode {
             if archived {
                 history.removeAll { $0.id == item.id }
-                trashHistory.insert(item, at: 0)
+                if !trashHistory.contains(where: { $0.id == item.id }) {
+                    trashHistory.insert(item, at: 0)
+                }
                 draftsBySession.removeValue(forKey: "session:\(item.id)")
-                channels.clearUnread(item.id)
-                channels.detachSession(item.id)
+                channels.markArchived(item.id)
                 if previewSessionID == item.id {
                     previewSessionID = nil
                     pendingChannel = nil
@@ -12016,19 +12332,46 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     newReplyDividerBeforeLineID = nil
                     restoreDraft(for: "home:new")
                 }
-                showToast("已移入垃圾桶", icon: "archivebox", iconColor: .jade, duration: 4.5, actionTitle: "撤销") {
+                showToast(
+                    "已归档 #\(shortName)",
+                    icon: "archivebox",
+                    iconColor: palette.secondaryInk,
+                    duration: 4.5,
+                    actionTitle: "撤销",
+                    placement: .bottom
+                ) {
                     archiveConversation(item, false)
                 }
             } else {
                 trashHistory.removeAll { $0.id == item.id }
-                history.insert(item, at: 0)
-                showToast("已恢复对话")
+                if !history.contains(where: { $0.id == item.id }) {
+                    history.insert(item, at: 0)
+                }
+                channels.markUnarchived(item.id)
+                showToast(
+                    "已取消归档 #\(shortName)",
+                    icon: "archivebox",
+                    iconColor: palette.secondaryInk,
+                    duration: 3.8,
+                    showsDismissButton: true,
+                    placement: .bottom
+                )
             }
             return
         }
         #endif
 
-        guard !gatewayBusy else { return }
+        guard !gatewayBusy else {
+            showToast(
+                archived ? "当前有请求正在进行，请稍后再归档" : "当前有请求正在进行，请稍后在「已归档」中恢复",
+                icon: "clock",
+                iconColor: .amberWarm,
+                duration: 3.2,
+                showsDismissButton: true,
+                placement: .bottom
+            )
+            return
+        }
         let isCurrent = activeSessionID == item.id
         if archived { historyLoading = true } else { trashLoading = true }
 
@@ -12041,47 +12384,106 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     loadTrash()
                 }
             }
+            var serverMutated = false
             do {
                 try await gateway.setArchived(item.id, archived)
+                serverMutated = true
                 if archived {
                     draftsBySession.removeValue(forKey: "session:\(item.id)")
-                    channels.clearUnread(item.id)
-                    channels.detachSession(item.id)
-                }
-                if isCurrent && archived {
-                    resetAfterRemovingCurrentConversation()
-                }
-                if archived {
+                    channels.markArchived(item.id)
+                    if isCurrent {
+                        resetAfterRemovingCurrentConversation()
+                    }
                     snapshotCache.removeLines(for: item.id)
                     history = try await gateway.list(archived: false)
                     snapshotCache.saveConversations(history)
                     if history.contains(where: { $0.id == item.id }) {
-                        historyError = "列表尚未同步，请下拉刷新核对。"
+                        channels.markUnarchived(item.id)
+                        historyError = "归档状态尚未同步，请下拉刷新核对。"
+                        showToast(
+                            "归档状态尚未确认，请下拉刷新核对",
+                            icon: "exclamationmark.triangle",
+                            iconColor: .amberWarm,
+                            duration: 3.6,
+                            showsDismissButton: true,
+                            placement: .bottom
+                        )
                     } else {
+                        historyError = ""
                         if !trashHistory.contains(where: { $0.id == item.id }) {
                             trashHistory.insert(item, at: 0)
                         }
-                        showToast("已移入垃圾桶", icon: "archivebox", iconColor: .jade, duration: 4.5, actionTitle: "撤销") {
+                        showToast(
+                            "已归档 #\(shortName)",
+                            icon: "archivebox",
+                            iconColor: palette.secondaryInk,
+                            duration: 4.5,
+                            actionTitle: "撤销",
+                            placement: .bottom
+                        ) {
                             archiveConversation(item, false)
                         }
                     }
                 } else {
+                    channels.markUnarchived(item.id)
                     trashHistory = try await gateway.list(archived: true)
+                    hasLoadedTrash = true
                     if let updatedRecent = try? await gateway.list(archived: false) {
                         history = updatedRecent
                         snapshotCache.saveConversations(updatedRecent)
                     }
                     if trashHistory.contains(where: { $0.id == item.id }) {
+                        channels.markArchived(item.id)
                         trashError = "恢复结果待确认，请下拉刷新核对。"
+                        showToast(
+                            "取消归档尚未确认，请下拉刷新核对",
+                            icon: "exclamationmark.triangle",
+                            iconColor: .amberWarm,
+                            duration: 3.6,
+                            showsDismissButton: true,
+                            placement: .bottom
+                        )
                     } else {
-                        showToast("对话已恢复")
+                        trashError = ""
+                        if !history.contains(where: { $0.id == item.id }) {
+                            history.insert(item, at: 0)
+                            snapshotCache.saveConversations(history)
+                        }
+                        showToast(
+                            "已取消归档 #\(shortName)",
+                            icon: "archivebox",
+                            iconColor: palette.secondaryInk,
+                            duration: 3.8,
+                            showsDismissButton: true,
+                            placement: .bottom
+                        )
                     }
                 }
             } catch {
                 if archived {
-                    historyError = "无法确认归档结果，请下拉刷新后核对。"
+                    historyError = serverMutated
+                        ? "已归档，但列表同步失败，请下拉刷新核对。"
+                        : "归档失败，请稍后重试或下拉刷新核对。"
+                    showToast(
+                        serverMutated ? "已归档，但列表同步失败，请下拉刷新核对" : "归档失败，请稍后重试",
+                        icon: "exclamationmark.triangle",
+                        iconColor: .amberWarm,
+                        duration: 3.6,
+                        showsDismissButton: true,
+                        placement: .bottom
+                    )
                 } else {
-                    trashError = "无法确认恢复结果，请下拉刷新后核对。"
+                    trashError = serverMutated
+                        ? "已取消归档，但列表同步失败，请下拉刷新核对。"
+                        : "取消归档失败，请稍后重试或下拉刷新核对。"
+                    showToast(
+                        serverMutated ? "已取消归档，但列表同步失败，请下拉刷新核对" : "取消归档失败，请稍后重试",
+                        icon: "exclamationmark.triangle",
+                        iconColor: .amberWarm,
+                        duration: 3.6,
+                        showsDismissButton: true,
+                        placement: .bottom
+                    )
                 }
             }
         }
@@ -13102,6 +13504,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 if previousNamespace != nextNamespace {
                     history = []
                     trashHistory = []
+                    hasLoadedTrash = false
                     lastSeenSessionUpdatedAt.removeAll()
                     lastSeenSessionCount.removeAll()
                     channels.clearAllUnread()
@@ -13115,6 +13518,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 cloudSync.configureNamespace(nextNamespace)
                 settings = false
                 showHistory = false
+                channelInstructionsTarget = nil
+                channelCustomizeTarget = nil
                 presentedDocument = nil
                 presentedHubDocument = nil
                 clearActiveRevision()
@@ -13209,6 +13614,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             cleanupHistoryTask = oldHistory
             history = []
             trashHistory = []
+            hasLoadedTrash = false
             lastSeenSessionUpdatedAt.removeAll()
             lastSeenSessionCount.removeAll()
             channels.clearAllUnread()
@@ -13271,6 +13677,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             selectedTab = .chat
             dockCollapsedByScroll = false
             showHistory = false
+            channelInstructionsTarget = nil
+            channelCustomizeTarget = nil
             presentedDocument = nil
             presentedHubDocument = nil
             clearActiveRevision()
