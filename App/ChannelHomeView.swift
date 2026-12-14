@@ -55,6 +55,7 @@ struct ChannelHomeView: View {
     @State private var showCompactTopTitle: Bool = false
     @State private var isViewVisible: Bool = true
     @State private var questionDraft: String = ""
+    @State private var composerPrompt: String?
     @State private var completingTaskIDs: Set<UUID> = []
     @State private var completionTasks: [UUID: Task<Void, Never>] = [:]
     @FocusState private var isQuestionFocused: Bool
@@ -229,6 +230,10 @@ struct ChannelHomeView: View {
         canArchiveChannel && !isPrimaryChannel && onArchiveChannel != nil
     }
 
+    private var isEmptyHome: Bool {
+        unresolvedTasks.isEmpty && resolvedTasks.isEmpty && channelDocuments.isEmpty
+    }
+
     // MARK: - Body
 
     var body: some View {
@@ -241,10 +246,15 @@ struct ChannelHomeView: View {
                 channelHeroSection
                     .padding(.horizontal, 20)
 
-                importantTasksSection(unresolved: unresolved, resolved: resolved)
-                    .padding(.horizontal, 20)
+                if unresolved.isEmpty && resolved.isEmpty && docs.isEmpty {
+                    gettingStartedSection
+                        .padding(.horizontal, 20)
+                } else {
+                    importantTasksSection(unresolved: unresolved, resolved: resolved)
+                        .padding(.horizontal, 20)
 
-                createdDocumentsSection(docs: docs)
+                    createdDocumentsSection(docs: docs)
+                }
 
                 settingsSection
                     .padding(.horizontal, 20)
@@ -290,13 +300,16 @@ struct ChannelHomeView: View {
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: unresolved)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: resolved)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: docs)
-        .sheet(isPresented: $isSearchPresented, onDismiss: {
-            dispatchPendingSearchSelection()
-        }) {
+        .modifier(ChannelHomeSearchPresentation(
+            isPresented: $isSearchPresented,
+            onDismiss: dispatchPendingSearchSelection
+        ) {
             ChannelHomeSearchSheet(
                 channelName: displayChannelName,
                 tasks: scopedTasks,
                 documents: docs,
+                allTasks: taskStore.tasks,
+                allDocuments: documentStore.documents,
                 lines: recentLines,
                 runningTaskIDs: runningTaskIDs,
                 pendingInputTaskIDs: pendingInputTaskIDs,
@@ -311,7 +324,7 @@ struct ChannelHomeView: View {
                     pendingSearchSelection = .line(line)
                 }
             )
-        }
+        })
         .onAppear {
             isViewVisible = true
         }
@@ -355,7 +368,9 @@ struct ChannelHomeView: View {
                     .buttonStyle(PressScaleStyle(scale: 0.93))
                     .accessibilityLabel("搜索本频道")
 
-                    moreActionsMenu
+                    if !isEmptyHome {
+                        moreActionsMenu
+                    }
                 }
 
                 if showCompactTopTitle {
@@ -441,14 +456,34 @@ struct ChannelHomeView: View {
 
     private var channelHeroSection: some View {
         VStack(spacing: 11) {
-            ChannelIconBadge(
-                icon: resolvedIcon,
-                tint: channelTint,
-                size: 60,
-                isCircular: true,
-                symbolWeight: .regular,
-                useBubbleWash: true
-            )
+            ZStack(alignment: .bottomTrailing) {
+                ChannelIconBadge(
+                    icon: resolvedIcon,
+                    tint: channelTint,
+                    size: 60,
+                    isCircular: true,
+                    symbolWeight: .regular,
+                    useBubbleWash: true
+                )
+
+                if !isPrimaryChannel {
+                    Button {
+                        Haptics.tap()
+                        isQuestionFocused = false
+                        onOpenCustomize()
+                    } label: {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                            .frame(width: 23, height: 23)
+                            .background(palette.surface, in: Circle())
+                            .overlay(Circle().stroke(palette.hairline, lineWidth: 0.7))
+                    }
+                    .buttonStyle(PressScaleStyle(scale: 0.92))
+                    .offset(x: 5, y: 4)
+                    .accessibilityLabel("自定义频道")
+                }
+            }
 
             Text(verbatim: displayChannelName)
                 .font(.system(size: 22, weight: .bold))
@@ -468,6 +503,16 @@ struct ChannelHomeView: View {
                     }
                 }
 
+            Text(channelNote?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                 ? channelNote!.trimmingCharacters(in: .whitespacesAndNewlines)
+                 : "告诉 Ultron 您需要什么，并在此处查看进展。")
+                .font(.system(size: 13))
+                .foregroundStyle(palette.tertiaryInk)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 30)
+
             if isChannelGenerating {
                 HStack(spacing: 6) {
                     PulseDot(color: channelTint.foreground(for: palette.scheme), size: 5.5, active: isViewVisible)
@@ -484,6 +529,51 @@ struct ChannelHomeView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 2)
+    }
+
+    private var gettingStartedSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("从这里开始")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(palette.ink)
+
+            VStack(spacing: 0) {
+                gettingStartedRow("交办任务", subtitle: "告诉 Ultron 您希望推进的事情", prompt: "描述任务")
+                Divider().padding(.leading, 44)
+                gettingStartedRow("安排定期任务", subtitle: "定期重复的查看或提醒", prompt: "描述要重复执行的内容及执行时间")
+                Divider().padding(.leading, 44)
+                gettingStartedRow("创作内容", subtitle: "一个页面、一份演示文稿或一张图片", prompt: "描述您想制作的内容")
+            }
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(palette.hairline, lineWidth: 0.7))
+        }
+    }
+
+    private func gettingStartedRow(_ title: String, subtitle: String, prompt: String) -> some View {
+        Button {
+            Haptics.tap()
+            composerPrompt = prompt
+            isQuestionFocused = true
+        } label: {
+            HStack(spacing: 11) {
+                Image(systemName: title == "交办任务" ? "checklist" : title == "安排定期任务" ? "clock" : "doc.on.doc")
+                    .font(.system(size: 16, weight: .regular))
+                    .foregroundStyle(channelTint.foreground(for: palette.scheme))
+                    .frame(width: 23)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.system(size: 14, weight: .medium)).foregroundStyle(palette.ink)
+                    Text(subtitle).font(.system(size: 11.5)).foregroundStyle(palette.tertiaryInk).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "arrow.down.left")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.tertiaryInk)
+            }
+            .padding(.horizontal, 13)
+            .frame(minHeight: 57)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 重要任务 Section
@@ -1048,15 +1138,16 @@ struct ChannelHomeView: View {
             contentVerticalPadding: 7,
             appliesGlassShell: true,
             leading: {
-                Image(systemName: resolvedIcon)
-                    .font(.system(size: 17.5, weight: .regular))
-                    .foregroundStyle(channelTint.foreground(for: palette.scheme))
-                    .frame(width: 24, height: UltronDockMetrics.composerActionSize)
-                    .accessibilityHidden(true)
+                Image("Ultron")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 24, height: 24)
+                    .clipShape(Circle())
+                    .accessibilityLabel("Ultron")
             },
             field: {
                 TextField(
-                    "询问关于 \(displayChannelName) 的问题",
+                    composerPrompt ?? "询问关于 \(displayChannelName) 的问题",
                     text: $questionDraft,
                     axis: .vertical
                 )
@@ -1082,15 +1173,15 @@ struct ChannelHomeView: View {
                         onStartVoiceQuestion()
                     }
                 } label: {
-                    Image(systemName: hasDraft ? "arrow.up" : "waveform")
-                        .font(.system(size: hasDraft ? 15 : 15.5, weight: hasDraft ? .bold : .semibold))
-                        .foregroundStyle(palette.composerActionForeground)
+                    Image(systemName: hasDraft ? "arrow.up" : "mic.fill")
+                        .font(.system(size: hasDraft ? 15 : 14, weight: hasDraft ? .bold : .semibold))
+                        .foregroundStyle(hasDraft ? palette.composerActionForeground : Color.white)
                         .contentTransition(.symbolEffect(.replace))
                         .frame(
                             width: UltronDockMetrics.composerActionSize,
                             height: UltronDockMetrics.composerActionSize
                         )
-                        .background(palette.composerActionFill, in: Circle())
+                        .background(hasDraft ? palette.composerActionFill : palette.ink, in: Circle())
                         .contentShape(Circle())
                 }
                 .buttonStyle(PressScaleStyle(scale: 0.92))
@@ -1454,6 +1545,20 @@ struct ChannelTasksCalmEmptyCard: View {
     }
 }
 
+private struct ChannelHomeSearchPresentation<SearchContent: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    let onDismiss: () -> Void
+    @ViewBuilder let searchContent: () -> SearchContent
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content.fullScreenCover(isPresented: $isPresented, onDismiss: onDismiss, content: searchContent)
+        #else
+        content.sheet(isPresented: $isPresented, onDismiss: onDismiss, content: searchContent)
+        #endif
+    }
+}
+
 // MARK: - Channel Local Search Sheet
 
 /// 频道内本地搜索 Sheet（纯客户端过滤本频道任务、文档与已加载消息，不额外请求网络）
@@ -1462,6 +1567,8 @@ struct ChannelHomeSearchSheet: View {
     let channelName: String
     let tasks: [UltronTask]
     let documents: [UltronDocument]
+    let allTasks: [UltronTask]
+    let allDocuments: [UltronDocument]
     let lines: [Line]
     let runningTaskIDs: Set<UUID>
     let pendingInputTaskIDs: Set<UUID>
@@ -1472,6 +1579,7 @@ struct ChannelHomeSearchSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var query: String = ""
+    @State private var isScopeRemoved: Bool = false
     @State private var hasAppliedInitialFocus: Bool = false
     @FocusState private var isSearchFocused: Bool
 
@@ -1479,6 +1587,8 @@ struct ChannelHomeSearchSheet: View {
         channelName: String,
         tasks: [UltronTask],
         documents: [UltronDocument],
+        allTasks: [UltronTask] = [],
+        allDocuments: [UltronDocument] = [],
         lines: [Line],
         runningTaskIDs: Set<UUID> = [],
         pendingInputTaskIDs: Set<UUID> = [],
@@ -1490,6 +1600,8 @@ struct ChannelHomeSearchSheet: View {
         self.channelName = channelName
         self.tasks = tasks
         self.documents = documents
+        self.allTasks = allTasks
+        self.allDocuments = allDocuments
         self.lines = lines
         self.runningTaskIDs = runningTaskIDs
         self.pendingInputTaskIDs = pendingInputTaskIDs
@@ -1510,12 +1622,12 @@ struct ChannelHomeSearchSheet: View {
 
     private var matchedTasks: [UltronTask] {
         guard !trimmedQuery.isEmpty else { return [] }
-        return tasks.filter { $0.matches(trimmedQuery) }
+        return (isScopeRemoved ? allTasks : tasks).filter { $0.matches(trimmedQuery) }
     }
 
     private var matchedDocuments: [UltronDocument] {
         guard !trimmedQuery.isEmpty else { return [] }
-        return documents.filter { $0.matches(trimmedQuery) }
+        return (isScopeRemoved ? allDocuments : documents).filter { $0.matches(trimmedQuery) }
     }
 
     private struct MatchedLine: Identifiable {
@@ -1525,7 +1637,7 @@ struct ChannelHomeSearchSheet: View {
     }
 
     private var matchedLines: [MatchedLine] {
-        guard !trimmedQuery.isEmpty else { return [] }
+        guard !trimmedQuery.isEmpty, !isScopeRemoved else { return [] }
         return lines.compactMap { line in
             let readable = Self.readableText(for: line)
             guard !readable.isEmpty, readable.localizedCaseInsensitiveContains(trimmedQuery) else {
@@ -1538,11 +1650,6 @@ struct ChannelHomeSearchSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                searchBar
-                    .padding(.horizontal, 16)
-                    .padding(.top, 10)
-                    .padding(.bottom, 10)
-
                 ScrollView(.vertical, showsIndicators: false) {
                     if trimmedQuery.isEmpty {
                         idleScopeNotice
@@ -1563,17 +1670,23 @@ struct ChannelHomeSearchSheet: View {
                 .ultronScrollEdgeSoft(.vertical)
             }
             .background(palette.paper.ignoresSafeArea())
-            .navigationTitle("搜索 \(displayChannelName)")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                searchBar
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .padding(.bottom, 8)
+                    .background(palette.paper.opacity(0.96))
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") {
+                    Button {
                         Haptics.tap()
                         dismiss()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .foregroundStyle(palette.ink)
                     }
-                    .foregroundStyle(palette.ink)
+                    .accessibilityLabel("关闭搜索")
                 }
             }
             .task {
@@ -1584,21 +1697,39 @@ struct ChannelHomeSearchSheet: View {
                 isSearchFocused = true
             }
         }
-        .presentationDragIndicator(.visible)
-        #if os(iOS)
-        .presentationDetents([.medium, .large])
-        #else
+        #if os(macOS)
         .frame(minWidth: 440, idealWidth: 500, minHeight: 420, idealHeight: 540)
         #endif
     }
 
     private var searchBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(palette.tertiaryInk)
 
-            TextField("搜索本频道任务、文档与已加载消息", text: $query)
+            Button {
+                Haptics.soft()
+                isScopeRemoved.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isScopeRemoved ? "house" : "number")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(isScopeRemoved ? "所有位置" : "#\(displayChannelName)")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8, weight: .semibold))
+                }
+                .foregroundStyle(palette.secondaryInk)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .background(palette.surfaceSoft, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isScopeRemoved ? "搜索所有位置范围" : "移除频道搜索范围")
+
+            TextField(isScopeRemoved ? "搜索所有频道任务、文档与已加载消息" : "搜索本频道任务、文档与已加载消息", text: $query)
                 .textFieldStyle(.plain)
                 .font(.subheadline)
                 .foregroundStyle(palette.ink)
@@ -1620,11 +1751,11 @@ struct ChannelHomeSearchSheet: View {
                 .accessibilityLabel("清空搜索词")
             }
         }
-        .padding(.horizontal, 12)
-        .frame(height: 40)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 11)
+        .frame(minHeight: 42)
+        .background(palette.surface, in: Capsule())
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            Capsule()
                 .stroke(isSearchFocused ? palette.focusBorder : palette.hairline, lineWidth: 0.9)
         )
     }
@@ -1635,7 +1766,9 @@ struct ChannelHomeSearchSheet: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(palette.secondaryInk)
 
-            Text("输入关键词即可过滤本频道已加载的 \(tasks.count) 项任务、\(documents.count) 篇文档与 \(lines.count) 条对话消息。")
+            Text(isScopeRemoved
+                 ? "输入关键词即可过滤所有频道的任务和文档。对话消息仅搜索当前频道已加载的记录。"
+                 : "输入关键词即可过滤本频道已加载的任务、文档与消息。")
                 .font(.caption)
                 .foregroundStyle(palette.tertiaryInk)
                 .lineSpacing(3)

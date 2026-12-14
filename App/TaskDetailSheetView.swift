@@ -60,6 +60,7 @@ struct TaskOperationsSummarySection: View {
     let style: Style
     let palette: UltronPalette
     var showMetadataPills: Bool = true
+    var showTitle: Bool = true
     var showUpdatedTimestamp: Bool = true
     var resolvedChannelName: String? = nil
     var isHostActive: Bool = true
@@ -83,6 +84,7 @@ struct TaskOperationsSummarySection: View {
         style: Style = .pageSheet,
         palette: UltronPalette,
         showMetadataPills: Bool = true,
+        showTitle: Bool = true,
         showUpdatedTimestamp: Bool = true,
         resolvedChannelName: String? = nil,
         isHostActive: Bool = true,
@@ -93,6 +95,7 @@ struct TaskOperationsSummarySection: View {
         self.style = style
         self.palette = palette
         self.showMetadataPills = showMetadataPills
+        self.showTitle = showTitle
         self.showUpdatedTimestamp = showUpdatedTimestamp
         self.resolvedChannelName = resolvedChannelName
         self.isHostActive = isHostActive
@@ -198,11 +201,13 @@ struct TaskOperationsSummarySection: View {
                 .padding(.bottom, 2)
             }
 
-            Text(verbatim: task.trimmedTitle)
-                .font(.system(size: titleFontSize, weight: .bold))
-                .foregroundStyle(palette.ink)
-                .lineSpacing(2.5)
-                .fixedSize(horizontal: false, vertical: true)
+            if showTitle {
+                Text(verbatim: task.trimmedTitle)
+                    .font(.system(size: titleFontSize, weight: .bold))
+                    .foregroundStyle(palette.ink)
+                    .lineSpacing(2.5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if let summaryContent {
                 switch summaryContent {
@@ -424,11 +429,18 @@ struct TaskOperationsSummarySection: View {
 
 // MARK: - Form A: Task Detail Page Sheet
 
+/// “移动到频道”的可选目标，由主界面从频道档案提供。
+struct TaskChannelDestination: Identifiable {
+    let id: String
+    let name: String
+}
+
 /// 极简 Duet 风格无导航栏 Page Sheet 任务详情面板（替代原 `TaskLinkDetailSheet`）
 /// - 不使用 `NavigationStack` 顶部导航条，iOS 端依靠系统拖拽条下滑或点按外部遮罩关闭
 /// - 仅在传入真实活跃会话上下文时热更新执行步骤，绝不伪造离线步骤或假时间线
 /// - 仅提供可逆的「确认完成 ↔ 重新打开任务」，绝不提供永久删除按钮
 struct TaskDetailSheetView: View {
+    let channelDestinations: [TaskChannelDestination]
     let taskID: UUID
     @ObservedObject var taskStore: TaskStore
     @ObservedObject var documentStore: DocumentStore
@@ -452,6 +464,9 @@ struct TaskDetailSheetView: View {
     @State private var editTitle = ""
     @State private var editNote = ""
     @State private var editDueLabel = ""
+    @State private var showChannelPicker = false
+    @State private var moveNotice: String?
+    @State private var moveNoticeTask: Task<Void, Never>?
     @FocusState private var focusedEditField: EditField?
 
     @ScaledMetric(relativeTo: .footnote) private var sectionHeadingSize: CGFloat = 12.5
@@ -476,8 +491,10 @@ struct TaskDetailSheetView: View {
         onDispatchToUltron: ((UltronTask) -> Void)? = nil,
         onOpenDocument: @escaping (UltronDocument) -> Void,
         onOpenChannel: ((String) -> Void)? = nil,
-        onOpenTasksTab: (() -> Void)? = nil
+        onOpenTasksTab: (() -> Void)? = nil,
+        channelDestinations: [TaskChannelDestination] = []
     ) {
+        self.channelDestinations = channelDestinations
         self.taskID = taskID
         self._taskStore = ObservedObject(wrappedValue: taskStore)
         self._documentStore = ObservedObject(wrappedValue: documentStore)
@@ -536,6 +553,19 @@ struct TaskDetailSheetView: View {
         Group {
             if let task {
                 taskContentScroll(for: task)
+                    .overlay(alignment: .bottom) {
+                        if let moveNotice {
+                            Text(moveNotice)
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(palette.ink)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(palette.surface, in: Capsule())
+                                .overlay(Capsule().stroke(palette.hairline, lineWidth: 0.7))
+                                .padding(.bottom, 12)
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        }
+                    }
             } else {
                 removedTaskEmptyState
             }
@@ -546,6 +576,7 @@ struct TaskDetailSheetView: View {
         }
         .onDisappear {
             isSheetVisible = false
+            moveNoticeTask?.cancel()
         }
         #if os(macOS)
         .onExitCommand {
@@ -585,16 +616,14 @@ struct TaskDetailSheetView: View {
                     style: .pageSheet,
                     palette: palette,
                     showMetadataPills: false,
+                    showTitle: false,
                     showUpdatedTimestamp: true,
                     resolvedChannelName: channelName,
                     isHostActive: isSheetVisible,
                     onOpenChannel: nil
                 )
 
-                if !linkedDocs.isEmpty {
-                    linkedDocumentsSection(linkedDocs)
-                }
-
+                resourcesSection(for: task, docs: linkedDocs, channelName: channelName)
                 bottomActionsSection(for: task)
             }
             .padding(.horizontal, 20)
@@ -607,85 +636,64 @@ struct TaskDetailSheetView: View {
             UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
             value: isEditing
         )
+        .sheet(isPresented: $showChannelPicker) {
+            channelPickerSheet(for: task)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
     }
 
-    // MARK: - 1. Top Status / Metadata Pills & Lightweight Utility Actions
+    // MARK: - 1. Title Row & Task Actions
 
     private func topUtilityRow(for task: UltronTask, channelName: String?) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            TaskDetailMetaPillsView(
-                task: task,
-                liveContext: liveContext,
-                resolvedChannelName: channelName,
-                palette: palette,
-                isHostActive: isSheetVisible,
-                onOpenChannel: onOpenChannel.map { handler in
-                    { cid in
-                        handler(cid)
+        HStack(alignment: .center, spacing: 8) {
+            Text(verbatim: task.trimmedTitle)
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Menu {
+                Button {
+                    beginEditing(task)
+                } label: {
+                    Label("重命名", systemImage: "pencil")
+                }
+                Button {
+                    showChannelPicker = true
+                } label: {
+                    Label("移动到...", systemImage: "arrow.right")
+                }
+                if let channelID = task.channelID, onOpenChannel != nil {
+                    Button {
+                        onOpenChannel?(channelID)
                         dismiss()
+                    } label: {
+                        Label("前往 \(channelName ?? "频道")", systemImage: "bubble.left")
                     }
                 }
-            )
-            .padding(.top, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 4) {
-                Button {
-                    Haptics.soft()
-                    UltronMotion.perform(UltronMotion.pop, reduceMotion: reduceMotion) {
-                        if let onToggleStar {
-                            onToggleStar(task)
-                        } else {
-                            taskStore.toggleStar(task.id)
-                        }
-                    }
-                } label: {
-                    Image(systemName: task.isStarred ? "star.fill" : "star")
-                        .font(.system(size: 14.5, weight: .medium))
-                        .foregroundStyle(task.isStarred ? Color.amberWarm : palette.tertiaryInk)
-                        .contentTransition(.symbolEffect(.replace))
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(PressScaleStyle(scale: 0.92))
-                .accessibilityLabel(task.isStarred ? "取消星标" : "设为星标")
-
-                Button {
-                    Haptics.tap()
-                    if isEditing {
-                        cancelEditing()
-                    } else {
-                        beginEditing(task)
-                    }
-                } label: {
-                    Image(systemName: "pencil")
-                        .font(.system(size: 14, weight: isEditing ? .semibold : .medium))
-                        .foregroundStyle(isEditing ? palette.ink : palette.secondaryInk)
-                        .frame(width: 32, height: 32)
-                        .background(
-                            Circle()
-                                .fill(isEditing ? palette.surfaceSoft : Color.clear)
-                        )
-                        .contentShape(Circle())
-                }
-                .buttonStyle(PressScaleStyle(scale: 0.92))
-                .accessibilityLabel(isEditing ? "取消编辑任务" : "编辑任务")
-
-                #if os(macOS)
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.secondaryInk)
-                        .frame(width: 32, height: 32)
-                        .background(Circle().fill(palette.surfaceSoft.opacity(0.85)))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(PressScaleStyle(scale: 0.92))
-                .accessibilityLabel("关闭")
-                #endif
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(palette.secondaryInk)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
             }
+            .accessibilityLabel("任务操作")
+
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.secondaryInk)
+                    .frame(width: 32, height: 32)
+                    .background(palette.surfaceSoft, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.92))
+            .accessibilityLabel("关闭")
         }
     }
 
@@ -901,6 +909,116 @@ struct TaskDetailSheetView: View {
                 }
             }
         }
+    }
+
+    private func resourcesSection(for task: UltronTask, docs: [UltronDocument], channelName: String?) -> some View {
+        let hasChannel = task.channelID?.isEmpty == false || channelName != nil
+        return Group {
+            if !docs.isEmpty || hasChannel {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("资源")
+                        .font(.system(size: sectionHeadingSize, weight: .semibold))
+                        .foregroundStyle(palette.secondaryInk)
+
+                    if !docs.isEmpty {
+                        VStack(alignment: .leading, spacing: 9) {
+                            ForEach(docs) { doc in
+                                InlineDocumentPreviewCard(
+                                    document: doc,
+                                    palette: palette,
+                                    showBranchLine: false
+                                ) {
+                                    onOpenDocument(doc)
+                                    dismiss()
+                                }
+                            }
+                        }
+                    }
+
+                    if hasChannel {
+                        Button {
+                            guard let channelID = task.channelID else { return }
+                            onOpenChannel?(channelID)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "bubble.left.and.bubble.right")
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(palette.secondaryInk)
+                                    .frame(width: 20)
+                                Text(channelName ?? "所属频道")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(palette.ink)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(palette.tertiaryInk)
+                            }
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 12)
+                            .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(task.channelID == nil || onOpenChannel == nil)
+                    }
+                }
+            }
+        }
+    }
+
+    private func channelPickerSheet(for task: UltronTask) -> some View {
+        NavigationStack {
+            List {
+                ForEach(channelDestinations) { destination in
+                    Button {
+                        moveTask(task, to: destination.id, name: destination.name)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(verbatim: destination.name)
+                                .foregroundStyle(palette.ink)
+                            Spacer()
+                            if task.channelID == destination.id {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(palette.secondaryInk)
+                            }
+                        }
+                    }
+                    .disabled(task.channelID == destination.id)
+                }
+            }
+            .navigationTitle("移动到频道")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showChannelPicker = false }
+                }
+            }
+        }
+    }
+
+    private func moveTask(_ task: UltronTask, to channelID: String, name: String) {
+        guard let updated = taskStore.updateTask(
+            id: task.id,
+            title: task.trimmedTitle,
+            note: task.trimmedNote,
+            dueLabel: task.dueLabel,
+            channelID: channelID,
+            channelName: name
+        ) else { return }
+        Haptics.success()
+        showChannelPicker = false
+        moveNotice = "已移至 #\(name)"
+        moveNoticeTask?.cancel()
+        moveNoticeTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.4))
+            guard !Task.isCancelled else { return }
+            withAnimation(UltronMotion.resolve(UltronMotion.toast, reduceMotion: reduceMotion)) {
+                moveNotice = nil
+            }
+        }
+        onUpdateTask?(updated.id, updated.trimmedTitle, updated.trimmedNote, updated.dueLabel)
     }
 
     // MARK: - 4. Scrolling Bottom Actions (Reversible Only — No Delete)

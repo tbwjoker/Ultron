@@ -13613,7 +13613,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             },
             onCancelClarify: { request in
                 handleClarify(request, answers: nil)
-            }
+            },
+            channelDestinations: channels.profiles.values
+                .filter { !$0.isArchived && !$0.trimmedName.isEmpty }
+                .sorted { $0.isPrimary != $1.isPrimary ? $0.isPrimary : $0.trimmedName < $1.trimmedName }
+                .map { TaskChannelDestination(id: $0.id, name: $0.trimmedName) }
         )
         .sheet(item: $presentedTaskThreadDocument, onDismiss: {
             flushPendingSheetHandoff()

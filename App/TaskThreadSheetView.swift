@@ -604,6 +604,7 @@ struct TaskThreadSheetView: View {
     let onStartVoiceInput: (() -> Void)?
     let onOpenDocument: (UltronDocument) -> Void
     let onOpenChannel: ((String) -> Void)?
+    let channelDestinations: [TaskChannelDestination]
     let onSubmitClarify: (_ request: ClarifyRequest, _ answers: [String: String?]) -> Void
     let onDismissClarifyTemporarily: ((ClarifyRequest) -> Void)?
     let onRestoreClarify: ((ClarifyRequest) -> Void)?
@@ -678,8 +679,10 @@ struct TaskThreadSheetView: View {
         onSubmitClarify: @escaping (_ request: ClarifyRequest, _ answers: [String: String?]) -> Void,
         onDismissClarifyTemporarily: ((ClarifyRequest) -> Void)? = nil,
         onRestoreClarify: ((ClarifyRequest) -> Void)? = nil,
-        onCancelClarify: @escaping (ClarifyRequest) -> Void
+        onCancelClarify: @escaping (ClarifyRequest) -> Void,
+        channelDestinations: [TaskChannelDestination] = []
     ) {
+        self.channelDestinations = channelDestinations
         self.taskID = taskID
         self._taskStore = ObservedObject(wrappedValue: taskStore)
         self._documentStore = ObservedObject(wrappedValue: documentStore)
@@ -1104,7 +1107,8 @@ struct TaskThreadSheetView: View {
                     onOpenChannel: onOpenChannel == nil ? nil : { cid in
                         pendingDetailHandoff = .openChannel(cid)
                     },
-                    onOpenTasksTab: nil
+                    onOpenTasksTab: nil,
+                    channelDestinations: channelDestinations
                 )
             }
         }
