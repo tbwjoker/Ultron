@@ -12903,6 +12903,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         #endif
 
+        cancelSilentHistoryPrewarm()
         guard !gatewayBusy else {
             showToast(
                 "当前有请求正在进行，请稍后再试",
@@ -12918,7 +12919,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         historyLoading = true
 
         Task {
-            defer { historyLoading = false }
+            defer {
+                historyLoading = false
+                finishSyncAfterRestore()
+            }
             var archivedOnly = false
             do {
                 try await gateway.setArchived(item.id, true)
@@ -13023,6 +13027,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
         #endif
 
+        cancelSilentHistoryPrewarm()
         guard !gatewayBusy else {
             showToast(
                 archived ? "当前有请求正在进行，请稍后再归档" : "当前有请求正在进行，请稍后在「已归档」中恢复",
@@ -13041,10 +13046,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             defer {
                 historyLoading = false
                 trashLoading = false
-                if pendingTrashReload && phase == .active && !gatewayBusy {
-                    pendingTrashReload = false
-                    loadTrash()
-                }
+                finishSyncAfterRestore()
             }
             var serverMutated = false
             do {
