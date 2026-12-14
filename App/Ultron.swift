@@ -2993,7 +2993,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 }) { summary in
                                     ClarifyAnswerSummaryCard(summary: summary, palette: palette)
                                 }
-                                if line.id == lastLineID {
+                                if line.id == lastLineID && !line.mine && !isSending {
                                     Text("Ultron 是 AI，可能会出错。")
                                         .font(.caption2)
                                         .foregroundStyle(palette.tertiaryInk)
