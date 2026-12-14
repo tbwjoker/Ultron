@@ -97,6 +97,8 @@ struct ApprovalRequest: Identifiable, Equatable, Sendable {
     let choices: [ApprovalChoice]
     let risk: String?
     let toolName: String?
+    /// 非空表示来自 `approval.request` 事件，回复走 `approval.respond`。
+    var generation: Int? = nil
     let timestamp: Date
 
     init(
@@ -170,6 +172,8 @@ struct ClarifyRequest: Identifiable, Equatable, Sendable {
     let id: String
     let sessionID: String
     let questions: [ClarifyQuestion]
+    /// 非空表示来自 `clarify.request` 事件，回复走 `clarify.respond`。
+    var generation: Int? = nil
     let timestamp: Date
 
     init(

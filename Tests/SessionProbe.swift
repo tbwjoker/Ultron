@@ -33,7 +33,9 @@ final class Fixture {
     var scriptedEvents:[(String,Object)]?=nil
     var scriptedFrames:[Object]?=nil
     var openRequestsOnResume:[Object]?=nil
+    var promptsOnResume:[Object]?=nil
     var onClientReply:((Object)->Void)?=nil
+    var promptReplies=[(String,Object)]()
     let canonical:Bool
     init(_ canonical:Bool){self.canonical=canonical}
     func enqueue(_ frame:Object) {
@@ -70,6 +72,11 @@ final class Fixture {
                 return
             }
             result=["ok":true]
+        case "approval.respond","clarify.respond":
+            promptReplies.append((method,params))
+            enqueue(["id":id,"result":["status":"resolved"]])
+            enqueue(["method":"event","params":["session_id":params["session_id"] as! String,"type":"message.complete","payload":["text":"处理完成"]]])
+            return
         case "approval.received":
             lock.withLock { _approvalReceivedParams.append(params) }
             result=["ok":true]
@@ -102,6 +109,7 @@ final class Fixture {
             precondition(canonical ? params["display_projection"] as? Bool==true : params["inline_images"] as? Bool==false)
             result=["session_id":"live2","stored_session_id":"stored1","messages":[["role":"user","text":"你好"],["role":"tool","text":"不可见"],["role":"assistant","content":[["type":"text","text":"收到"],["type":"thinking","text":"内部"]]]]]
             if runningOnResume {result["running"]=true}
+            if let prompts = promptsOnResume {result["prompts"]=prompts}
             if let openReqs = openRequestsOnResume {result["open_requests"]=openReqs}
             if canonical {result["display_messages"]=result["messages"];result["messages"]=[]}
             if emptyProjection {result["display_messages"]=[];result["message_count"]=1}
@@ -621,6 +629,45 @@ final class Fixture {
         resumeReqGW.close()
         precondition(!resumeReqGW.hasPendingServerRequests && resumeReqFix.clientReplies.isEmpty)
         print("PASS srq approval/clarify replies, capabilities handshake, request.cancel (both formats), -32601 unknown method, resume open_requests")
+
+        // 4g. 会话权威网关：approval/clarify 是事件，回复走 approval.respond / clarify.respond
+        for kind in ["approval.request", "clarify.request"] {
+            let gw = Gateway()
+            let fix = Fixture(true)
+            fix.waitForQueue = true
+            gw.fixture = fix.open
+            fix.scriptedEvents = [(kind, kind == "approval.request"
+                ? ["kind": "approval", "prompt_id": "p1", "execution_generation": 3, "command": "rm -rf /tmp/x", "choices": ["once", "deny"]]
+                : ["kind": "clarify", "prompt_id": "p1", "execution_generation": 3, "question": "哪个？", "choices": ["甲", "乙"], "multi_select": false])]
+            var shown: ServerRequest? = nil
+            var output = ""
+            try await gw.turn("删掉临时目录", update: { output = $0 }, onServerRequest: { req in
+                shown = req
+                Task { @MainActor in
+                    switch req {
+                    case .approval(let a): try await gw.respondToApproval(a, choice: .once)
+                    case .clarify(let c): try await gw.respondToClarify(c, answers: ["p1": "乙"])
+                    }
+                }
+            })
+            precondition(shown?.id == "p1" && output == "处理完成" && fix.promptReplies.count == 1)
+            let (method, params) = fix.promptReplies[0]
+            precondition(params["prompt_id"] as? String == "p1" && params["execution_generation"] as? Int == 3)
+            if kind == "approval.request" {
+                precondition(method == "approval.respond" && params["choice"] as? String == "once" && fix.approvalReceivedParams.isEmpty)
+            } else {
+                precondition(method == "clarify.respond" && params["answer"] as? String == "乙")
+            }
+        }
+        let promptResumeGW = Gateway()
+        let promptResumeFix = Fixture(true)
+        promptResumeFix.runningOnResume = true
+        promptResumeFix.promptsOnResume = [["kind": "approval", "prompt_id": "p9", "execution_generation": 1, "command": "ls", "choices": ["once", "deny"]]]
+        promptResumeGW.fixture = promptResumeFix.open
+        let waiting = try await promptResumeGW.resume("stored1")
+        precondition(waiting.openRequests.map(\.id) == ["p9"] && promptResumeGW.hasPendingServerRequests)
+        promptResumeGW.close()
+        print("PASS authority approval/clarify events answered by respond RPC, resume prompts")
 
         // 5. StructuredUserMessage parser (all 4 kinds, old & new orders) + Conversation.clean
         let plainMsg = StructuredUserMessage.parse("帮我看看 array[0] 和 [图片] 是什么")

@@ -402,6 +402,8 @@ import CryptoKit
         var receivedAcked: Bool = false
     }
     private var pendingServerRequests: [String: PendingServerRequest] = [:]
+    /// `approval.respond` / `clarify.respond` 的调用号，用来发现被拒绝的回复。
+    private var promptReplyIDs: Set<Int> = []
     private static let turnTimeoutSeconds = 120
     var hasPendingServerRequests: Bool { !pendingServerRequests.isEmpty }
     func networkChangedDuringOperation() {
@@ -452,6 +454,7 @@ import CryptoKit
         deadline?.cancel()
         deadline = nil
         pendingServerRequests.removeAll()
+        promptReplyIDs.removeAll()
         socket?.close()
         socket = nil
         sessionID = nil
@@ -899,7 +902,40 @@ import CryptoKit
             }
             snapshot.openRequests = parsedOpen
         }
+        // 会话权威网关把仍在等人的审批和追问放在 prompts 里，而不是 open_requests。
+        for prompt in data["prompts"] as? [Object] ?? [] {
+            guard let parsed = Self.parsePrompt(prompt, sessionID: snapshot.runtime) else { continue }
+            snapshot.openRequests.append(parsed)
+            registerPendingServerRequest(parsed)
+        }
         return snapshot
+    }
+    /// `approval.request` / `clarify.request` 事件（或 resume 的 prompts 项）。缺少回复所需字段时返回 nil。
+    private static func parsePrompt(_ prompt: Object?, sessionID: String) -> ServerRequest? {
+        guard var params = prompt,
+              let promptID = params["prompt_id"] as? String, !promptID.isEmpty,
+              let generation = (params["execution_generation"] as? NSNumber)?.intValue else { return nil }
+        params["session_id"] = sessionID
+        params["request_id"] = promptID
+        if params["kind"] as? String == "clarify" || params["question"] is String {
+            guard let question = params["question"] as? String else { return nil }
+            params["questions"] = [[
+                "qid": promptID,
+                "question": question,
+                "choices": params["choices"] as? [String] ?? [],
+                "multi_select": params["multi_select"] as? Bool ?? false
+            ] as Object]
+            var request = parseClarifyRequest(id: promptID, params: params, defaultSessionID: sessionID)
+            request.generation = generation
+            return .clarify(request)
+        }
+        params["kind"] = nil // 这里的 "approval" 是提示类型，不是审批种类
+        var request = parseApprovalRequest(id: promptID, params: params, defaultSessionID: sessionID)
+        request.generation = generation
+        return .approval(request)
+    }
+    private func sendPromptReply(_ ws: ChatSocket, method: String, params: Object) async throws {
+        promptReplyIDs.insert(try await rpc(ws, method, params))
     }
     private func pauseTurnDeadline() {
         deadline?.cancel()
@@ -1032,7 +1068,7 @@ import CryptoKit
     }
     /// Notifies Hermes that an approval card has appeared on screen so the server can start its timeout clock.
     func notifyApprovalReceived(_ request: ApprovalRequest) async {
-        guard let ws = socket, ws.running,
+        guard request.generation == nil, let ws = socket, ws.running,
               var entry = pendingServerRequests[request.id],
               !entry.receivedAcked else { return }
         entry.receivedAcked = true
@@ -1066,7 +1102,16 @@ import CryptoKit
             result["reason"] = trimmedReason
         }
         do {
-            try await sendServerReply(ws, id: request.id, result: result)
+            if let generation = request.generation {
+                try await sendPromptReply(ws, method: "approval.respond", params: [
+                    "session_id": request.sessionID,
+                    "execution_generation": generation,
+                    "prompt_id": request.id,
+                    "choice": choice.rawValue
+                ])
+            } else {
+                try await sendServerReply(ws, id: request.id, result: result)
+            }
             if pendingServerRequests.isEmpty && streaming {
                 timeout(Self.turnTimeoutSeconds)
             }
@@ -1111,7 +1156,17 @@ import CryptoKit
             result["answers"] = encoded
         }
         do {
-            try await sendServerReply(ws, id: request.id, result: result)
+            if let generation = request.generation {
+                // 单题协议；空字符串是后端约定的“跳过”。
+                try await sendPromptReply(ws, method: "clarify.respond", params: [
+                    "session_id": request.sessionID,
+                    "execution_generation": generation,
+                    "prompt_id": request.id,
+                    "answer": (result["answers"] as? Object)?[request.id] as? String ?? ""
+                ])
+            } else {
+                try await sendServerReply(ws, id: request.id, result: result)
+            }
             if pendingServerRequests.isEmpty && streaming {
                 timeout(Self.turnTimeoutSeconds)
             }
@@ -1237,6 +1292,10 @@ import CryptoKit
             if let submitRPCID, f["id"] as? Int == submitRPCID && f["error"] != nil {
                 throw GateError.invalid
             }
+            if let replyID = f["id"] as? Int, promptReplyIDs.remove(replyID) != nil, f["error"] != nil {
+                recordDiagnostic("prompt.reply.refused")
+                throw GateError.invalid
+            }
             if let cancel = Self.parseServerRequestCancel(
                 frame: f,
                 sessionID: sid,
@@ -1304,7 +1363,23 @@ import CryptoKit
                 running = false
                 recordDiagnostic("turn.ok")
                 return
+            case "approval.settled", "clarify.settled":
+                guard let promptID = payload?["prompt_id"] as? String,
+                      pendingServerRequests.removeValue(forKey: promptID) != nil else { continue }
+                if pendingServerRequests.isEmpty && streaming {
+                    timeout(Self.turnTimeoutSeconds)
+                }
+                onServerRequestCancel?(ServerRequestCancel(id: promptID, method: nil, reason: "settled"))
+                await Task.yield()
             case "approval.request", "clarify.request":
+                if let onServerRequest, let parsed = Self.parsePrompt(payload, sessionID: sid) {
+                    registerPendingServerRequest(parsed)
+                    pauseTurnDeadline()
+                    clearGrace()
+                    onServerRequest(parsed)
+                    await Task.yield()
+                    continue
+                }
                 if let onApproval {
                     let kind: ApprovalNotice.Kind = (eventType == "clarify.request") ? .clarify : .approval
                     onApproval(Self.parseApprovalNotice(kind: kind, payload: payload))
