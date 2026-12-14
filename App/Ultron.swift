@@ -107,26 +107,31 @@ private enum MainTab: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .chat: return "对话"
-        case .today: return "今天"
+        case .today: return "任务"
         case .memory: return "记忆"
         }
     }
 
     var icon: String {
         switch self {
-        case .chat: return "bubble.left"
-        case .today: return "sun.horizon"
-        case .memory: return "sparkles.rectangle.stack"
+        case .chat: return "bubble.left.and.bubble.right"
+        case .today: return "checklist"
+        case .memory: return "brain"
         }
     }
 
     var activeIcon: String {
         switch self {
-        case .chat: return "bubble.left.fill"
-        case .today: return "sun.horizon.fill"
-        case .memory: return "sparkles.rectangle.stack.fill"
+        case .chat: return "bubble.left.and.bubble.right.fill"
+        case .today: return "checklist"
+        case .memory: return "brain.fill"
         }
     }
+}
+
+private enum VoiceCaptureTarget: Equatable {
+    case chat
+    case task
 }
 
 private struct PendingChannel: Equatable {
@@ -135,6 +140,8 @@ private struct PendingChannel: Equatable {
     var tint: ChannelTint
     var note: String
     var isPrimary: Bool
+    var defaultTone: CommunicationTone? = nil
+    var channelRules: [String] = []
 }
 
 private enum ChannelEditorTarget: Identifiable {
@@ -201,6 +208,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @Environment(\.colorScheme) private var theme
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @AppStorage(UltronSettingsKeys.speakReplies) private var speakReplies = false
     @AppStorage(UltronSettingsKeys.linksMode) private var linksMode = "inApp"
@@ -244,6 +252,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var previewSessionID: String?
     @State private var previewMTLSConfiguration: MTLSConfiguration?
     @State private var previewMTLSIdentity: MTLSIdentitySummary?
+    @State private var previewExpandPulseDetail = false
+    @State private var previewMemoryDisplayMode: MemoryDisplayMode = .chronicle
     #endif
 
     // Channel metadata & staging state (real Hermes session ID -> lightweight local appearance)
@@ -253,22 +263,33 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var channelEditorInitialExpanded = false
     @State private var channelEditorInitialFocusInstructions = false
 
-    // On-device read-only context bridge, transparent personal memory, life rhythm, voice engine, speech & 0ms snapshot cache
+    // On-device read-only context bridge, transparent personal memory, local tasks, life rhythm, voice engine, speech & 0ms snapshot cache
     @StateObject private var contextBridge: LocalContextBridge
     @StateObject private var memoryStore: MemoryStore
+    @StateObject private var taskStore: TaskStore
     @StateObject private var lifeRhythm: LifeRhythmStore
     @StateObject private var voiceEngine: VoiceCaptureEngine
     @StateObject private var snapshotCache: SnapshotCache
     @StateObject private var replySpeaker = ReplySpeechSpeaker()
     @State private var attachLocalSchedule = false
     @State private var attachPersonalMemory = false
+    @State private var sessionToneOverride: CommunicationTone? = nil
+    @State private var taskDraft = ""
+    @State private var taskDispatchToUltron = false
     @State private var capabilitiesSheet: CapabilitiesSheetTarget?
     @State private var capabilitiesShortcutsInitialExpanded = false
     @State private var contextPreviewTarget: ContextChipPreviewTarget?
     @State private var isEveningUnloadMode = false
     @State private var voiceDraftPrefix = ""
+    @State private var taskVoiceDraftPrefix = ""
+    @State private var voiceCaptureTarget: VoiceCaptureTarget = .chat
+    @State private var isHoldToTalkActive = false
+    @State private var holdToTalkCancelTriggered = false
+    @State private var holdDidEngage = false
+    @State private var holdPressTask: Task<Void, Never>?
     @State private var draftUsedVoiceCapture = false
     @State private var pendingMemoryCandidate: MemoryCandidate?
+    @State private var pendingMemoryCandidateSourceSnippet: String?
 
     // Truthful protocol-backed delivery/read micro-status, activity lineage, context disclosure, quote reply & PromptQueue
     @State private var pendingUserLineID: UUID?
@@ -345,6 +366,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var notes: [Item] = []
 
     @FocusState private var typing: Bool
+    @FocusState private var typingTask: Bool
 
     init() {
         #if DEBUG
@@ -352,8 +374,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let inMemory = scene != nil
         let initialTab: MainTab = {
             switch scene {
-            case .v11TodayHealth, .v12TodayPanoramic, .v12TodayNoWatch: return .today
-            case .v11MemoryTab: return .memory
+            case .v11TodayHealth, .v12TodayPanoramic, .v12TodayNoWatch, .v15DuetTasks, .v15CalmEmpty: return .today
+            case .v11MemoryTab, .v15DotChronicle: return .memory
             default: return .chat
             }
         }()
@@ -369,6 +391,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         _channels = StateObject(wrappedValue: ChannelStore(inMemory: inMemory))
         _contextBridge = StateObject(wrappedValue: LocalContextBridge(inMemory: inMemory))
         _memoryStore = StateObject(wrappedValue: MemoryStore(inMemory: inMemory))
+        _taskStore = StateObject(wrappedValue: TaskStore(inMemory: inMemory))
         _lifeRhythm = StateObject(wrappedValue: LifeRhythmStore(inMemory: inMemory))
         _voiceEngine = StateObject(wrappedValue: VoiceCaptureEngine(inMemory: inMemory))
         _snapshotCache = StateObject(wrappedValue: SnapshotCache(inMemory: inMemory))
@@ -456,6 +479,92 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         #else
         return nil
         #endif
+    }
+
+    private var resolvedPreviewExpandPulseDetail: Bool {
+        #if DEBUG
+        return previewExpandPulseDetail
+        #else
+        return false
+        #endif
+    }
+
+    private var resolvedMemoryDisplayMode: MemoryDisplayMode {
+        #if DEBUG
+        return previewMemoryDisplayMode
+        #else
+        return .chronicle
+        #endif
+    }
+
+    private var activeChannelDisplayName: String? {
+        if let profile = activeChannelProfile, !profile.trimmedName.isEmpty {
+            return profile.trimmedName
+        }
+        if let pending = pendingChannel {
+            let cleaned = pending.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        if let title = currentTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
+        return nil
+    }
+
+    private var overdueRemindersCount: Int {
+        guard contextBridge.remindersAccess == .authorized,
+              let snapshot = contextBridge.snapshot else { return 0 }
+        if let load = snapshot.scheduleLoad {
+            return load.overdueReminderCount
+        }
+        let startOfToday = Calendar.current.startOfDay(for: Date())
+        return snapshot.pendingReminders.filter { reminder in
+            guard let due = reminder.dueDate else { return false }
+            return due < startOfToday
+        }.count
+    }
+
+    private var hasTodayScheduleContext: Bool {
+        contextBridge.calendarAccess == .authorized
+            && (contextBridge.snapshot?.todayEvents.isEmpty == false)
+    }
+
+    private func hasSemanticDot(for tab: MainTab) -> Bool {
+        switch tab {
+        case .chat:
+            return channels.hasAnyUnread || !queuedPrompts.isEmpty
+        case .today:
+            return taskStore.hasPendingBadge || overdueRemindersCount > 0
+        case .memory:
+            return pendingMemoryCandidate != nil
+        }
+    }
+
+    private var displayedToneOverride: CommunicationTone? {
+        guard let override = sessionToneOverride else { return nil }
+        let baseline = activeChannelProfile?.defaultTone ?? pendingChannel?.defaultTone ?? memoryStore.defaultTone
+        return override == baseline ? nil : override
+    }
+
+    private var effectiveToneForMenu: CommunicationTone {
+        sessionToneOverride ?? activeChannelProfile?.defaultTone ?? pendingChannel?.defaultTone ?? memoryStore.defaultTone
+    }
+
+    private var trimmedTaskDraft: String {
+        taskDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isChatVoiceActive: Bool {
+        isVoiceActive && voiceCaptureTarget == .chat
+    }
+
+    private var isTaskVoiceActive: Bool {
+        isVoiceActive && voiceCaptureTarget == .task
+    }
+
+    private var isEveningHour: Bool {
+        let hour = Calendar.current.component(.hour, from: Date())
+        return hour >= 18 || hour < 5
     }
 
     private var currentDraftKey: String {
@@ -633,12 +742,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var isDockExpanded: Bool {
-        if selectedTab == .chat && (typing || isVoiceActive) { return false }
+        if selectedTab == .chat && (typing || isChatVoiceActive) { return false }
+        if selectedTab == .today && (typingTask || isTaskVoiceActive) { return false }
         return !dockCollapsedByScroll
     }
 
     private var isChatScrollCollapsedMorph: Bool {
-        selectedTab == .chat && !isDockExpanded && !typing && !isVoiceActive
+        selectedTab == .chat && !isDockExpanded && !typing && !isChatVoiceActive
+    }
+
+    private var isTaskScrollCollapsedMorph: Bool {
+        selectedTab == .today && !isDockExpanded && !typingTask && !isTaskVoiceActive
     }
 
     // MARK: - Transitions
@@ -859,7 +973,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         .zIndex(30)
                 }
                 .modifier(DrawerStagePanModifier(
-                    canOpen: live && !showHistory && !typing && !isVoiceActive && !isDraggingTimestamps,
+                    canOpen: live && !showHistory && !typing && !typingTask && !isVoiceActive && !isDraggingTimestamps,
                     isOpen: showHistory,
                     restrictToLeftEdge: shouldRestrictDrawerToLeftEdge,
                     onBegan: handleNativeDrawerPanBegan,
@@ -951,6 +1065,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         case .error(let message):
             showToast(message)
             voiceDraftPrefix = ""
+            taskVoiceDraftPrefix = ""
+            cancelPendingHoldToTalk()
             if trimmed.isEmpty {
                 isEveningUnloadMode = false
             }
@@ -959,6 +1075,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 syncLiveVoiceTranscript(voiceEngine.transcript)
             }
             voiceDraftPrefix = ""
+            taskVoiceDraftPrefix = ""
+            cancelPendingHoldToTalk()
         case .listening, .requesting:
             break
         }
@@ -973,6 +1091,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             drawerDragAnchorX = 0
             isDraggingTimestamps = false
             timestampRevealOffset = 0
+            cancelPendingHoldToTalk()
             if isVoiceActive {
                 finishVoiceCapture()
             }
@@ -1675,19 +1794,39 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     onDraftBirthdayWish: draftBirthdayWishFromHub,
                     onOpenCapabilities: {
                         typing = false
+                        typingTask = false
                         capabilitiesShortcutsInitialExpanded = false
                         capabilitiesSheet = .bridge
                     },
                     scrollDisabled: isDraggingDrawer,
                     onScrollMetricsChange: handleHubScrollMetrics,
-                    isBusy: isSending || syncState.isSyncing || (historyLoading && !historyIsSilent)
+                    isBusy: isSending || syncState.isSyncing || (historyLoading && !historyIsSilent),
+                    taskStore: taskStore,
+                    channels: channels,
+                    history: history,
+                    onDispatchTaskToUltron: dispatchTaskToUltron,
+                    onJumpToSession: jumpToSessionFromTasks,
+                    onShowToast: { message, actionTitle, onAction in
+                        showToast(
+                            message,
+                            icon: "checkmark.circle.fill",
+                            iconColor: .jade,
+                            duration: actionTitle != nil ? 4.2 : 2.0,
+                            actionTitle: actionTitle,
+                            action: onAction
+                        )
+                    },
+                    previewExpandPulseDetail: resolvedPreviewExpandPulseDetail
                 )
             case .memory:
                 MemoryHubView(
                     memory: memoryStore,
                     addRequestTrigger: memoryAddTrigger,
                     scrollDisabled: isDraggingDrawer,
-                    onScrollMetricsChange: handleHubScrollMetrics
+                    onScrollMetricsChange: handleHubScrollMetrics,
+                    lifeRhythm: lifeRhythm,
+                    onAskAboutMemory: askAboutMemoryFromHub,
+                    initialDisplayMode: resolvedMemoryDisplayMode
                 )
             }
         }
@@ -1711,10 +1850,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         Haptics.soft()
         if tab != .chat {
             typing = false
-            if isVoiceActive {
-                finishVoiceCapture()
-            }
         }
+        if tab != .today {
+            typingTask = false
+        }
+        if isVoiceActive {
+            finishVoiceCapture()
+        }
+        cancelPendingHoldToTalk()
         dockLastOffsetY = nil
         dockDeltaAccumulator = 0
         dockMorphSuppressUntil = Date().addingTimeInterval(0.32)
@@ -2186,7 +2329,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     if line.mine {
                         userMessageRow(line)
                     } else {
-                        assistantMessageRow(line)
+                        assistantMessageRow(line, isLatestLine: index == lines.count - 1)
                     }
                 }
                 .offset(x: -timestampRevealOffset)
@@ -2437,29 +2580,170 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     @ViewBuilder
-    private func assistantMessageRow(_ line: Line) -> some View {
-        let streamingThis = isSending && lines.last?.id == line.id
+    private func assistantMessageRow(_ line: Line, isLatestLine: Bool) -> some View {
+        let streamingThis = isSending && isLatestLine
         let hasSteps = !line.steps.isEmpty
-        let hasText = !line.text.isEmpty
+        let hasText = !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let showFollowUps = isLatestLine
+            && !streamingThis
+            && !isSending
+            && trimmed.isEmpty
+            && !typing
+            && !isVoiceActive
+            && hasText
+        let followUps: [FollowUpChip] = showFollowUps
+            ? FollowUpEngine.suggestions(
+                for: line.text,
+                channelName: currentTitle,
+                hasTodaySchedule: hasTodayScheduleContext
+            )
+            : []
 
-        if hasSteps {
-            VStack(alignment: .leading, spacing: hasText ? 10 : 0) {
+        VStack(alignment: .leading, spacing: 10) {
+            if hasSteps {
                 activityLineageCapsule(for: line, isActive: streamingThis)
-
-                if hasText {
-                    MessageBody(text: line.text, plain: streamingThis, showCopyFeedback: { showToast($0) })
-                        .foregroundStyle(palette.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.trailing, 4)
-                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            MessageBody(text: line.text, plain: streamingThis, showCopyFeedback: { showToast($0) })
+
+            if !line.text.isEmpty {
+                AssistantBubbleContent(
+                    text: line.text,
+                    plain: streamingThis,
+                    palette: palette,
+                    showCopyFeedback: { showToast($0) }
+                )
                 .foregroundStyle(palette.ink)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, 4)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 12)
+                .background(
+                    palette.aiBubbleSurface,
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(palette.aiBubbleBorder, lineWidth: 0.7)
+                )
+                #if os(iOS)
+                .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
+                #else
+                .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                #endif
+                .contextMenu {
+                    Button {
+                        MessageBody.copy(line.text)
+                        showToast("消息已复制")
+                    } label: {
+                        Label("复制整条消息", systemImage: "doc.on.doc")
+                    }
+
+                    Button {
+                        beginReplyQuote(for: line)
+                    } label: {
+                        Label("引用回复", systemImage: "arrowshape.turn.up.left")
+                    }
+
+                    Divider()
+
+                    Button {
+                        condenseAssistantReply(line, isLatest: isLatestLine)
+                    } label: {
+                        Label("精简重述", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    }
+                    .disabled(isSending || probing || syncState.isForegroundSyncing)
+
+                    Button {
+                        createTaskFromAssistantReply(line, status: .active)
+                    } label: {
+                        Label("转为任务", systemImage: "checklist")
+                    }
+
+                    Button {
+                        createTaskFromAssistantReply(line, status: .awaitingReview)
+                    } label: {
+                        Label("标记待审阅", systemImage: "clock.badge.questionmark")
+                    }
+                }
+                .padding(.trailing, 12)
+            }
+
+            if !followUps.isEmpty {
+                followUpChipsRow(followUps, sourceLine: line)
+                    .padding(.top, 1)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .offset(y: 4))
+                    )
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: showFollowUps)
+    }
+
+    private func followUpChipsRow(_ chips: [FollowUpChip], sourceLine: Line?) -> some View {
+        FlowChipLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+            ForEach(chips) { chip in
+                Button {
+                    handleFollowUpChip(chip, sourceLine: sourceLine)
+                } label: {
+                    HStack(spacing: 5.5) {
+                        Text("↳")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(palette.tertiaryInk)
+                        Text(verbatim: chip.label)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(palette.ink.opacity(0.88))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7.5)
+                    .background(palette.surface, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(palette.hairline, lineWidth: 0.75)
+                    )
+                    .shadow(color: palette.contactShadow, radius: 3, x: 0, y: 1)
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.96))
+                .accessibilityLabel("快捷跟进：\(chip.label)")
+            }
+        }
+    }
+
+    private func activityPhaseSummary(for steps: [ActivityStep], isActive: Bool) -> String {
+        var phases: [String] = []
+        for step in steps {
+            let phase = concisePhaseLabel(for: step.title, active: isActive && step.state == .running)
+            if phases.last != phase {
+                phases.append(phase)
+            }
+        }
+        let compact = Array(phases.prefix(3))
+        if compact.isEmpty {
+            return isActive ? "处理中 · 已执行 \(steps.count) 步" : "已参考 \(steps.count) 项步骤"
+        }
+        let chain = compact.joined(separator: " → ")
+        if isActive {
+            return chain
+        }
+        return steps.count > 1 ? "\(chain) · \(steps.count) 步" : chain
+    }
+
+    private func concisePhaseLabel(for rawTitle: String, active: Bool) -> String {
+        let t = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let suffix = active ? "中" : ""
+        if ["查", "搜", "读", "获取", "检索", "日历", "提醒", "健康", "search", "read", "fetch", "list"].contains(where: { t.contains($0) }) {
+            return "查阅\(suffix)"
+        }
+        if ["核对", "校验", "分析", "对比", "偏好", "规则", "check", "verify", "analy"].contains(where: { t.contains($0) }) {
+            return "核对\(suffix)"
+        }
+        if ["整理", "生成", "总结", "草稿", "编写", "规划", "梳理", "draft", "summar", "plan"].contains(where: { t.contains($0) }) {
+            return "整理\(suffix)"
+        }
+        if ["写", "保存", "归档", "创建", "执行", "运行", "write", "save", "run", "exec"].contains(where: { t.contains($0) }) {
+            return "执行\(suffix)"
+        }
+        return active ? "处理中" : "已处理"
     }
 
     private func activityLineageCapsule(for line: Line, isActive: Bool) -> some View {
@@ -2468,9 +2752,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let count = steps.count
         let hasFailed = steps.contains { $0.state == .failed }
         let hasPendingPause = !isActive && steps.contains { $0.state == .running }
-        let summaryLabel = isActive
-            ? "正在处理 · 已执行 \(count) 步"
-            : "已参考 \(count) 项步骤"
+        let summaryLabel = activityPhaseSummary(for: steps, isActive: isActive)
 
         return VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -2808,38 +3090,140 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             if let pending = pendingChannel {
                 pendingChannelCanvas(pending)
             } else if live && confirmedEmpty && (activeSessionID != nil || isPreviewMode) {
-                VStack(spacing: 14) {
-                    if let custom = activeCustomChannelAppearance {
-                        ChannelIconBadge(
-                            icon: custom.icon,
-                            tint: custom.tint,
-                            size: 48,
-                            cornerRadius: 15,
-                            emphasized: true
-                        )
-                    } else {
-                        AssistantMark(mode: .idle)
-                            .frame(width: 40, height: 40)
-                            .opacity(0.9)
-                    }
-                    Text("这段对话还没有消息")
-                        .font(.system(size: 22, weight: .medium, design: .serif))
-                        .foregroundStyle(palette.ink)
-                    Text("在下方输入内容，即可接着这段记录开始聊。")
-                        .font(.footnote)
-                        .foregroundStyle(palette.secondaryInk)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 110)
+                confirmedEmptyCanvas
             } else {
                 welcomeHomeView
             }
         }
     }
 
+    @ViewBuilder
+    private var confirmedEmptyCanvas: some View {
+        if let custom = activeCustomChannelAppearance {
+            let starters = FollowUpEngine.starterChips(for: activeChannelProfile, isPrimary: false)
+            VStack(spacing: 18) {
+                ChannelIconBadge(
+                    icon: custom.icon,
+                    tint: custom.tint,
+                    size: 64,
+                    emphasized: true,
+                    isCircular: true,
+                    useBubbleWash: true
+                )
+
+                VStack(spacing: 6) {
+                    Text(verbatim: custom.name)
+                        .font(.system(size: 25, weight: .semibold, design: .serif))
+                        .foregroundStyle(palette.ink)
+                        .multilineTextAlignment(.center)
+
+                    Text("独立主题空间 · 已共享全局记忆与规则")
+                        .font(.footnote)
+                        .foregroundStyle(palette.secondaryInk)
+                        .multilineTextAlignment(.center)
+                }
+
+                if !starters.isEmpty {
+                    starterChipsRow(starters, centered: true)
+                        .padding(.top, 4)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, typing ? 28 : 88)
+            .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+        } else {
+            let starters = FollowUpEngine.starterChips(for: nil, isPrimary: true)
+            VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text(todayLabel)
+                        Text("·")
+                        Text("日常与全局")
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(palette.tertiaryInk)
+
+                    Text(greeting)
+                        .font(.system(size: 33, weight: .semibold, design: .serif))
+                        .foregroundStyle(palette.ink)
+
+                    Text(isEveningHour ? "今晚想慢慢聊点什么？" : "今天想一起处理什么？")
+                        .font(.system(size: 22, weight: .regular, design: .serif))
+                        .foregroundStyle(palette.secondaryInk)
+                }
+
+                if !starters.isEmpty {
+                    starterChipsRow(starters, centered: false)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, typing ? 22 : 68)
+            .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+        }
+    }
+
+    private func starterChipsRow(_ chips: [FollowUpChip], centered: Bool) -> some View {
+        let limited = Array(chips.prefix(2))
+        return Group {
+            if centered {
+                VStack(spacing: 8) {
+                    FlowChipLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                        ForEach(limited) { chip in
+                            starterChipButton(chip)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+            } else {
+                FlowChipLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                    ForEach(limited) { chip in
+                        starterChipButton(chip)
+                    }
+                }
+            }
+        }
+    }
+
+    private func starterChipButton(_ chip: FollowUpChip) -> some View {
+        Button {
+            handleFollowUpChip(chip, sourceLine: nil)
+        } label: {
+            HStack(spacing: 5.5) {
+                Text("↳")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.tertiaryInk)
+                Text(verbatim: chip.label)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(palette.ink.opacity(0.88))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12.5)
+            .padding(.vertical, 8)
+            .background(palette.surface, in: Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(palette.hairline, lineWidth: 0.75)
+            )
+            .shadow(color: palette.contactShadow, radius: 3, x: 0, y: 1)
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.96))
+        .accessibilityLabel(chip.label)
+    }
+
     private func pendingChannelCanvas(_ pending: PendingChannel) -> some View {
         let accent = pending.tint.foreground(for: theme)
         let hasNote = !pending.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let previewProfile = ChannelProfile(
+            id: "pending",
+            name: pending.name,
+            icon: pending.icon,
+            tint: pending.tint,
+            note: pending.note,
+            isPrimary: pending.isPrimary,
+            defaultTone: pending.defaultTone,
+            channelRules: pending.channelRules
+        )
+        let starters = FollowUpEngine.starterChips(for: previewProfile, isPrimary: pending.isPrimary)
 
         return VStack(spacing: 20) {
             VStack(spacing: 14) {
@@ -2847,8 +3231,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     icon: pending.icon,
                     tint: pending.tint,
                     size: 64,
-                    cornerRadius: 20,
-                    emphasized: true
+                    emphasized: true,
+                    isCircular: true,
+                    useBubbleWash: true
                 )
                 .shadow(
                     color: accent.opacity(palette.isDark ? 0.24 : 0.14),
@@ -2864,12 +3249,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         .multilineTextAlignment(.center)
 
                     if pending.isPrimary {
-                        Text("发送首条消息后将设为主频道")
+                        Text("日常与全局 · 发送首条消息后设为主频道")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(accent)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
                             .background(pending.tint.wash(for: theme), in: Capsule())
+                    } else {
+                        Text("独立主题空间 · 已共享全局记忆与规则")
+                            .font(.footnote)
+                            .foregroundStyle(palette.secondaryInk)
+                            .multilineTextAlignment(.center)
                     }
                 }
             }
@@ -2923,6 +3313,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .foregroundStyle(palette.tertiaryInk)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 320)
+            } else if !starters.isEmpty {
+                starterChipsRow(starters, centered: true)
             } else {
                 Text("在下方发送首条消息，即可在 Hermes 创建「\(pending.name)」频道并自动绑定。")
                     .font(.footnote)
@@ -2948,25 +3340,38 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var welcomeHomeView: some View {
-        VStack(alignment: .leading, spacing: 26) {
+        let primaryStarters = FollowUpEngine.starterChips(for: nil, isPrimary: true)
+
+        return VStack(alignment: .leading, spacing: 24) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(todayLabel)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(palette.tertiaryInk)
-                    .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.0, reduceMotion: reduceMotion))
+                HStack(spacing: 6) {
+                    Text(todayLabel)
+                    Text("·")
+                    Text("日常与全局")
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(palette.tertiaryInk)
+                .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.0, reduceMotion: reduceMotion))
 
                 Text(greeting)
                     .font(.system(size: 35, weight: .semibold, design: .serif))
                     .foregroundStyle(palette.ink)
                     .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.05, reduceMotion: reduceMotion))
 
-                Text("今天想一起处理什么？")
+                Text(isEveningHour ? "今晚想慢慢聊点什么？" : "今天想一起处理什么？")
                     .font(.system(size: 24, weight: .regular, design: .serif))
                     .foregroundStyle(palette.secondaryInk)
                     .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.09, reduceMotion: reduceMotion))
             }
             .padding(.top, typing ? 18 : 54)
             .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+
+            if live && !primaryStarters.isEmpty {
+                starterChipsRow(primaryStarters, centered: false)
+                    .modifier(HomeStaggerModifier(revealed: homeRevealed, delay: 0.105, reduceMotion: reduceMotion))
+                    .opacity(typing ? 0.55 : 1.0)
+                    .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: typing)
+            }
 
             if live, let snapshot = realTodaySnapshot {
                 todayBriefCard(snapshot)
@@ -3312,6 +3717,31 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.96, anchor: .bottom))
                         )
                 }
+
+                if isHoldToTalkActive && voiceCaptureTarget == .chat {
+                    holdToTalkHintPill
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                        )
+                } else if let tone = displayedToneOverride, !isChatVoiceActive {
+                    sessionToneOverridePill(tone)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                        )
+                }
+            } else if selectedTab == .today {
+                if isHoldToTalkActive && voiceCaptureTarget == .task {
+                    holdToTalkHintPill
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.95, anchor: .bottom))
+                        )
+                }
             }
 
             // Unified Claude Duet Liquid Glass container morphing smoothly between 2-row expanded & 1-row droplet+composer
@@ -3320,6 +3750,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     VStack(spacing: 8) {
                         if selectedTab == .chat {
                             composer
+                                .ultronGlassID("ultron-composer", in: dockGlassNS)
+                                .ultronGlassTransition(.matchedGeometry)
+                                .padding(.horizontal, 16)
+                        } else if selectedTab == .today {
+                            taskQuickComposer
                                 .ultronGlassID("ultron-composer", in: dockGlassNS)
                                 .ultronGlassTransition(.matchedGeometry)
                                 .padding(.horizontal, 16)
@@ -3337,8 +3772,23 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             .ultronGlassTransition(.matchedGeometry)
                     }
                     .padding(.horizontal, 16)
+                } else if isTaskScrollCollapsedMorph {
+                    HStack(alignment: .bottom, spacing: 10) {
+                        collapsedDockDropletButton
+
+                        taskQuickComposer
+                            .frame(maxWidth: .infinity)
+                            .ultronGlassID("ultron-composer", in: dockGlassNS)
+                            .ultronGlassTransition(.matchedGeometry)
+                    }
+                    .padding(.horizontal, 16)
                 } else if selectedTab == .chat {
                     composer
+                        .ultronGlassID("ultron-composer", in: dockGlassNS)
+                        .ultronGlassTransition(.matchedGeometry)
+                        .padding(.horizontal, 16)
+                } else if selectedTab == .today {
+                    taskQuickComposer
                         .ultronGlassID("ultron-composer", in: dockGlassNS)
                         .ultronGlassTransition(.matchedGeometry)
                         .padding(.horizontal, 16)
@@ -3351,11 +3801,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             }
         }
-        .padding(.top, selectedTab == .chat ? 6 : 4)
+        .padding(.top, (selectedTab == .chat || selectedTab == .today) ? 6 : 4)
         .padding(.bottom, 8)
         .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: selectedTab)
         .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: isDockExpanded)
         .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: isChatScrollCollapsedMorph)
+        .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: isTaskScrollCollapsedMorph)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: syncState)
         .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: activeApprovalNotice)
         .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: pendingMemoryCandidate)
@@ -3363,10 +3814,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: queuedPrompts)
         .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: replySpeaker.isSpeaking)
         .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: isEveningUnloadMode)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: displayedToneOverride)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: isHoldToTalkActive)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: holdToTalkCancelTriggered)
         .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: isVoiceActive)
         .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: hasActiveContextChips)
         .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: attachLocalSchedule)
         .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: attachPersonalMemory)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: taskStore.hasPendingBadge)
     }
 
     private var expandedDockRow: some View {
@@ -3419,20 +3874,44 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func dockTabButton(_ tab: MainTab) -> some View {
         let isSelected = (selectedTab == tab)
+        let showAccessibilityText = dynamicTypeSize.isAccessibilitySize
+        let showDot = hasSemanticDot(for: tab)
+        let dotHint: String = {
+            guard showDot else { return tab.title }
+            switch tab {
+            case .chat: return "\(tab.title)（有新消息或排队）"
+            case .today: return "\(tab.title)（有待处理任务）"
+            case .memory: return "\(tab.title)（有待确认记忆）"
+            }
+        }()
+
         return Button {
             selectTab(tab)
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: isSelected ? tab.activeIcon : tab.icon)
-                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
+                    .font(.system(size: showAccessibilityText ? 14.5 : 17.5, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(isSelected ? palette.ink : palette.secondaryInk)
                     .contentTransition(.symbolEffect(.replace))
+                    .overlay(alignment: .topTrailing) {
+                        if showDot {
+                            Circle()
+                                .fill(Color.vermilion)
+                                .frame(width: 5.5, height: 5.5)
+                                .padding(1)
+                                .background(palette.paper, in: Circle())
+                                .offset(x: 4.5, y: -2.5)
+                                .transition(.scale.combined(with: .opacity))
+                        }
+                    }
 
-                Text(tab.title)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? palette.ink : palette.secondaryInk)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.9)
+                if showAccessibilityText {
+                    Text(tab.title)
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? palette.ink : palette.secondaryInk)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
             }
             .padding(.horizontal, 6)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -3450,8 +3929,316 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(tab.title)
+        .accessibilityLabel(dotHint)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func sessionToneOverridePill(_ tone: CommunicationTone) -> some View {
+        HStack {
+            HStack(spacing: 0) {
+                HStack(spacing: 5) {
+                    Image(systemName: tone.symbol)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.vermilion)
+                    Text(tone.title)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                }
+                .padding(.leading, 10.5)
+                .padding(.trailing, 6)
+                .padding(.vertical, 6)
+
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(width: 0.6, height: 12)
+
+                Button {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                        sessionToneOverride = nil
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(palette.secondaryInk)
+                        .frame(width: 24, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("恢复默认回复语气")
+            }
+            .ultronGlass(.regular, in: Capsule(), interactive: true, palette: palette)
+            .overlay {
+                Capsule()
+                    .stroke(palette.hairline.opacity(0.65), lineWidth: 0.6)
+                    .allowsHitTesting(false)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var holdToTalkHintPill: some View {
+        HStack(spacing: 6) {
+            Image(systemName: holdToTalkCancelTriggered ? "mic.slash.fill" : "waveform")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(holdToTalkCancelTriggered ? Color.vermilion : palette.secondaryInk)
+            Text(holdToTalkCancelTriggered ? "松手取消语音" : "松手结束 · 上滑取消")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(holdToTalkCancelTriggered ? Color.vermilion : palette.ink)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 6.5)
+        .ultronGlass(
+            holdToTalkCancelTriggered ? .tinted(Color.vermilion.opacity(palette.isDark ? 0.28 : 0.16)) : .regular,
+            in: Capsule(),
+            interactive: false,
+            palette: palette
+        )
+        .overlay {
+            Capsule()
+                .stroke(
+                    holdToTalkCancelTriggered ? Color.vermilion.opacity(0.40) : palette.hairline.opacity(0.65),
+                    lineWidth: 0.7
+                )
+                .allowsHitTesting(false)
+        }
+    }
+
+    // MARK: - Tasks Tab Floating "添加任务..." Bar (Claude Duet 09:51)
+
+    private var taskQuickComposer: some View {
+        Group {
+            if isTaskVoiceActive && !isHoldToTalkActive {
+                taskVoiceListeningComposer
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .scale(scale: 0.97, anchor: .bottom))
+                    )
+            } else {
+                standardTaskQuickComposer
+                    .transition(.opacity)
+            }
+        }
+        .frame(minHeight: 48)
+        .ultronGlass(
+            .regular,
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous),
+            interactive: true,
+            palette: palette
+        )
+        .overlay {
+            VoiceWarmGlowRing(
+                active: isTaskVoiceActive,
+                isCancelling: holdToTalkCancelTriggered && voiceCaptureTarget == .task,
+                isFocused: typingTask,
+                cornerRadius: 24,
+                palette: palette
+            )
+        }
+        .shadow(
+            color: (typingTask || isTaskVoiceActive) ? palette.focusGlow : .clear,
+            radius: 12,
+            x: 0,
+            y: 2
+        )
+        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: typingTask)
+        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: isTaskVoiceActive)
+        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: taskDraft)
+        .animation(UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion), value: taskDispatchToUltron)
+    }
+
+    private var standardTaskQuickComposer: some View {
+        let hasText = !trimmedTaskDraft.isEmpty
+        let holdingTaskMic = isHoldToTalkActive && voiceCaptureTarget == .task
+
+        return HStack(alignment: .center, spacing: 6) {
+            if holdingTaskMic {
+                HStack(spacing: 8) {
+                    VoiceWaveformBarsView(
+                        level: voiceEngine.audioLevel,
+                        active: voiceEngine.isListening,
+                        palette: palette
+                    )
+
+                    if hasText {
+                        Text(verbatim: taskDraft)
+                            .font(.subheadline)
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        ShimmerText("正在聆听任务…", font: .subheadline)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    Text(voiceEngine.formattedElapsed)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(palette.secondaryInk)
+                        .contentTransition(.numericText(value: Double(voiceEngine.elapsedSeconds)))
+                }
+                .padding(.leading, 8)
+                .padding(.vertical, 6)
+            } else {
+                TextField("添加任务...", text: $taskDraft)
+                    .font(.body)
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .textFieldStyle(.plain)
+                    .focused($typingTask)
+                    .padding(.leading, 10)
+                    .padding(.vertical, 8)
+                    #if os(iOS)
+                    .submitLabel(.done)
+                    #endif
+                    .onSubmit {
+                        submitQuickTask()
+                    }
+
+                Button {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                        taskDispatchToUltron.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 13, weight: taskDispatchToUltron ? .semibold : .regular))
+                        if taskDispatchToUltron {
+                            Text("交 Ultron")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                        }
+                    }
+                    .foregroundStyle(taskDispatchToUltron ? Color.vermilion : palette.tertiaryInk)
+                    .padding(.horizontal, taskDispatchToUltron ? 9 : 0)
+                    .frame(minWidth: 30, minHeight: 30)
+                    .background(
+                        taskDispatchToUltron ? palette.vermilionWash : Color.clear,
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .stroke(
+                                taskDispatchToUltron ? Color.vermilion.opacity(0.28) : Color.clear,
+                                lineWidth: 0.7
+                            )
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.92))
+                .accessibilityLabel(taskDispatchToUltron ? "记入并交给 Ultron（已开启）" : "切换为记入并交给 Ultron")
+            }
+
+            if hasText && !holdingTaskMic {
+                Button(action: submitQuickTask) {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(palette.isDark ? palette.paper : Color.white)
+                        .frame(width: 34, height: 34)
+                        .background(palette.ink, in: Circle())
+                        .contentTransition(.symbolEffect(.replace.downUp))
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.90))
+                .accessibilityLabel(taskDispatchToUltron ? "添加任务并交给 Ultron" : "添加任务")
+            } else {
+                let micCircleFill: Color = holdingTaskMic
+                    ? (holdToTalkCancelTriggered ? palette.surfaceSoft : Color.vermilion)
+                    : palette.ink
+                let micIconColor: Color = holdingTaskMic
+                    ? (holdToTalkCancelTriggered ? Color.vermilion : Color.white)
+                    : (palette.isDark ? palette.paper : Color.white)
+
+                Image(systemName: holdToTalkCancelTriggered && holdingTaskMic ? "mic.slash.fill" : "mic.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(micIconColor)
+                    .frame(width: 34, height: 34)
+                    .background(micCircleFill, in: Circle())
+                    .scaleEffect(holdingTaskMic && !reduceMotion ? 1.08 : 1.0)
+                    .contentShape(Circle())
+                    .gesture(holdOrTapVoiceGesture(target: .task))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("语音口述任务（轻点或按住说话）")
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 6)
+    }
+
+    private var taskVoiceListeningComposer: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Group {
+                if voiceEngine.state == .requesting {
+                    ShimmerText("正在准备端侧语音听写…", font: .subheadline)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if !trimmedTaskDraft.isEmpty {
+                    Text(verbatim: taskDraft)
+                        .font(.body)
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ShimmerText("直接说出你想记住的任务，如「明早九点前发周报」…", font: .subheadline)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 3)
+            .frame(minHeight: 24, alignment: .leading)
+
+            HStack(spacing: 12) {
+                Button {
+                    cancelVoiceCapture()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.secondaryInk)
+                        .frame(width: 34, height: 34)
+                        .background(palette.surfaceSoft.opacity(palette.isDark ? 0.78 : 0.90), in: Circle())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.90))
+                .accessibilityLabel("取消语音口述任务")
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 10) {
+                    VoiceWaveformBarsView(
+                        level: voiceEngine.audioLevel,
+                        active: voiceEngine.isListening,
+                        palette: palette
+                    )
+
+                    Text(voiceEngine.formattedElapsed)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(palette.secondaryInk)
+                        .contentTransition(.numericText(value: Double(voiceEngine.elapsedSeconds)))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6.5)
+                .background(palette.surfaceSoft.opacity(palette.isDark ? 0.55 : 0.75), in: Capsule())
+
+                Spacer(minLength: 4)
+
+                Button {
+                    finishVoiceCapture()
+                } label: {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(Color.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.vermilion, in: Circle())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.90))
+                .accessibilityLabel("完成任务语音听写")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
     }
 
     @ViewBuilder
@@ -3796,9 +4583,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             HStack(spacing: 6) {
                 Button {
                     Haptics.success()
-                    let accepted = memoryStore.acceptCandidate(candidate)
+                    let accepted = memoryStore.acceptCandidate(
+                        candidate,
+                        channelName: activeChannelDisplayName,
+                        sourceSnippet: pendingMemoryCandidateSourceSnippet ?? candidate.text
+                    )
                     UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
                         pendingMemoryCandidate = nil
+                        pendingMemoryCandidateSourceSnippet = nil
                     }
                     if let entry = accepted {
                         showToast(
@@ -4136,6 +4928,21 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             }
 
+            Section("回复语气") {
+                ForEach(CommunicationTone.allCases) { tone in
+                    let isSelected = (effectiveToneForMenu == tone)
+                    Button {
+                        selectSessionTone(tone)
+                    } label: {
+                        Label(
+                            "\(tone.title) · \(tone.subtitle)",
+                            systemImage: isSelected ? "checkmark.circle.fill" : tone.symbol
+                        )
+                    }
+                    .disabled(isSending)
+                }
+            }
+
             Section("附带端侧上下文") {
                 if contextBridge.hasAnyAuthorization {
                     Button {
@@ -4261,7 +5068,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private var composer: some View {
         Group {
-            if isVoiceActive {
+            if isChatVoiceActive && !isHoldToTalkActive {
                 voiceListeningComposer
                     .transition(
                         reduceMotion
@@ -4281,65 +5088,121 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             palette: palette
         )
         .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke((typing || isVoiceActive) ? palette.focusBorder : Color.clear, lineWidth: 1.0)
-                .allowsHitTesting(false)
+            VoiceWarmGlowRing(
+                active: isChatVoiceActive,
+                isCancelling: holdToTalkCancelTriggered && voiceCaptureTarget == .chat,
+                isFocused: typing,
+                cornerRadius: 24,
+                palette: palette
+            )
         }
-        .shadow(color: (typing || isVoiceActive) ? palette.focusGlow : .clear, radius: 12, x: 0, y: 2)
+        .shadow(color: (typing || isChatVoiceActive) ? palette.focusGlow : .clear, radius: 12, x: 0, y: 2)
         .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: typing)
-        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: isVoiceActive)
+        .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: isChatVoiceActive)
         .animation(UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion), value: draft)
         .animation(UltronMotion.resolve(UltronMotion.pop, reduceMotion: reduceMotion), value: composerActionState)
     }
 
     private var standardComposer: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            composerQuickMenu
+        let holdingChatMic = isHoldToTalkActive && voiceCaptureTarget == .chat
 
-            TextField(
-                isSending ? "继续输入，将自动排队发送…" : composerPlaceholder,
-                text: $draft,
-                axis: .vertical
-            )
-            .font(.body)
-            .foregroundStyle(palette.ink)
-            .lineLimit(1...6)
-            .textFieldStyle(.plain)
-            .focused($typing)
-            .padding(.leading, 2)
-            .padding(.vertical, 7.5)
-            #if os(macOS)
-            .onSubmit { handlePrimaryComposerAction() }
-            #endif
+        return HStack(alignment: .bottom, spacing: 6) {
+            if holdingChatMic {
+                HStack(spacing: 8) {
+                    VoiceWaveformBarsView(
+                        level: voiceEngine.audioLevel,
+                        active: voiceEngine.isListening,
+                        palette: palette
+                    )
 
-            Button(action: handlePrimaryComposerAction) {
-                ZStack {
-                    if composerActionState == .sending {
-                        PulseDot(color: .white, size: 6, active: true)
-                            .transition(.scale(scale: 0.55).combined(with: .opacity))
+                    if !trimmed.isEmpty {
+                        Text(verbatim: draft)
+                            .font(.subheadline)
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
-                        Image(systemName: primaryComposerSymbolName)
-                            .font(.system(size: composerActionState == .needsSync ? 13.5 : 14.5, weight: .semibold))
-                            .foregroundStyle(primaryComposerIconColor)
-                            .contentTransition(.symbolEffect(.replace.downUp))
-                            .transition(.scale(scale: 0.6).combined(with: .opacity))
+                        ShimmerText("正在端侧聆听，直接开口说…", font: .subheadline)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
+
+                    Text(voiceEngine.formattedElapsed)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(palette.secondaryInk)
+                        .contentTransition(.numericText(value: Double(voiceEngine.elapsedSeconds)))
                 }
-                .frame(width: 34, height: 34)
-                .background(sendButtonBackground, in: Circle())
-                .scaleEffect(sendPopScale)
+                .padding(.leading, 8)
+                .padding(.vertical, 6)
+            } else {
+                composerQuickMenu
+
+                TextField(
+                    isSending ? "继续输入，将自动排队发送…" : composerPlaceholder,
+                    text: $draft,
+                    axis: .vertical
+                )
+                .font(.body)
+                .foregroundStyle(palette.ink)
+                .lineLimit(1...6)
+                .textFieldStyle(.plain)
+                .focused($typing)
+                .padding(.leading, 2)
+                .padding(.vertical, 7.5)
+                #if os(macOS)
+                .onSubmit { handlePrimaryComposerAction() }
+                #endif
             }
-            .buttonStyle(PressScaleStyle(scale: 0.90))
-            .disabled(composerActionState == .empty || composerActionState == .sending)
-            .accessibilityLabel(primaryComposerAccessibilityLabel)
-            .onChange(of: composerActionState) { oldState, newState in
-                if (oldState == .empty || oldState == .voice || oldState == .sending)
-                    && (newState == .ready || newState == .queueReady || newState == .needsSync) {
-                    Haptics.soft()
-                    if !reduceMotion {
-                        sendPopScale = 0.86
-                        withAnimation(UltronMotion.pop) {
-                            sendPopScale = 1.0
+
+            if composerActionState == .voice || holdingChatMic {
+                let micFill: Color = holdingChatMic
+                    ? (holdToTalkCancelTriggered ? palette.surfaceSoft : Color.vermilion)
+                    : sendButtonBackground
+                let micFg: Color = holdingChatMic
+                    ? (holdToTalkCancelTriggered ? Color.vermilion : Color.white)
+                    : primaryComposerIconColor
+
+                Image(systemName: (holdingChatMic && holdToTalkCancelTriggered) ? "mic.slash.fill" : "mic.fill")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(micFg)
+                    .contentTransition(.symbolEffect(.replace.downUp))
+                    .frame(width: 34, height: 34)
+                    .background(micFill, in: Circle())
+                    .scaleEffect(holdingChatMic && !reduceMotion ? 1.08 : sendPopScale)
+                    .contentShape(Circle())
+                    .gesture(holdOrTapVoiceGesture(target: .chat))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("端侧语音速记（轻点或按住说话）")
+            } else {
+                Button(action: handlePrimaryComposerAction) {
+                    ZStack {
+                        if composerActionState == .sending {
+                            PulseDot(color: .white, size: 6, active: true)
+                                .transition(.scale(scale: 0.55).combined(with: .opacity))
+                        } else {
+                            Image(systemName: primaryComposerSymbolName)
+                                .font(.system(size: composerActionState == .needsSync ? 13.5 : 14.5, weight: .semibold))
+                                .foregroundStyle(primaryComposerIconColor)
+                                .contentTransition(.symbolEffect(.replace.downUp))
+                                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                        }
+                    }
+                    .frame(width: 34, height: 34)
+                    .background(sendButtonBackground, in: Circle())
+                    .scaleEffect(sendPopScale)
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.90))
+                .disabled(composerActionState == .empty || composerActionState == .sending)
+                .accessibilityLabel(primaryComposerAccessibilityLabel)
+                .onChange(of: composerActionState) { oldState, newState in
+                    if (oldState == .empty || oldState == .voice || oldState == .sending)
+                        && (newState == .ready || newState == .queueReady || newState == .needsSync) {
+                        Haptics.soft()
+                        if !reduceMotion {
+                            sendPopScale = 0.86
+                            withAnimation(UltronMotion.pop) {
+                                sendPopScale = 1.0
+                            }
                         }
                     }
                 }
@@ -4819,6 +5682,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 snapshot: nil
             )
             memoryStore.seedPreview([])
+            taskStore.seedPreview([])
             lifeRhythm.seedPreview(schedule: SleepSchedule(), signals: [], focusName: nil)
             voiceEngine.seedPreview(listening: false, transcript: "", audioLevel: 0, elapsedSeconds: 0)
             selectedTab = .chat
@@ -4827,13 +5691,24 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             dockDeltaAccumulator = 0
             attachLocalSchedule = false
             attachPersonalMemory = false
+            sessionToneOverride = nil
+            taskDraft = ""
+            taskDispatchToUltron = false
+            previewExpandPulseDetail = false
+            previewMemoryDisplayMode = .chronicle
             capabilitiesSheet = nil
             capabilitiesShortcutsInitialExpanded = false
             contextPreviewTarget = nil
             isEveningUnloadMode = false
             voiceDraftPrefix = ""
+            taskVoiceDraftPrefix = ""
+            voiceCaptureTarget = .chat
+            isHoldToTalkActive = false
+            holdToTalkCancelTriggered = false
+            holdDidEngage = false
             draftUsedVoiceCapture = false
             pendingMemoryCandidate = nil
+            pendingMemoryCandidateSourceSnippet = nil
             activeApprovalNotice = nil
             activeReplyQuote = nil
             queuedPrompts = []
@@ -5199,6 +6074,83 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 lines = []
                 settingsInitialDestination = .accountAndNetwork
                 settings = true
+            case .v15DuetChat:
+                selectedTab = .chat
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV15History
+                channels.seedPreview(PreviewScene.sampleV15Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV15Tasks)
+                previewSessionID = PreviewScene.primarySessionID
+                lines = PreviewScene.sampleV15ChatLines
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                sessionToneOverride = .concise
+                syncState = .idle
+            case .v15DuetTasks:
+                selectedTab = .today
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV15History
+                channels.seedPreview(PreviewScene.sampleV15Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview(PreviewScene.sampleV15Tasks)
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    health: .authorized,
+                    notification: .authorized,
+                    contacts: .authorized,
+                    location: .authorized,
+                    snapshot: PreviewScene.sampleV15TodayPulseSnapshot
+                )
+                lifeRhythm.seedPreview(
+                    schedule: PreviewScene.sampleSleepSchedule,
+                    signals: PreviewScene.samplePanoramicLifeSignals,
+                    focusName: "深度工作"
+                )
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+            case .v15DotChronicle:
+                selectedTab = .memory
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV15History
+                channels.seedPreview(PreviewScene.sampleV15Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview([])
+                lifeRhythm.seedPreview(
+                    schedule: PreviewScene.sampleSleepSchedule,
+                    signals: PreviewScene.samplePanoramicLifeSignals,
+                    focusName: "深度工作"
+                )
+                previewMemoryDisplayMode = .chronicle
+                lines = []
+                currentTitle = nil
+                syncState = .idle
+            case .v15CalmEmpty:
+                selectedTab = .today
+                dockCollapsedByScroll = false
+                history = PreviewScene.sampleV15History
+                channels.seedPreview(PreviewScene.sampleV15Channels, unreadIDs: [])
+                memoryStore.seedPreview(PreviewScene.sampleV15ChronicleEntries, defaultTone: .warm)
+                taskStore.seedPreview([])
+                contextBridge.seedPreview(
+                    calendar: .authorized,
+                    reminders: .authorized,
+                    health: .authorized,
+                    notification: .authorized,
+                    contacts: .notDetermined,
+                    location: .authorized,
+                    snapshot: PreviewScene.sampleV15CalmEmptySnapshot
+                )
+                lifeRhythm.seedPreview(
+                    schedule: PreviewScene.sampleSleepSchedule,
+                    signals: [],
+                    focusName: nil
+                )
+                lines = []
+                currentTitle = nil
+                syncState = .idle
             }
         }
     }
@@ -5464,6 +6416,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func sendInPrimaryOrActiveChannel(prompt: String, titleHint: String, fromVoice: Bool = false) {
+        sendInChannel(targetID: gateway.selected ?? channels.primaryProfile()?.id, prompt: prompt, titleHint: titleHint, fromVoice: fromVoice)
+    }
+
+    private func sendInChannel(
+        targetID explicitTargetID: String?,
+        prompt: String,
+        titleHint: String,
+        fromVoice: Bool = false
+    ) {
         if historyLoading && historyIsSilent {
             cancelSilentHistoryPrewarm()
         }
@@ -5483,13 +6444,22 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
         #if DEBUG
         if isPreviewMode {
-            if previewSessionID == nil {
-                previewSessionID = PreviewScene.primarySessionID
-                if lines.isEmpty {
-                    lines = PreviewScene.sampleLongLines
+            let resolvedPreviewID = explicitTargetID ?? previewSessionID ?? PreviewScene.primarySessionID
+            if previewSessionID != resolvedPreviewID {
+                previewSessionID = resolvedPreviewID
+                if let profile = channels.profile(for: resolvedPreviewID), !profile.trimmedName.isEmpty {
+                    currentTitle = profile.trimmedName
+                } else if let match = history.first(where: { $0.id == resolvedPreviewID }) {
+                    currentTitle = channels.displayName(for: match)
+                } else {
+                    currentTitle = "全部"
                 }
-                currentTitle = channels.profile(for: PreviewScene.primarySessionID)?.trimmedName ?? "全部"
                 currentSessionDate = Date()
+                if lines.isEmpty {
+                    lines = (resolvedPreviewID == PreviewScene.projectChannelSessionID)
+                        ? PreviewScene.sampleChannelChatLines
+                        : PreviewScene.sampleLongLines
+                }
             }
             send(overrideText: prompt, attachContextChips: false, titleHint: titleHint, fromVoice: fromVoice)
             return
@@ -5501,8 +6471,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             return
         }
 
-        // Route into current active channel or Primary Channel (avoiding scattered one-off sessions)
-        let targetID: String? = gateway.selected ?? channels.primaryProfile()?.id
+        // Route into specified channel, current active channel, or Primary Channel (avoiding scattered one-off sessions)
+        let targetID: String? = explicitTargetID ?? gateway.selected ?? channels.primaryProfile()?.id
         guard let targetID, !targetID.isEmpty else {
             send(overrideText: prompt, attachContextChips: false, titleHint: titleHint, fromVoice: fromVoice)
             return
@@ -5535,6 +6505,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 currentSessionDate = history.first(where: { $0.id == targetID })?.date ?? Date()
                 activeApprovalNotice = nil
                 pendingMemoryCandidate = nil
+                pendingMemoryCandidateSourceSnippet = nil
+                sessionToneOverride = nil
                 activeReplyQuote = nil
                 queuedPrompts.removeAll()
                 queueDrainTask?.cancel()
@@ -5601,23 +6573,350 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }
     }
 
-    // MARK: - On-Device Voice Capture, AppIntents Bridge & Late-Night Rhythm Anchor
+    // MARK: - v1.5.0 Task Entry, Dispatch, Session Jump, Follow-Up, Tone & Memory Reflection
 
-    private func startVoiceCapture(eveningUnload: Bool) {
+    private func submitQuickTask() {
+        let raw = trimmedTaskDraft
+        guard !raw.isEmpty else { return }
+        let shouldDispatch = taskDispatchToUltron
+        let linkedChannelID = activeSessionID
+        let linkedChannelName = activeChannelDisplayName
+
+        guard let created = taskStore.addTask(
+            title: raw,
+            channelID: linkedChannelID,
+            channelName: linkedChannelName
+        ) else { return }
+
+        Haptics.success()
+        taskDraft = ""
+        typingTask = false
+        if shouldDispatch {
+            UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                taskDispatchToUltron = false
+            }
+            dispatchTaskToUltron(created)
+        }
+        showToast(
+            "已加入重要任务",
+            icon: "checkmark.circle.fill",
+            iconColor: .jade,
+            duration: 4.0,
+            actionTitle: "撤销"
+        ) {
+            taskStore.remove(created.id)
+            showToast("已撤销刚才的任务")
+        }
+    }
+
+    private func dispatchTaskToUltron(_ task: UltronTask) {
+        let title = task.trimmedTitle
+        guard !title.isEmpty else { return }
+        var segments: [String] = ["帮我一起推进这项任务：「\(title)」"]
+        if let due = task.dueLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !due.isEmpty {
+            segments.append("时间要求：\(due)")
+        }
+        if let note = task.trimmedNote {
+            segments.append("补充背景：\(note)")
+        }
+        let prompt = segments.joined(separator: "，") + "。请直接给我清晰可执行的下一步建议。"
+        let preferredChannelID: String? = {
+            if let cid = task.channelID, !cid.isEmpty {
+                return cid
+            }
+            return channels.primaryProfile()?.id ?? activeSessionID
+        }()
+        sendInChannel(targetID: preferredChannelID, prompt: prompt, titleHint: String(title.prefix(24)))
+    }
+
+    private func jumpToSessionFromTasks(_ sessionID: String) {
+        let cleaned = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        Haptics.tap()
+        if let matched = history.first(where: { $0.id == cleaned }) {
+            selectConversation(matched)
+            return
+        }
+        let fallbackTitle = channels.profile(for: cleaned)?.trimmedName
+        let stub = Conversation(
+            id: cleaned,
+            title: fallbackTitle,
+            opening: nil,
+            answer: nil,
+            date: channels.profile(for: cleaned)?.updatedAt,
+            count: 0
+        )
+        selectConversation(stub)
+    }
+
+    private func askAboutMemoryFromHub(_ entry: MemoryEntry) {
+        let text = entry.trimmedText
+        guard !text.isEmpty else { return }
+        let prompt = "关于我之前记下的这条\(entry.category.rawValue)：「\(text)」，结合最近的沟通情况，你觉得这条偏好现在还合适吗，或者有什么可以微调的地方？"
+        let primaryID = channels.primaryProfile()?.id ?? activeSessionID
+        sendInChannel(targetID: primaryID, prompt: prompt, titleHint: "记忆回顾")
+    }
+
+    private func selectSessionTone(_ tone: CommunicationTone) {
+        Haptics.soft()
+        let baseline = activeChannelProfile?.defaultTone ?? pendingChannel?.defaultTone ?? memoryStore.defaultTone
+        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+            if tone == baseline {
+                sessionToneOverride = nil
+            } else {
+                sessionToneOverride = tone
+            }
+        }
+    }
+
+    private func handleFollowUpChip(_ chip: FollowUpChip, sourceLine: Line?) {
+        switch chip.action {
+        case .sendPrompt(let prompt):
+            Haptics.tap()
+            send(overrideText: prompt, attachContextChips: false)
+
+        case .createTask(let title, let note):
+            let preview = sourceLine.map { Self.compactLinePreview($0.text) }
+            guard let created = taskStore.addTask(
+                title: title,
+                note: note,
+                status: .active,
+                channelID: activeSessionID,
+                channelName: activeChannelDisplayName,
+                sourceLinePreview: preview
+            ) else { return }
+            Haptics.success()
+            showToast(
+                "已加入重要任务",
+                icon: "checkmark.circle.fill",
+                iconColor: .jade,
+                duration: 4.0,
+                actionTitle: "撤销"
+            ) {
+                taskStore.remove(created.id)
+                showToast("已撤销刚才的任务")
+            }
+
+        case .prefillInput(let prefix):
+            Haptics.soft()
+            draft = prefix
+            typing = true
+        }
+    }
+
+    private func condenseAssistantReply(_ line: Line, isLatest: Bool) {
+        guard !isSending && !probing && !syncState.isForegroundSyncing else { return }
+        Haptics.tap()
+        if isLatest {
+            send(
+                overrideText: "请把你刚才的回复精简重述成 3 条以内核心要点，结论先行、去掉冗余。",
+                attachContextChips: false
+            )
+        } else {
+            let preview = Self.compactLinePreview(line.text, limit: 110)
+            let prompt = "[引用消息]\n> \(preview)\n\n请把上面这条回复精简重述成 3 条以内核心要点，结论先行。"
+            send(overrideText: prompt, attachContextChips: false)
+        }
+    }
+
+    private func createTaskFromAssistantReply(_ line: Line, status: UltronTaskStatus) {
+        let draftTask = Self.extractTaskFromReply(line.text, channelName: activeChannelDisplayName)
+        let preview = Self.compactLinePreview(line.text)
+        guard let created = taskStore.addTask(
+            title: draftTask.title,
+            note: draftTask.note,
+            status: status,
+            channelID: activeSessionID,
+            channelName: activeChannelDisplayName,
+            sourceLinePreview: preview
+        ) else { return }
+
+        Haptics.success()
+        let toastText = status == .awaitingReview ? "已标记为待审阅" : "已转为重要任务"
+        let toastIcon = status == .awaitingReview ? "clock.badge.questionmark" : "checkmark.circle.fill"
+        let toastColor: Color = status == .awaitingReview ? .amberWarm : .jade
+        showToast(
+            toastText,
+            icon: toastIcon,
+            iconColor: toastColor,
+            duration: 4.0,
+            actionTitle: "撤销"
+        ) {
+            taskStore.remove(created.id)
+            showToast("已撤销")
+        }
+    }
+
+    private static func compactLinePreview(_ text: String, limit: Int = 140) -> String {
+        let collapsed = text
+            .replacingOccurrences(of: "```", with: "")
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "#", with: "")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        if collapsed.count <= limit {
+            return collapsed
+        }
+        return String(collapsed.prefix(limit - 1)) + "…"
+    }
+
+    private static func extractTaskFromReply(_ text: String, channelName: String?) -> (title: String, note: String?) {
+        let rawLines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("```") && $0 != "---" }
+
+        func clean(_ line: String) -> String {
+            var s = line
+            while s.hasPrefix("#") {
+                s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+            for prefix in ["- ", "* ", "• ", "· ", "> "] where s.hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+            if let first = s.first, first.isNumber {
+                let rest = s.drop(while: { $0.isNumber })
+                if rest.hasPrefix(".") || rest.hasPrefix("、") || rest.hasPrefix(")") || rest.hasPrefix("）") {
+                    s = String(rest.dropFirst()).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            return s
+                .replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "__", with: "")
+                .replacingOccurrences(of: "`", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let firstAction = rawLines.first { line in
+            line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("• ")
+                || (line.first?.isNumber == true && (line.contains(".") || line.contains("、")))
+        } ?? rawLines.first ?? ""
+
+        let cleaned = clean(firstAction)
+        let title: String
+        if cleaned.count >= 4 {
+            let cutSet = CharacterSet(charactersIn: "。！？；")
+            let clause: String
+            if let idx = cleaned.rangeOfCharacter(from: cutSet),
+               cleaned.distance(from: cleaned.startIndex, to: idx.lowerBound) >= 6 {
+                clause = String(cleaned[..<idx.lowerBound])
+            } else {
+                clause = cleaned
+            }
+            title = clause.count <= 36 ? clause : String(clause.prefix(35)) + "…"
+        } else if let channelName, !channelName.isEmpty {
+            title = "跟进「\(channelName)」回复"
+        } else {
+            title = "跟进 Ultron 回复要点"
+        }
+
+        let summary = compactLinePreview(text, limit: 150)
+        return (title, summary.isEmpty ? nil : summary)
+    }
+
+    // MARK: - On-Device Voice Capture (Tap-to-Toggle + Hold-to-Talk), AppIntents Bridge & Late-Night Rhythm Anchor
+
+    private func holdOrTapVoiceGesture(target: VoiceCaptureTarget) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if holdPressTask == nil && !holdDidEngage {
+                    holdPressTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(230))
+                        guard !Task.isCancelled else { return }
+                        holdDidEngage = true
+                        UltronMotion.perform(UltronMotion.composer, reduceMotion: reduceMotion) {
+                            isHoldToTalkActive = true
+                            holdToTalkCancelTriggered = false
+                        }
+                        if !isVoiceActive {
+                            startVoiceCapture(eveningUnload: false, target: target)
+                        }
+                    }
+                }
+
+                if holdDidEngage {
+                    let upwardDistance = max(0, -value.translation.height)
+                    let shouldCancel = upwardDistance > 48
+                    if shouldCancel != holdToTalkCancelTriggered {
+                        if shouldCancel {
+                            Haptics.warning()
+                        } else {
+                            Haptics.selection()
+                        }
+                        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                            holdToTalkCancelTriggered = shouldCancel
+                        }
+                    }
+                }
+            }
+            .onEnded { _ in
+                holdPressTask?.cancel()
+                holdPressTask = nil
+
+                if holdDidEngage {
+                    let shouldCancel = holdToTalkCancelTriggered
+                    holdDidEngage = false
+                    UltronMotion.perform(UltronMotion.composer, reduceMotion: reduceMotion) {
+                        isHoldToTalkActive = false
+                        holdToTalkCancelTriggered = false
+                    }
+                    if shouldCancel {
+                        cancelVoiceCapture()
+                        showToast("已取消语音录入", icon: "mic.slash", iconColor: palette.secondaryInk, duration: 1.4)
+                    } else {
+                        finishVoiceCapture()
+                    }
+                } else {
+                    if isVoiceActive {
+                        finishVoiceCapture()
+                    } else {
+                        startVoiceCapture(eveningUnload: false, target: target)
+                    }
+                }
+            }
+    }
+
+    private func cancelPendingHoldToTalk() {
+        holdPressTask?.cancel()
+        holdPressTask = nil
+        holdDidEngage = false
+        if isHoldToTalkActive || holdToTalkCancelTriggered {
+            isHoldToTalkActive = false
+            holdToTalkCancelTriggered = false
+        }
+    }
+
+    private func startVoiceCapture(eveningUnload: Bool, target: VoiceCaptureTarget = .chat) {
         guard !isVoiceActive else { return }
         Haptics.tap()
+        voiceCaptureTarget = target
         typing = false
-        voiceDraftPrefix = trimmed
-        UltronMotion.perform(UltronMotion.composer, reduceMotion: reduceMotion) {
-            isEveningUnloadMode = eveningUnload
-            pendingMemoryCandidate = nil
+        typingTask = false
+        if target == .task {
+            taskVoiceDraftPrefix = trimmedTaskDraft
+            UltronMotion.perform(UltronMotion.composer, reduceMotion: reduceMotion) {
+                isEveningUnloadMode = false
+            }
+        } else {
+            voiceDraftPrefix = trimmed
+            UltronMotion.perform(UltronMotion.composer, reduceMotion: reduceMotion) {
+                isEveningUnloadMode = eveningUnload
+                pendingMemoryCandidate = nil
+                pendingMemoryCandidateSourceSnippet = nil
+            }
         }
 
         #if DEBUG
         if isPreviewMode {
-            let demoText = eveningUnload
-                ? "今天把核心方案收口了，明天上午只需要确认测试反馈并把发布说明整理出来"
-                : PreviewScene.sampleVoiceTranscript
+            let demoText: String
+            if target == .task {
+                demoText = "明早九点前把设计评审材料发给大家"
+            } else {
+                demoText = eveningUnload
+                    ? "今天把核心方案收口了，明天上午只需要确认测试反馈并把发布说明整理出来"
+                    : PreviewScene.sampleVoiceTranscript
+            }
             voiceEngine.seedPreview(listening: true, transcript: demoText, audioLevel: 0.60, elapsedSeconds: 1)
             syncLiveVoiceTranscript(demoText)
             return
@@ -5632,11 +6931,20 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func syncLiveVoiceTranscript(_ spoken: String) {
         let cleaned = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
-        draftUsedVoiceCapture = true
-        if voiceDraftPrefix.isEmpty {
-            draft = cleaned
-        } else {
-            draft = "\(voiceDraftPrefix)\n\(cleaned)"
+        switch voiceCaptureTarget {
+        case .chat:
+            draftUsedVoiceCapture = true
+            if voiceDraftPrefix.isEmpty {
+                draft = cleaned
+            } else {
+                draft = "\(voiceDraftPrefix)\n\(cleaned)"
+            }
+        case .task:
+            if taskVoiceDraftPrefix.isEmpty {
+                taskDraft = cleaned
+            } else {
+                taskDraft = "\(taskVoiceDraftPrefix) \(cleaned)"
+            }
         }
     }
 
@@ -5646,23 +6954,36 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if !finalSpoken.isEmpty {
             syncLiveVoiceTranscript(finalSpoken)
         }
-        voiceDraftPrefix = ""
-        if trimmed.isEmpty {
-            draftUsedVoiceCapture = false
-            UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
-                isEveningUnloadMode = false
+        cancelPendingHoldToTalk()
+        switch voiceCaptureTarget {
+        case .chat:
+            voiceDraftPrefix = ""
+            if trimmed.isEmpty {
+                draftUsedVoiceCapture = false
+                UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                    isEveningUnloadMode = false
+                }
             }
+        case .task:
+            taskVoiceDraftPrefix = ""
         }
     }
 
     private func cancelVoiceCapture() {
         Haptics.soft()
         voiceEngine.cancel()
-        draft = voiceDraftPrefix
-        voiceDraftPrefix = ""
-        draftUsedVoiceCapture = false
-        UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
-            isEveningUnloadMode = false
+        cancelPendingHoldToTalk()
+        switch voiceCaptureTarget {
+        case .chat:
+            draft = voiceDraftPrefix
+            voiceDraftPrefix = ""
+            draftUsedVoiceCapture = false
+            UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
+                isEveningUnloadMode = false
+            }
+        case .task:
+            taskDraft = taskVoiceDraftPrefix
+            taskVoiceDraftPrefix = ""
         }
     }
 
@@ -5744,14 +7065,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 initialIcon: channelEditorInitialExpanded ? "airplane" : "sparkles",
                 initialTint: channelEditorInitialExpanded ? .slate : .vermilion,
                 initialPickerExpanded: channelEditorInitialExpanded,
-                onSave: { name, icon, tint, note, isPrimary in
+                onSaveResult: { result in
                     enterPendingChannel(
                         PendingChannel(
-                            name: name,
-                            icon: icon,
-                            tint: tint,
-                            note: note,
-                            isPrimary: isPrimary
+                            name: result.name,
+                            icon: result.icon,
+                            tint: result.tint,
+                            note: result.note,
+                            isPrimary: result.isPrimary,
+                            defaultTone: result.defaultTone,
+                            channelRules: result.channelRules
                         )
                     )
                 }
@@ -5766,17 +7089,21 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 initialTint: pending.tint,
                 initialNote: pending.note,
                 initialIsPrimary: pending.isPrimary,
+                initialDefaultTone: pending.defaultTone,
+                initialChannelRules: pending.channelRules,
                 initialPickerExpanded: channelEditorInitialExpanded,
                 initialFocusInstructions: channelEditorInitialFocusInstructions,
-                onSave: { name, icon, tint, note, isPrimary in
+                onSaveResult: { result in
                     let previousKey = currentDraftKey
                     saveCurrentDraft(for: previousKey)
                     let updated = PendingChannel(
-                        name: name,
-                        icon: icon,
-                        tint: tint,
-                        note: note,
-                        isPrimary: isPrimary
+                        name: result.name,
+                        icon: result.icon,
+                        tint: result.tint,
+                        note: result.note,
+                        isPrimary: result.isPrimary,
+                        defaultTone: result.defaultTone,
+                        channelRules: result.channelRules
                     )
                     pendingChannel = updated
                     currentTitle = updated.name
@@ -5802,21 +7129,23 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     profile: existing,
                     initialPickerExpanded: channelEditorInitialExpanded,
                     initialFocusInstructions: channelEditorInitialFocusInstructions,
-                    onSave: { name, icon, tint, note, isPrimary in
+                    onSaveResult: { result in
                         let updated = ChannelProfile(
                             id: conversation.id,
-                            name: name,
-                            icon: icon,
-                            tint: tint,
-                            note: note,
-                            isPrimary: isPrimary,
-                            updatedAt: Date()
+                            name: result.name,
+                            icon: result.icon,
+                            tint: result.tint,
+                            note: result.note,
+                            isPrimary: result.isPrimary,
+                            updatedAt: Date(),
+                            defaultTone: result.defaultTone,
+                            channelRules: result.channelRules
                         )
                         channels.upsert(updated)
                         if activeSessionID == conversation.id {
                             currentTitle = updated.trimmedName
                         }
-                        showToast(isPrimary && !existing.isPrimary ? "已设为主频道" : "已更新频道")
+                        showToast(result.isPrimary && !existing.isPrimary ? "已设为主频道" : "已更新频道")
                     },
                     onRemove: {
                         channels.remove(id: conversation.id)
@@ -5837,21 +7166,23 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     initialIsPrimary: false,
                     initialPickerExpanded: channelEditorInitialExpanded,
                     initialFocusInstructions: channelEditorInitialFocusInstructions,
-                    onSave: { name, icon, tint, note, isPrimary in
+                    onSaveResult: { result in
                         let created = ChannelProfile(
                             id: conversation.id,
-                            name: name,
-                            icon: icon,
-                            tint: tint,
-                            note: note,
-                            isPrimary: isPrimary,
-                            updatedAt: Date()
+                            name: result.name,
+                            icon: result.icon,
+                            tint: result.tint,
+                            note: result.note,
+                            isPrimary: result.isPrimary,
+                            updatedAt: Date(),
+                            defaultTone: result.defaultTone,
+                            channelRules: result.channelRules
                         )
                         channels.upsert(created)
                         if activeSessionID == conversation.id {
                             currentTitle = created.trimmedName
                         }
-                        showToast(isPrimary ? "已设为主频道" : "已归类为频道")
+                        showToast(result.isPrimary ? "已设为主频道" : "已归类为频道")
                     },
                     onRemove: nil
                 )
@@ -5961,6 +7292,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         silentRetrySessionID = nil
         newReplyDividerBeforeLineID = nil
         pendingNewReplyDividerForSessionID = nil
+        sessionToneOverride = nil
+        pendingMemoryCandidate = nil
+        pendingMemoryCandidateSourceSnippet = nil
+        cancelPendingHoldToTalk()
 
         #if DEBUG
         if isPreviewMode {
@@ -6041,7 +7376,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             tint: staged.tint,
             note: staged.note,
             isPrimary: staged.isPrimary,
-            updatedAt: Date()
+            updatedAt: Date(),
+            defaultTone: staged.defaultTone,
+            channelRules: staged.channelRules
         )
         channels.upsert(profile)
         pendingChannel = nil
@@ -6090,6 +7427,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         activeReplyQuote = nil
         lastFailedNewChatDraft = nil
         draftUsedVoiceCapture = false
+        sessionToneOverride = nil
+        pendingMemoryCandidateSourceSnippet = nil
+        cancelPendingHoldToTalk()
 
         #if DEBUG
         if isPreviewMode {
@@ -6187,6 +7527,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         newReplyDividerBeforeLineID = nil
         pendingNewReplyDividerForSessionID = nil
         draftUsedVoiceCapture = false
+        sessionToneOverride = nil
+        pendingMemoryCandidate = nil
+        pendingMemoryCandidateSourceSnippet = nil
+        cancelPendingHoldToTalk()
         if isVoiceActive {
             cancelVoiceCapture()
         }
@@ -6435,6 +7779,25 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             }
         }
+
+        // Auto-inject effective communication tone & channel-scoped rules (silently folded by StructuredUserMessage.parse).
+        let toneOverrideForSend = sessionToneOverride ?? activeChannelProfile?.defaultTone ?? stagedChannel?.defaultTone
+        if !leadUserText.contains("[沟通风格]"),
+           let toneSnippet = memoryStore.effectiveToneSnippet(override: toneOverrideForSend),
+           !toneSnippet.isEmpty {
+            composedSections.append(toneSnippet)
+        }
+        if !leadUserText.contains("[频道专属规则]") {
+            let channelRulesSnippet: String? = activeChannelProfile?.resolvedRulesSnippet()
+                ?? stagedChannel.flatMap { pending in
+                    let cleaned = ChannelProfile.sanitizeRules(pending.channelRules)
+                    guard !cleaned.isEmpty else { return nil }
+                    return "[频道专属规则]\n" + cleaned.map { "- \($0)" }.joined(separator: "\n")
+                }
+            if let channelRulesSnippet, !channelRulesSnippet.isEmpty {
+                composedSections.append(channelRulesSnippet)
+            }
+        }
         let s = composedSections.joined(separator: "\n\n")
 
         let draftKeyToClear = currentDraftKey
@@ -6458,6 +7821,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         activeApprovalNotice = nil
         UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
             pendingMemoryCandidate = detectedMemoryCandidate
+            pendingMemoryCandidateSourceSnippet = detectedMemoryCandidate != nil ? Self.compactLinePreview(raw, limit: 140) : nil
         }
         syncState = .idle
         silentRetryPending = false
@@ -6497,7 +7861,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     tint: staged.tint,
                     note: staged.note,
                     isPrimary: staged.isPrimary,
-                    updatedAt: Date()
+                    updatedAt: Date(),
+                    defaultTone: staged.defaultTone,
+                    channelRules: staged.channelRules
                 )
                 channels.upsert(profile)
                 previewSessionID = previewID
@@ -6555,11 +7921,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         Task {
             defer { finishSendOrSync() }
             await waitForCancelledHistoryCleanup()
+            var didTriggerFirstDeltaHaptic = false
             do {
                 try await gateway.turn(
                     s,
                     update: { text in
                         bindPendingChannelIfNeeded(stagedChannel, firstPrompt: s, replyPreview: text)
+                        if !didTriggerFirstDeltaHaptic && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            didTriggerFirstDeltaHaptic = true
+                            Haptics.selection()
+                        }
                         if lines.count == replyIndex {
                             let replyLine = Line(mine: false, text: text)
                             lineTimestamps[replyLine.id] = Date()
@@ -6593,6 +7964,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         }
                     },
                     onApproval: { notice in
+                        let sessionID = gateway.selected ?? activeSessionID
+                        let channelLabel = activeChannelDisplayName
+                        taskStore.addTask(
+                            title: notice.title,
+                            note: notice.detail ?? (notice.kind == .clarify ? "等待补充说明后继续处理" : "等待在 Hermes 桌面端确认批准"),
+                            status: .awaitingReview,
+                            channelID: sessionID,
+                            channelName: channelLabel,
+                            sourceLinePreview: notice.detail
+                        )
                         UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
                             activeApprovalNotice = notice
                         }
@@ -7174,8 +8555,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 capabilitiesShortcutsInitialExpanded = false
                 contextPreviewTarget = nil
                 pendingMemoryCandidate = nil
+                pendingMemoryCandidateSourceSnippet = nil
+                sessionToneOverride = nil
                 isEveningUnloadMode = false
                 draftUsedVoiceCapture = false
+                cancelPendingHoldToTalk()
                 if isVoiceActive { voiceEngine.cancel() }
                 resetScrollIndicators()
                 Haptics.success()
@@ -7248,8 +8632,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             capabilitiesShortcutsInitialExpanded = false
             contextPreviewTarget = nil
             pendingMemoryCandidate = nil
+            pendingMemoryCandidateSourceSnippet = nil
+            sessionToneOverride = nil
+            taskDraft = ""
+            taskDispatchToUltron = false
             isEveningUnloadMode = false
             draftUsedVoiceCapture = false
+            cancelPendingHoldToTalk()
             if isVoiceActive { voiceEngine.cancel() }
             selectedTab = .chat
             dockCollapsedByScroll = false
@@ -8136,6 +9525,486 @@ private struct UltronSheetCornerModifier: ViewModifier {
         #else
         content
         #endif
+    }
+}
+
+// MARK: - Compact Wrapping Flow Layout for Follow-Up & Starter Chips
+
+private struct FlowChipLayout: Layout {
+    var horizontalSpacing: CGFloat = 8
+    var verticalSpacing: CGFloat = 8
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(
+                ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
+            )
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentY += rowHeight + verticalSpacing
+                currentX = 0
+                rowHeight = 0
+            }
+            totalWidth = max(totalWidth, currentX + size.width)
+            rowHeight = max(rowHeight, size.height)
+            currentX += size.width + horizontalSpacing
+        }
+
+        let totalHeight = rowHeight > 0 ? (currentY + rowHeight) : 0
+        let finalWidth = maxWidth.isFinite ? min(maxWidth, totalWidth) : totalWidth
+        return CGSize(width: finalWidth, height: totalHeight)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        let maxWidth = bounds.width
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX + 0.5 {
+                currentY += rowHeight + verticalSpacing
+                currentX = bounds.minX
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                proposal: ProposedViewSize(width: min(size.width, maxWidth), height: size.height)
+            )
+            rowHeight = max(rowHeight, size.height)
+            currentX += size.width + horizontalSpacing
+        }
+    }
+}
+
+// MARK: - Subtle Warm Breathing Glow Ring for Active Voice Capture
+
+private struct VoiceWarmGlowRing: View {
+    let active: Bool
+    let isCancelling: Bool
+    let isFocused: Bool
+    let cornerRadius: CGFloat
+    let palette: UltronPalette
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var breathe = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        ZStack {
+            if active {
+                shape
+                    .stroke(
+                        isCancelling
+                            ? Color.vermilion.opacity(0.68)
+                            : Color.vermilion.opacity(reduceMotion ? 0.42 : (breathe ? 0.58 : 0.24)),
+                        lineWidth: isCancelling ? 1.5 : 1.25
+                    )
+                    .shadow(
+                        color: Color.vermilion.opacity(
+                            reduceMotion ? 0.16 : (breathe ? (palette.isDark ? 0.30 : 0.22) : 0.08)
+                        ),
+                        radius: breathe ? 10 : 5,
+                        x: 0,
+                        y: 0
+                    )
+            } else if isFocused {
+                shape
+                    .stroke(palette.focusBorder, lineWidth: 1.0)
+            }
+        }
+        .allowsHitTesting(false)
+        .onAppear { syncBreathing() }
+        .onChange(of: active) { _, _ in syncBreathing() }
+        .onChange(of: reduceMotion) { _, _ in syncBreathing() }
+    }
+
+    private func syncBreathing() {
+        guard active && !reduceMotion else {
+            breathe = false
+            return
+        }
+        breathe = false
+        withAnimation(.easeInOut(duration: 1.25).repeatForever(autoreverses: true)) {
+            breathe = true
+        }
+    }
+}
+
+// MARK: - Warm-Stone AI Bubble Markdown Content (Single Outer ContextMenu Surface)
+
+private enum AssistantProseBlock: Equatable {
+    case heading(Int, String)
+    case quote(String)
+    case bullet(String)
+    case numbered(String, String)
+    case rule
+    case text(String)
+
+    static func split(_ block: String) -> [Self] {
+        let lines = block.components(separatedBy: "\n")
+        var result = [Self]()
+        var buffer = [String]()
+
+        func flushText() {
+            let joined = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { result.append(.text(joined)) }
+            buffer = []
+        }
+
+        var i = 0
+        while i < lines.count {
+            let raw = lines[i]
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.isEmpty {
+                flushText()
+                i += 1
+                continue
+            }
+
+            if trimmed.range(of: "^([-*_]\\s*){3,}$", options: .regularExpression) != nil {
+                flushText()
+                result.append(.rule)
+                i += 1
+                continue
+            }
+
+            if let match = trimmed.range(of: "^(#{1,4})\\s+(.+)$", options: .regularExpression) {
+                flushText()
+                let hashes = trimmed.prefix { $0 == "#" }.count
+                let content = String(trimmed[match]).dropFirst(hashes).trimmingCharacters(in: .whitespaces)
+                result.append(.heading(hashes, content))
+                i += 1
+                continue
+            }
+
+            if trimmed.hasPrefix(">") {
+                flushText()
+                var quotes = [String]()
+                while i < lines.count {
+                    let t = lines[i].trimmingCharacters(in: .whitespaces)
+                    guard t.hasPrefix(">") else { break }
+                    var content = String(t.dropFirst())
+                    if content.hasPrefix(" ") { content.removeFirst() }
+                    quotes.append(content)
+                    i += 1
+                }
+                result.append(.quote(quotes.joined(separator: "\n")))
+                continue
+            }
+
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                flushText()
+                result.append(.bullet(String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)))
+                i += 1
+                continue
+            }
+
+            if let numRange = trimmed.range(of: "^\\d{1,3}\\.\\s+", options: .regularExpression) {
+                flushText()
+                let prefix = String(trimmed[numRange]).trimmingCharacters(in: .whitespaces)
+                let content = String(trimmed[numRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                result.append(.numbered(prefix, content))
+                i += 1
+                continue
+            }
+
+            buffer.append(raw)
+            i += 1
+        }
+        flushText()
+        return result
+    }
+}
+
+private struct AssistantBubbleContent: View {
+    let text: String
+    let plain: Bool
+    let palette: UltronPalette
+    var showCopyFeedback: ((String) -> Void)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var innerCardSurface: Color {
+        palette.isDark
+            ? Color(red: 0.112, green: 0.108, blue: 0.102)
+            : Color(red: 0.985, green: 0.982, blue: 0.974)
+    }
+
+    private var cardHeaderTint: Color {
+        palette.isDark
+            ? Color.white.opacity(0.035)
+            : Color.black.opacity(0.025)
+    }
+
+    private var strongHairline: Color {
+        palette.isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.11)
+    }
+
+    private func inline(_ raw: String) -> Text {
+        guard var parsed = try? AttributedString(
+            markdown: raw,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) else {
+            return Text(verbatim: raw)
+        }
+        for run in parsed.runs where run.link != nil {
+            if !["https", "http"].contains(run.link?.scheme ?? "") {
+                parsed[run.range].link = nil
+            }
+        }
+        return Text(parsed)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if plain {
+                Text(verbatim: text)
+                    .font(.body)
+                    .lineSpacing(5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(MarkdownPart.parse(text).enumerated()), id: \.offset) { _, part in
+                        switch part {
+                        case .paragraph(let value):
+                            proseView(value)
+                        case .code(let language, let code):
+                            AssistantCodeBlockCard(
+                                language: language,
+                                code: code,
+                                background: innerCardSurface,
+                                headerTint: cardHeaderTint,
+                                palette: palette,
+                                onCopy: {
+                                    MessageBody.copy(code)
+                                    showCopyFeedback?("代码已复制")
+                                }
+                            )
+                        case .table(let rows):
+                            tableView(rows)
+                        }
+                    }
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: plain)
+    }
+
+    @ViewBuilder
+    private func proseView(_ value: String) -> some View {
+        let blocks = AssistantProseBlock.split(value)
+        VStack(alignment: .leading, spacing: 8.5) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
+                switch block {
+                case .heading(let level, let content):
+                    inline(content)
+                        .font(headingFont(level))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, idx == 0 ? 0 : 4)
+                case .quote(let content):
+                    HStack(alignment: .top, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(Color.vermilion.opacity(0.50))
+                            .frame(width: 2.5)
+                        inline(content)
+                            .font(.body)
+                            .foregroundStyle(palette.secondaryInk)
+                            .lineSpacing(4.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 3)
+                    .padding(.trailing, 2)
+                case .bullet(let content):
+                    HStack(alignment: .firstTextBaseline, spacing: 8.5) {
+                        Circle()
+                            .fill(palette.secondaryInk.opacity(0.70))
+                            .frame(width: 4.8, height: 4.8)
+                            .offset(y: -2)
+                        inline(content)
+                            .font(.body)
+                            .lineSpacing(5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.leading, 2)
+                case .numbered(let prefix, let content):
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text(prefix)
+                            .font(.subheadline.monospacedDigit().weight(.medium))
+                            .foregroundStyle(palette.secondaryInk)
+                            .frame(minWidth: 18, alignment: .trailing)
+                        inline(content)
+                            .font(.body)
+                            .lineSpacing(5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                case .rule:
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(height: 0.75)
+                        .padding(.vertical, 3)
+                case .text(let content):
+                    inline(content)
+                        .font(.body)
+                        .lineSpacing(5)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func headingFont(_ level: Int) -> Font {
+        switch level {
+        case 1: return .title3.weight(.semibold)
+        case 2: return .headline.weight(.semibold)
+        default: return .subheadline.weight(.semibold)
+        }
+    }
+
+    private func tableView(_ rows: [[String]]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 0) {
+                ForEach(rows.indices, id: \.self) { i in
+                    GridRow {
+                        ForEach(rows[i].indices, id: \.self) { j in
+                            inline(rows[i][j])
+                                .font(i == 0 ? .footnote.weight(.semibold) : .subheadline)
+                                .foregroundStyle(i == 0 ? palette.ink : palette.ink.opacity(0.90))
+                                .lineSpacing(3.5)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: 220, alignment: .leading)
+                                .padding(.vertical, i == 0 ? 9 : 8.5)
+                        }
+                    }
+                    if i == 0 {
+                        Rectangle()
+                            .fill(strongHairline)
+                            .frame(height: 0.85)
+                            .gridCellUnsizedAxes(.horizontal)
+                    } else if i < rows.count - 1 {
+                        Rectangle()
+                            .fill(palette.hairline.opacity(0.65))
+                            .frame(height: 0.5)
+                            .gridCellUnsizedAxes(.horizontal)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 2)
+        }
+        .background {
+            ZStack(alignment: .top) {
+                innerCardSurface
+                cardHeaderTint.frame(height: 36)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 0.75)
+        )
+    }
+}
+
+private struct AssistantCodeBlockCard: View {
+    let language: String
+    let code: String
+    let background: Color
+    let headerTint: Color
+    let palette: UltronPalette
+    let onCopy: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(language.isEmpty ? "code" : language.lowercased())
+                    .font(.system(.caption, design: .monospaced).weight(.medium))
+                    .foregroundStyle(palette.secondaryInk)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    onCopy()
+                    resetTask?.cancel()
+                    withAnimation(reduceMotion ? .easeInOut(duration: 0.14) : .spring(response: 0.26, dampingFraction: 0.72)) {
+                        copied = true
+                    }
+                    resetTask = Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            withAnimation(reduceMotion ? .easeInOut(duration: 0.14) : .spring(response: 0.30, dampingFraction: 0.82)) {
+                                copied = false
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.caption2.weight(.semibold))
+                            .contentTransition(.symbolEffect(.replace))
+                        Text(copied ? "已复制" : "复制")
+                            .font(.caption.weight(.medium))
+                            .contentTransition(.opacity)
+                    }
+                    .foregroundStyle(copied ? Color.jade : palette.secondaryInk)
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule()
+                            .fill(copied ? palette.jadeWash : Color.clear)
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(copied ? "代码已复制" : "复制代码")
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 7.5)
+            .padding(.bottom, 6.5)
+            .background(headerTint)
+
+            Rectangle().fill(palette.hairline).frame(height: 0.7)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(verbatim: code)
+                    .font(.system(.footnote, design: .monospaced))
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10.5)
+            }
+        }
+        .background(background, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 0.75)
+        )
+        .onDisappear {
+            resetTask?.cancel()
+        }
     }
 }
 

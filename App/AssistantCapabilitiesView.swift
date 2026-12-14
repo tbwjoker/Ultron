@@ -45,6 +45,29 @@ private struct HubScrollTrackerModifier: ViewModifier {
     }
 }
 
+// MARK: - Memory Display Mode (Dot Chronicle Timeline vs. Category Ledger)
+
+enum MemoryDisplayMode: String, CaseIterable, Sendable, Identifiable {
+    case chronicle
+    case category
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .chronicle: return "时间线"
+        case .category: return "分类"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .chronicle: return "clock.arrow.circlepath"
+        case .category: return "square.grid.2x2"
+        }
+    }
+}
+
 // MARK: - Shared Category Accent Helper
 
 private func memoryCategoryAccent(for category: MemoryCategory, palette: UltronPalette) -> Color {
@@ -2031,8 +2054,9 @@ struct LocalDataBridgeView: View {
     }
 }
 
-// MARK: - Today Hub View (Primary Stage Full-Canvas "今天" Panoramic Space)
+// MARK: - Today Hub View (Claude Duet Minimalist Tasks Workspace + ChatGPT Pulse Strip)
 
+@MainActor
 struct TodayHubView: View {
     @ObservedObject var bridge: LocalContextBridge
     @ObservedObject var memory: MemoryStore
@@ -2045,13 +2069,55 @@ struct TodayHubView: View {
     var onScrollMetricsChange: ((HubScrollMetrics) -> Void)? = nil
     var isBusy: Bool = false
 
+    @ObservedObject private var observedTasks: TaskStore
+    @ObservedObject private var observedChannels: ChannelStore
+    private let history: [Conversation]
+    private let onDispatchTaskToUltron: ((UltronTask) -> Void)?
+    private let onJumpToSession: ((String) -> Void)?
+    private let onShowToast: ((String, String?, (() -> Void)?) -> Void)?
+
+    private static let fallbackTaskStore = TaskStore(inMemory: true)
+    private static let fallbackChannelStore = ChannelStore(inMemory: true)
+
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var selectedChannelID: String? = nil
+    @State private var taskFilter: TaskFilterKind = .all
+    @State private var isSearchExpanded = false
+    @State private var searchQuery = ""
+    @FocusState private var searchFieldFocused: Bool
+
+    @State private var isPulseDismissed = false
+    @State private var isPulseDetailExpanded: Bool
+    @State private var isReviewExpanded = true
+    @State private var isImportantExpanded = true
+    @State private var isResolvedExpanded = false
+    @State private var showAllReminders = false
 
     @State private var requestingCalendar = false
     @State private var requestingReminders = false
     @State private var requestingHealth = false
-    @State private var showAllReminders = false
+
+    @State private var selectedTaskForDetail: UltronTask? = nil
+    @State private var selectedReminderForDetail: ReminderDigest? = nil
+
+    @State private var localUndoToast: LocalUndoToast? = nil
+    @State private var localToastDismissTask: Task<Void, Never>? = nil
+
+    private struct LocalUndoToast: Identifiable {
+        let id = UUID()
+        let message: String
+        let undoAction: () -> Void
+    }
+
+    private struct ChannelFilterOption: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let icon: String
+        let tint: ChannelTint
+        let isPrimary: Bool
+    }
 
     init(
         bridge: LocalContextBridge,
@@ -2063,7 +2129,14 @@ struct TodayHubView: View {
         onOpenCapabilities: @escaping () -> Void,
         scrollDisabled: Bool = false,
         onScrollMetricsChange: ((HubScrollMetrics) -> Void)? = nil,
-        isBusy: Bool = false
+        isBusy: Bool = false,
+        taskStore: TaskStore? = nil,
+        channels: ChannelStore? = nil,
+        history: [Conversation] = [],
+        onDispatchTaskToUltron: ((UltronTask) -> Void)? = nil,
+        onJumpToSession: ((String) -> Void)? = nil,
+        onShowToast: ((String, String?, (() -> Void)?) -> Void)? = nil,
+        previewExpandPulseDetail: Bool = false
     ) {
         self.bridge = bridge
         self.memory = memory
@@ -2075,6 +2148,13 @@ struct TodayHubView: View {
         self.scrollDisabled = scrollDisabled
         self.onScrollMetricsChange = onScrollMetricsChange
         self.isBusy = isBusy
+        self._observedTasks = ObservedObject(wrappedValue: taskStore ?? Self.fallbackTaskStore)
+        self._observedChannels = ObservedObject(wrappedValue: channels ?? Self.fallbackChannelStore)
+        self.history = history
+        self.onDispatchTaskToUltron = onDispatchTaskToUltron
+        self.onJumpToSession = onJumpToSession
+        self.onShowToast = onShowToast
+        self._isPulseDetailExpanded = State(initialValue: previewExpandPulseDetail)
     }
 
     private var palette: UltronPalette { UltronPalette(scheme: scheme) }
@@ -2085,33 +2165,23 @@ struct TodayHubView: View {
             : Color(red: 0.25, green: 0.43, blue: 0.57)
     }
 
-    private var monthDayText: String {
-        Date().formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var weekdayText: String {
-        Date().formatted(.dateTime.weekday(.wide).locale(Locale(identifier: "zh_CN")))
+    private var shortDateLabel: String {
+        let monthDay = Date().formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))
+        let weekday = Date().formatted(.dateTime.weekday(.abbreviated).locale(Locale(identifier: "zh_CN")))
+        return "\(monthDay) \(weekday)"
     }
 
     private var updatedTimeLabel: String? {
         guard let date = bridge.snapshot?.updatedAt else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_Hans_CN")
-        formatter.dateFormat = "HH:mm"
-        return "\(formatter.string(from: date)) 更新"
+        return "\(Self.formatHourMinute(date)) 更新"
     }
 
-    private var ambientHeaderTag: String? {
-        var parts: [String] = []
-        if bridge.locationAccess == .authorized,
-           let city = bridge.snapshot?.ambient?.cityName,
-           !city.isEmpty {
-            parts.append(city)
-        }
-        if let focus = rhythm.activeFocusName, !focus.isEmpty {
-            parts.append(focus)
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    private var isEveningWindow: Bool {
+        Self.isWithinEveningWindow(schedule: rhythm.schedule, now: Date())
     }
 
     private var synthesizedInsight: EnergyRhythmInsight? {
@@ -2128,98 +2198,226 @@ struct TodayHubView: View {
         rhythm.recentSignals(limit: 3)
     }
 
-    private var briefContextCaption: String {
-        var parts: [String] = []
-        if bridge.calendarAccess == .authorized { parts.append("日历") }
-        if bridge.remindersAccess == .authorized { parts.append("提醒") }
-        if bridge.healthAccess == .authorized { parts.append("健康") }
-        if bridge.contactsAccess == .authorized { parts.append("生日") }
-        if bridge.locationAccess == .authorized { parts.append("城市") }
-        let memCount = memory.enabledEntries.count
+    // MARK: - Channel & Task Filtering
 
-        if parts.isEmpty && memCount == 0 {
-            return "授权端侧模块或使用语音速记后，晨报与晚间卸载将自动带入本机脱敏上下文。"
-        }
-        var summary = ""
-        if !parts.isEmpty {
-            summary += "将带入本机 \(parts.joined(separator: " · ")) 脱敏摘要"
-        }
-        if memCount > 0 {
-            if summary.isEmpty {
-                summary = "将附带 \(memCount) 条已启用个人偏好"
-            } else {
-                summary += " 与 \(memCount) 条个人偏好"
+    private var availableChannelOptions: [ChannelFilterOption] {
+        var result: [ChannelFilterOption] = []
+        var seen = Set<String>()
+
+        if !history.isEmpty {
+            for (_, profile) in observedChannels.pinnedProfiles(matching: history) {
+                guard seen.insert(profile.id).inserted else { continue }
+                let name = profile.trimmedName.isEmpty ? "未命名频道" : profile.trimmedName
+                result.append(
+                    ChannelFilterOption(
+                        id: profile.id,
+                        name: name,
+                        icon: profile.icon,
+                        tint: profile.tint,
+                        isPrimary: profile.isPrimary
+                    )
+                )
             }
         }
-        return summary + "。"
+
+        let remainingProfiles = observedChannels.profiles.values
+            .filter { !seen.contains($0.id) }
+            .sorted { lhs, rhs in
+                if lhs.isPrimary != rhs.isPrimary {
+                    return lhs.isPrimary
+                }
+                if lhs.updatedAt != rhs.updatedAt {
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+                return lhs.trimmedName.localizedStandardCompare(rhs.trimmedName) == .orderedAscending
+            }
+
+        for profile in remainingProfiles {
+            guard seen.insert(profile.id).inserted else { continue }
+            let name = profile.trimmedName.isEmpty ? "未命名频道" : profile.trimmedName
+            result.append(
+                ChannelFilterOption(
+                    id: profile.id,
+                    name: name,
+                    icon: profile.icon,
+                    tint: profile.tint,
+                    isPrimary: profile.isPrimary
+                )
+            )
+        }
+
+        for task in observedTasks.tasks {
+            guard let cid = task.channelID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !cid.isEmpty,
+                  seen.insert(cid).inserted else { continue }
+            let fallbackName = task.channelName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = (fallbackName?.isEmpty == false) ? (fallbackName ?? "频道") : "关联频道"
+            result.append(
+                ChannelFilterOption(
+                    id: cid,
+                    name: resolvedName,
+                    icon: "number",
+                    tint: .stone,
+                    isPrimary: false
+                )
+            )
+        }
+
+        return result
     }
 
+    private var selectedChannelOption: ChannelFilterOption? {
+        guard let selectedChannelID else { return nil }
+        return availableChannelOptions.first(where: { $0.id == selectedChannelID })
+    }
+
+    private var filteredTaskBuckets: (review: [UltronTask], important: [UltronTask], resolved: [UltronTask]) {
+        observedTasks.filtered(
+            channelID: selectedChannelID,
+            query: trimmedSearchQuery,
+            filter: taskFilter
+        )
+    }
+
+    private var filteredAppleReminders: [ReminderDigest] {
+        guard bridge.remindersAccess == .authorized,
+              selectedChannelID == nil,
+              taskFilter != .awaitingReview else {
+            return []
+        }
+        let reminders = bridge.snapshot?.pendingReminders ?? []
+        guard !trimmedSearchQuery.isEmpty else { return reminders }
+        return reminders.filter { $0.title.localizedCaseInsensitiveContains(trimmedSearchQuery) }
+    }
+
+    private var pulseCompactSummary: String {
+        var parts: [String] = []
+        let snapshot = bridge.snapshot
+
+        if bridge.locationAccess == .authorized,
+           let city = snapshot?.ambient?.cityName,
+           !city.isEmpty {
+            parts.append(city)
+        }
+
+        if bridge.healthAccess == .authorized, let health = snapshot?.health {
+            if let steps = health.todaySteps {
+                parts.append("\(HealthDigest.formatInteger(steps)) 步")
+            } else if let sleep = health.sleepHours {
+                parts.append(String(format: "昨夜 %.1fh 睡眠", sleep))
+            } else if let sleepAvg = health.sleep7DayAverageHours {
+                parts.append(String(format: "7日睡眠 %.1fh", sleepAvg))
+            } else if let hrv = health.latestHRVMs {
+                parts.append("HRV \(Int(hrv.rounded()))ms")
+            }
+        }
+
+        if bridge.calendarAccess == .authorized {
+            if let freeBlock = snapshot?.scheduleLoad?.longestFreeBlockLabel, !freeBlock.isEmpty {
+                parts.append(Self.compactFreeBlockPhrase(freeBlock))
+            } else if let todayCount = snapshot?.todayEvents.count, todayCount > 0 {
+                parts.append("今日 \(todayCount) 场日程")
+            } else if let tomorrowCount = snapshot?.tomorrowEvents.count, tomorrowCount > 0 {
+                parts.append("明日 \(tomorrowCount) 场日程")
+            }
+        }
+
+        if parts.count < 3, bridge.remindersAccess == .authorized,
+           let reminderCount = snapshot?.pendingReminders.count, reminderCount > 0 {
+            parts.append("\(reminderCount) 项提醒")
+        }
+
+        if parts.count < 3, let nearestBirthday = upcomingBirthdays.first, nearestBirthday.daysUntil <= 7 {
+            parts.append("\(nearestBirthday.displayName)\(nearestBirthday.relativeDayLabel)生日")
+        }
+
+        if parts.isEmpty, let rhythmLine = rhythm.todaySummaryLine() {
+            return rhythmLine
+        }
+
+        if parts.isEmpty {
+            return bridge.hasAnyAuthorization
+                ? "端侧已就绪 · 今明节奏平稳"
+                : "本机只读脉搏 · 可按需整理今日晨报"
+        }
+
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - Body
+
     var body: some View {
+        let buckets = filteredTaskBuckets
+        let appleReminders = filteredAppleReminders
+        let hasNoOpenItems = buckets.review.isEmpty && buckets.important.isEmpty && appleReminders.isEmpty
+
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 18) {
-                mastheadSection
-                energyRhythmHeroCard
-                healthAndRhythmSectionCard
-                calendarSectionCard
-                remindersSectionCard
-                if !upcomingBirthdays.isEmpty {
-                    birthdaysSectionCard(upcomingBirthdays)
+            VStack(alignment: .leading, spacing: 16) {
+                topFilterAndSearchBar
+
+                if isSearchExpanded {
+                    compactSearchField
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-                if !recentLifeSignals.isEmpty {
-                    lifeSignalsSectionCard(recentLifeSignals)
+
+                if taskFilter != .all {
+                    activeFilterStrip
+                        .transition(.opacity)
                 }
-                quietCapabilitiesFooter
+
+                if !isPulseDismissed {
+                    dailyPulseCard
+                        .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                }
+
+                if !buckets.review.isEmpty {
+                    reviewTasksSection(buckets.review)
+                }
+
+                if !buckets.important.isEmpty || !appleReminders.isEmpty {
+                    importantTasksSection(
+                        localTasks: buckets.important,
+                        reminders: appleReminders
+                    )
+                }
+
+                if hasNoOpenItems {
+                    calmEmptyStateCard
+                }
+
+                if !buckets.resolved.isEmpty {
+                    resolvedTasksSection(buckets.resolved)
+                }
+
+                if let toast = localUndoToast {
+                    localUndoBanner(toast)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
             }
             .frame(maxWidth: 740, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.top, 14)
-            .padding(.bottom, 44)
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+            // Reserve ample bottom breathing room for the floating Duet task-entry bar + 3-tab Liquid Glass dock.
+            .padding(.bottom, 128)
             .frame(maxWidth: .infinity)
         }
         .scrollDisabled(scrollDisabled)
+        .scrollDismissesKeyboard(.interactively)
         .ultronScrollEdgeSoft(.vertical)
         .modifier(HubScrollTrackerModifier(onMetricsChange: onScrollMetricsChange))
         .background(palette.paper.ignoresSafeArea())
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: bridge.calendarAccess
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: bridge.remindersAccess
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: bridge.healthAccess
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: bridge.contactsAccess
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: bridge.locationAccess
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: bridge.snapshot
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: rhythm.signals
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: rhythm.schedule
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: rhythm.activeFocusName
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: isBusy
-        )
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isSearchExpanded)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: taskFilter)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: selectedChannelID)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isPulseDismissed)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isPulseDetailExpanded)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isReviewExpanded)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isImportantExpanded)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isResolvedExpanded)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: observedTasks.tasks)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: bridge.snapshot)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isBusy)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: localUndoToast?.id)
         .task {
             guard !bridge.inMemory else { return }
             rhythm.reloadFromStorage()
@@ -2228,589 +2426,1541 @@ struct TodayHubView: View {
                 await bridge.refreshSnapshot()
             }
         }
+        .onDisappear {
+            localToastDismissTask?.cancel()
+            localToastDismissTask = nil
+        }
+        .sheet(item: $selectedTaskForDetail) { task in
+            let liveTask = observedTasks.tasks.first(where: { $0.id == task.id }) ?? task
+            let channelProfile = liveTask.channelID.flatMap { observedChannels.profile(for: $0) }
+            UltronTaskDetailSheet(
+                task: liveTask,
+                channelProfile: channelProfile,
+                onDispatchToUltron: onDispatchTaskToUltron,
+                onJumpToSession: onJumpToSession,
+                onToggleStar: {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        observedTasks.toggleStar(liveTask.id)
+                    }
+                },
+                onMarkResolved: {
+                    completeTask(liveTask)
+                },
+                onRestore: {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        observedTasks.restoreStatus(liveTask.id, to: .active)
+                    }
+                },
+                onDelete: {
+                    Haptics.warning()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        observedTasks.remove(liveTask.id)
+                    }
+                }
+            )
+        }
+        .sheet(item: $selectedReminderForDetail) { reminder in
+            AppleReminderDetailSheet(
+                reminder: reminder,
+                referenceDate: bridge.snapshot?.updatedAt ?? Date(),
+                onDispatchToUltron: onDispatchTaskToUltron
+            )
+        }
     }
 
-    // MARK: - Editorial Masthead (with Gentle City & Focus Tag)
+    // MARK: - 1. Minimalist Channel Filter & Search Row
 
-    private var mastheadSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                HStack(spacing: 5) {
-                    Image(systemName: "sun.horizon.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.vermilion)
-                    Text("今日实况")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.secondaryInk)
+    private var topFilterAndSearchBar: some View {
+        HStack(spacing: 8) {
+            Menu {
+                Button {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        selectedChannelID = nil
+                    }
+                } label: {
+                    HStack {
+                        Text("全部频道")
+                        if selectedChannelID == nil {
+                            Image(systemName: "checkmark")
+                        }
+                    }
                 }
 
-                Spacer()
+                if !availableChannelOptions.isEmpty {
+                    Divider()
+                    ForEach(availableChannelOptions) { option in
+                        Button {
+                            Haptics.soft()
+                            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                selectedChannelID = option.id
+                            }
+                        } label: {
+                            HStack {
+                                Label(
+                                    option.isPrimary ? "\(option.name)（主频道）" : option.name,
+                                    systemImage: option.icon
+                                )
+                                if selectedChannelID == option.id {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 6.5) {
+                    if let activeChannel = selectedChannelOption {
+                        ChannelIconBadge(
+                            icon: activeChannel.icon,
+                            tint: activeChannel.tint,
+                            size: 20,
+                            isCircular: true
+                        )
+                    } else {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(palette.secondaryInk)
+                    }
 
-                if bridge.hasAnyAuthorization {
+                    Text(selectedChannelOption?.name ?? "全部频道")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(palette.surface, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(palette.hairline, lineWidth: 0.65)
+                )
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.97))
+            .accessibilityLabel("筛选频道，当前：\(selectedChannelOption?.name ?? "全部频道")")
+
+            Spacer(minLength: 6)
+
+            if isPulseDismissed {
+                Button {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        isPulseDismissed = false
+                    }
+                } label: {
+                    Image(systemName: isEveningWindow ? "moon.stars" : "sun.horizon")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(palette.secondaryInk)
+                        .frame(width: 34, height: 34)
+                        .background(palette.surface, in: Circle())
+                        .overlay(
+                            Circle()
+                                .stroke(palette.hairline, lineWidth: 0.65)
+                        )
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.94))
+                .accessibilityLabel("显示今日脉搏")
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
+
+            Button {
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    if isSearchExpanded {
+                        searchQuery = ""
+                        searchFieldFocused = false
+                        isSearchExpanded = false
+                    } else {
+                        isSearchExpanded = true
+                        searchFieldFocused = true
+                    }
+                }
+            } label: {
+                Image(systemName: isSearchExpanded ? "xmark" : "magnifyingglass")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(
+                        (isSearchExpanded || !trimmedSearchQuery.isEmpty) ? palette.ink : palette.secondaryInk
+                    )
+                    .frame(width: 34, height: 34)
+                    .background(
+                        (isSearchExpanded || !trimmedSearchQuery.isEmpty) ? palette.surfaceSoft : palette.surface,
+                        in: Circle()
+                    )
+                    .overlay(
+                        Circle()
+                            .stroke(palette.hairline, lineWidth: 0.65)
+                    )
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.94))
+            .accessibilityLabel(isSearchExpanded ? "关闭任务搜索" : "搜索任务")
+
+            Menu {
+                ForEach(TaskFilterKind.allCases) { kind in
                     Button {
                         Haptics.soft()
-                        Task { await bridge.refreshSnapshot() }
+                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            taskFilter = kind
+                        }
                     } label: {
-                        HStack(spacing: 4.5) {
-                            if bridge.isRefreshing {
-                                ProgressView()
-                                    .controlSize(.mini)
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                        HStack {
+                            Text(Self.filterMenuTitle(for: kind))
+                            if taskFilter == kind {
+                                Image(systemName: "checkmark")
                             }
-                            Text(bridge.isRefreshing ? "整理中" : (updatedTimeLabel ?? "刷新"))
-                                .font(.caption2.weight(.medium).monospacedDigit())
+                        }
+                    }
+                }
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(taskFilter == .all ? palette.secondaryInk : palette.ink)
+                        .frame(width: 34, height: 34)
+                        .background(
+                            taskFilter == .all ? palette.surface : palette.surfaceSoft,
+                            in: Circle()
+                        )
+                        .overlay(
+                            Circle()
+                                .stroke(palette.hairline, lineWidth: 0.65)
+                        )
+
+                    if taskFilter != .all {
+                        Circle()
+                            .fill(Color.vermilion)
+                            .frame(width: 6, height: 6)
+                            .offset(x: -1, y: 1)
+                    }
+                }
+            }
+            .buttonStyle(PressScaleStyle(scale: 0.94))
+            .accessibilityLabel("筛选任务状态，当前：\(Self.filterMenuTitle(for: taskFilter))")
+        }
+    }
+
+    private var compactSearchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13.5, weight: .regular))
+                .foregroundStyle(palette.tertiaryInk)
+
+            TextField("搜索任务标题、频道或备注", text: $searchQuery)
+                .textFieldStyle(.plain)
+                .font(.subheadline)
+                .foregroundStyle(palette.ink)
+                .focused($searchFieldFocused)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                #endif
+
+            if !searchQuery.isEmpty {
+                Button {
+                    Haptics.soft()
+                    searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14.5))
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空搜索")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(searchFieldFocused ? palette.focusBorder : palette.hairline, lineWidth: searchFieldFocused ? 1.0 : 0.65)
+        )
+    }
+
+    private var activeFilterStrip: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Text("当前视图：\(Self.filterMenuTitle(for: taskFilter))")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.secondaryInk)
+                Button {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        taskFilter = .all
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryInk)
+                        .padding(3)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除筛选")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4.5)
+            .background(palette.surfaceSoft, in: Capsule())
+
+            Spacer()
+        }
+    }
+
+    // MARK: - 2. ChatGPT Pulse Light Strip (Single Calm Collapsible Card)
+
+    private var dailyPulseCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: isEveningWindow ? "moon.stars.fill" : "sun.horizon.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isEveningWindow ? slateAccent : Color.vermilion.opacity(0.86))
+
+                    Text(
+                        verbatim: isEveningWindow
+                            ? "今天辛苦了 · 用语音做一次 1 分钟轻复盘"
+                            : pulseCompactSummary
+                    )
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(palette.ink.opacity(0.90))
+                    .lineLimit(isPulseDetailExpanded ? 3 : 1)
+                    .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        Haptics.soft()
+                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            isPulseDetailExpanded = false
+                            isPulseDismissed = true
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(palette.tertiaryInk)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("今日已看清，收起今日脉搏")
+                }
+
+                HStack(spacing: 8) {
+                    if isEveningWindow {
+                        Button {
+                            Haptics.tap()
+                            onStartEveningUnload()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "mic.fill")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text("晚间轻复盘")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(palette.ink)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5.5)
+                            .background(palette.surfaceSoft, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .stroke(palette.hairline, lineWidth: 0.65)
+                            )
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.96))
+                    } else {
+                        Button {
+                            guard !isBusy else { return }
+                            Haptics.tap()
+                            onStartMorningBrief()
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isBusy {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(Color.vermilion)
+                                }
+                                Text(isBusy ? "整理中…" : "今日晨报")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(palette.ink)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5.5)
+                            .background(palette.surfaceSoft, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .stroke(palette.hairline, lineWidth: 0.65)
+                            )
+                            .opacity(isBusy ? 0.65 : 1.0)
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.96))
+                        .disabled(isBusy)
+                    }
+
+                    Button {
+                        Haptics.soft()
+                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            isPulseDetailExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Text(isPulseDetailExpanded ? "收起" : "详情")
+                                .font(.caption.weight(.medium))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .rotationEffect(.degrees(isPulseDetailExpanded ? 180 : 0))
                         }
                         .foregroundStyle(palette.secondaryInk)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(palette.surfaceSoft, in: Capsule())
+                        .padding(.vertical, 5.5)
+                        .background(Color.clear, in: Capsule())
                         .overlay(
                             Capsule()
-                                .stroke(palette.hairline, lineWidth: 0.65)
+                                .stroke(palette.hairline, lineWidth: 0.6)
                         )
                     }
-                    .buttonStyle(PressScaleStyle(scale: 0.95))
-                    .disabled(bridge.isRefreshing)
-                    .accessibilityLabel("刷新今日端侧数据")
+                    .buttonStyle(PressScaleStyle(scale: 0.96))
+                    .accessibilityLabel(isPulseDetailExpanded ? "收起端侧详情" : "展开端侧详情")
+
+                    Spacer(minLength: 4)
+
+                    if bridge.hasAnyAuthorization {
+                        Button {
+                            Haptics.soft()
+                            Task { await bridge.refreshSnapshot() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if bridge.isRefreshing {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 10, weight: .medium))
+                                }
+                                Text(bridge.isRefreshing ? "刷新中" : (updatedTimeLabel ?? shortDateLabel))
+                                    .font(.caption2.monospacedDigit())
+                            }
+                            .foregroundStyle(palette.tertiaryInk)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(bridge.isRefreshing)
+                        .accessibilityLabel("刷新本机端侧数据")
+                    } else {
+                        Text(shortDateLabel)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(palette.tertiaryInk)
+                    }
                 }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+
+            if isPulseDetailExpanded {
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(height: 0.6)
+                    .padding(.horizontal, 14)
+
+                expandedPulseDetailBody
+                    .padding(.horizontal, 14)
+                    .padding(.top, 12)
+                    .padding(.bottom, 14)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 0.65)
+        )
+    }
+
+    // MARK: - Expanded 6-Dimension On-Device Read-Only Detail Panel
+
+    private var expandedPulseDetailBody: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let insight = synthesizedInsight {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text("今日精力与节奏")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(palette.secondaryInk)
+                        Spacer()
+                        Text(insight.usesWatchMetrics ? "7 日趋势合成" : "作息与日程合成")
+                            .font(.caption2)
+                            .foregroundStyle(palette.tertiaryInk)
+                    }
+
+                    Text(verbatim: insight.headline)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                        .lineSpacing(2.5)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text(verbatim: insight.suggestion)
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryInk)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.surfaceSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            }
+
+            compactCalendarLoadBlock
+            compactHealthAndRhythmBlock
+
+            if bridge.remindersAccess == .notDetermined {
+                compactOptInRow(
+                    icon: "checklist",
+                    title: "接入 Apple 提醒事项（本机只读同步待办）",
+                    busy: requestingReminders
+                ) {
+                    guard !requestingReminders else { return }
+                    Haptics.tap()
+                    requestingReminders = true
+                    Task {
+                        await bridge.requestRemindersAccess()
+                        requestingReminders = false
+                    }
+                }
+            }
+
+            if !upcomingBirthdays.isEmpty {
+                compactBirthdaysBlock(upcomingBirthdays)
+            }
+
+            if !recentLifeSignals.isEmpty {
+                compactLifeSignalsBlock(recentLifeSignals)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Haptics.tap()
+                    if isEveningWindow {
+                        guard !isBusy else { return }
+                        onStartMorningBrief()
+                    } else {
+                        onStartEveningUnload()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isEveningWindow ? "sparkles" : "mic")
+                            .font(.system(size: 11, weight: .medium))
+                        Text(isEveningWindow ? "今日晨报" : "晚间语音卸载")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(palette.secondaryInk)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(palette.surfaceSoft, in: Capsule())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.96))
+                .disabled(isEveningWindow && isBusy)
+
+                Spacer()
 
                 Button {
                     Haptics.tap()
                     onOpenCapabilities()
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("管理能力")
-                            .font(.caption2.weight(.medium))
-                    }
-                    .foregroundStyle(palette.secondaryInk)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(palette.surface, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .stroke(palette.hairline, lineWidth: 0.65)
-                    )
-                }
-                .buttonStyle(PressScaleStyle(scale: 0.95))
-            }
-
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(monthDayText)
-                    .font(.system(size: 31, weight: .semibold, design: .serif))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                    .layoutPriority(2)
-
-                Text(weekdayText)
-                    .font(.title3.weight(.regular))
-                    .foregroundStyle(palette.secondaryInk)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-
-                if let tag = ambientHeaderTag {
-                    Spacer(minLength: 6)
-
-                    HStack(spacing: 4.5) {
-                        Image(systemName: bridge.locationAccess == .authorized && bridge.snapshot?.hasAmbientCity == true
-                              ? "location.fill"
-                              : "moon.circle.fill")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color.jade)
-                        Text(verbatim: tag)
+                        Text("端侧能力与作息")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(palette.secondaryInk)
-                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
                     }
-                    .padding(.horizontal, 9.5)
-                    .padding(.vertical, 4.5)
-                    .background(palette.surfaceSoft, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .stroke(palette.hairline, lineWidth: 0.6)
-                    )
-                    .alignmentGuide(.firstTextBaseline) { d in
-                        d[VerticalAlignment.center] + 4
-                    }
-                }
-            }
-
-            if let snapshot = bridge.snapshot, bridge.hasAnyAuthorization, snapshot.hasAnyData {
-                Text(verbatim: snapshot.compactHeadline)
-                    .font(.subheadline)
                     .foregroundStyle(palette.secondaryInk)
-                    .lineSpacing(3)
-            } else if let rhythmLine = rhythm.todaySummaryLine() {
-                Text(verbatim: rhythmLine)
-                    .font(.subheadline)
-                    .foregroundStyle(palette.secondaryInk)
-                    .lineSpacing(3)
-            } else {
-                Text("全部端侧数据仅在设备本地只读汇总，不会后台上传。")
-                    .font(.subheadline)
-                    .foregroundStyle(palette.secondaryInk)
-                    .lineSpacing(3)
-            }
-        }
-        .padding(.top, 2)
-    }
-
-    // MARK: - Core Hero Card: 今日精力与节奏 + Dual Morning / Evening Buttons
-
-    private var energyRhythmHeroCard: some View {
-        let insight = synthesizedInsight
-
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: insight?.usesWatchMetrics == true ? "waveform.path.ecg" : "sparkles")
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(Color.vermilion)
-                    .frame(width: 32, height: 32)
-                    .background(palette.vermilionWash, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                Text("今日精力与节奏")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(palette.ink)
-
-                Spacer(minLength: 6)
-
-                if let insight {
-                    Text(insight.usesWatchMetrics ? "7 日趋势合成" : "作息与日程合成")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(palette.tertiaryInk)
-                        .padding(.horizontal, 8.5)
-                        .padding(.vertical, 3.5)
-                        .background(palette.surfaceSoft, in: Capsule())
                 }
-            }
-
-            if let insight {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(verbatim: insight.headline)
-                        .font(.system(size: 18, weight: .semibold, design: .serif))
-                        .foregroundStyle(palette.ink)
-                        .lineSpacing(3.5)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Text(verbatim: insight.suggestion)
-                        .font(.subheadline)
-                        .foregroundStyle(palette.secondaryInk)
-                        .lineSpacing(4)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "info.circle")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(palette.tertiaryInk)
-                            .padding(.top, 2)
-                        Text(verbatim: insight.provenance)
-                            .font(.caption2)
-                            .foregroundStyle(palette.tertiaryInk)
-                            .lineSpacing(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6.5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        palette.surfaceSoft.opacity(0.75),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    )
-                    .padding(.top, 2)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("早晚轻双节律")
-                        .font(.headline)
-                        .foregroundStyle(palette.ink)
-                    Text(briefContextCaption)
-                        .font(.footnote)
-                        .foregroundStyle(palette.secondaryInk)
-                        .lineSpacing(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    guard !isBusy else { return }
-                    Haptics.tap()
-                    onStartMorningBrief()
-                } label: {
-                    HStack(spacing: 6) {
-                        if isBusy {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(.white)
-                        } else {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 13, weight: .semibold))
-                        }
-                        Text(isBusy ? "整理中…" : "今日晨报")
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.88)
-                            .contentTransition(.opacity)
-                    }
-                    .foregroundStyle(Color.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(Color.vermilion.opacity(isBusy ? 0.78 : 1.0), in: Capsule())
-                    .shadow(
-                        color: Color.vermilion.opacity(isBusy ? 0.10 : (palette.isDark ? 0.30 : 0.22)),
-                        radius: 10,
-                        x: 0,
-                        y: 4
-                    )
-                }
-                .buttonStyle(PressScaleStyle(scale: 0.97))
-                .disabled(isBusy)
-                .accessibilityLabel(isBusy ? "正在生成今日晨报" : "生成今日晨报")
-
-                Button {
-                    Haptics.tap()
-                    onStartEveningUnload()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "mic.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(Color.vermilion)
-                        Text("晚间语音卸载")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(palette.ink)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(palette.surfaceSoft, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .stroke(palette.hairline, lineWidth: 0.75)
-                    )
-                }
-                .buttonStyle(PressScaleStyle(scale: 0.97))
-                .accessibilityLabel("开始晚间语音卸载")
+                .buttonStyle(.plain)
             }
             .padding(.top, 2)
         }
-        .padding(16)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(palette.hairline, lineWidth: 0.75)
-        )
-        .shadow(color: palette.shadow, radius: 12, x: 0, y: 5)
     }
-
-    // MARK: - Apple Health & Rhythm Dual-Mode Card (With / Without Apple Watch)
 
     @ViewBuilder
-    private var healthAndRhythmSectionCard: some View {
-        let health = bridge.snapshot?.health
-        let lateAnchor = rhythm.lastNightLateAnchor()
-        let hasRhythmActivity = lateAnchor != nil || !rhythm.effectiveSignals.isEmpty
+    private var compactCalendarLoadBlock: some View {
+        switch bridge.calendarAccess {
+        case .authorized:
+            let todayEvents = bridge.snapshot?.todayEvents ?? []
+            let tomorrowEvents = bridge.snapshot?.tomorrowEvents ?? []
+            let load = bridge.snapshot?.scheduleLoad
 
-        if bridge.healthAccess == .authorized, let health, health.hasWatchGradeMetrics {
-            watchHealthCard(health)
-        } else if (bridge.healthAccess == .authorized && (health?.todaySteps != nil || hasRhythmActivity))
-            || hasRhythmActivity {
-            noWatchRhythmCard(health: health, lateAnchor: lateAnchor)
-        } else {
-            switch bridge.healthAccess {
-            case .authorized:
-                // Authorized but waiting for first fetch or no samples yet
-                VStack(alignment: .leading, spacing: 14) {
-                    sectionCardHeader(
-                        icon: "heart.text.square",
-                        iconColor: .vermilion,
-                        iconWash: palette.vermilionWash,
-                        title: "Apple 健康与作息",
-                        trailingText: "仅本机脱敏"
-                    )
-
-                    if bridge.isRefreshing && bridge.snapshot == nil {
-                        Text("正在整理本机健康与作息摘要…")
-                            .font(.subheadline)
-                            .foregroundStyle(palette.secondaryInk)
-                            .padding(.vertical, 4)
-                    } else {
-                        noWatchScheduleStrip
-                        Text("暂未读取到近期健康采样；佩戴 Apple Watch 将自动展示 7 日睡眠与 HRV 趋势，无手表时也会结合 iPhone 步数与作息锚点生成判断。")
-                            .font(.caption)
-                            .foregroundStyle(palette.tertiaryInk)
-                            .lineSpacing(2.5)
-                    }
-
-                    if !bridge.healthErrorHint.isEmpty {
-                        gentleHintBanner(bridge.healthErrorHint)
-                    }
-                }
-                .padding(16)
-                .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .stroke(palette.hairline, lineWidth: 0.7)
-                )
-
-            case .notDetermined:
-                optInBridgeCard(
-                    icon: "heart.text.square",
-                    iconColor: .vermilion,
-                    iconWash: palette.vermilionWash,
-                    title: "Apple 健康与作息",
-                    description: "仅在本机只读汇总 7 日睡眠趋势、HRV 与今日步数；没有 Apple Watch 时也可只读 iPhone 步数配合本地作息锚点。",
-                    buttonTitle: "一键授权",
-                    busy: requestingHealth,
-                    hint: bridge.healthErrorHint
-                ) {
-                    guard !requestingHealth else { return }
-                    Haptics.tap()
-                    requestingHealth = true
-                    Task {
-                        await bridge.requestHealthAccess()
-                        requestingHealth = false
-                    }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.vermilion)
+                    Text("日程负荷")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.secondaryInk)
+                    Spacer()
+                    Text(todayEvents.isEmpty ? "今日无会" : "今日 \(todayEvents.count) 场")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(palette.tertiaryInk)
                 }
 
-            case .denied, .restricted:
-                manageBridgeCard(
-                    icon: "heart.text.square",
-                    iconColor: .amberWarm,
-                    iconWash: palette.amberWash,
-                    title: "Apple 健康与作息",
-                    detail: bridge.healthErrorHint.isEmpty
-                        ? "当前未开启 Apple 健康只读权限，可前往能力中心调整，或直接设置作息契约使用无手表模式。"
-                        : bridge.healthErrorHint
-                )
-
-            case .unavailable:
-                EmptyView()
-            }
-        }
-    }
-
-    private func watchHealthCard(_ health: HealthDigest) -> some View {
-        let tiles = watchHealthMetricTiles(for: health)
-        let columns = [
-            GridItem(.flexible(), spacing: 10),
-            GridItem(.flexible(), spacing: 10)
-        ]
-
-        var extraFootnotes: [String] = []
-        if let rhr = health.restingHeartRate, !tiles.contains(where: { $0.id == "rhr" }) {
-            extraFootnotes.append("静息心率 \(rhr) 次/分")
-        }
-        if let kcal = health.activeKilocalories, !tiles.contains(where: { $0.id == "energy" }) {
-            extraFootnotes.append("活动消耗 \(HealthDigest.formatInteger(kcal)) 千卡")
-        }
-        if let mindful = health.mindfulMinutes7Days, mindful > 0 {
-            extraFootnotes.append("7 日正念 \(mindful) 分钟")
-        }
-
-        return VStack(alignment: .leading, spacing: 14) {
-            sectionCardHeader(
-                icon: "heart.text.square",
-                iconColor: .vermilion,
-                iconWash: palette.vermilionWash,
-                title: "Apple 健康 · 7 日趋势",
-                trailingText: "仅本机脱敏"
-            )
-
-            LazyVGrid(columns: columns, spacing: 10) {
-                ForEach(tiles) { tile in
-                    metricTileCard(tile)
-                }
-            }
-
-            if !extraFootnotes.isEmpty {
-                Text(extraFootnotes.joined(separator: " · "))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(palette.secondaryInk)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
+                if let load, (load.meetingMinutesToday > 0 || load.longestFreeBlockLabel != nil) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if load.meetingMinutesToday > 0 {
+                            HStack(spacing: 5) {
+                                Text("会议 \(load.meetingDurationLabel)")
+                                    .font(.caption.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(palette.ink.opacity(0.88))
+                                if load.backToBackCount > 0 {
+                                    Text("· \(load.backToBackCount) 组连续衔接")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.amberWarm)
+                                }
+                            }
+                        }
+                        if let freeBlock = load.longestFreeBlockLabel, !freeBlock.isEmpty {
+                            Text("最长空闲 \(freeBlock)")
+                                .font(.caption.weight(.medium).monospacedDigit())
+                                .foregroundStyle(Color.jade)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(palette.surfaceSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+
+                if !todayEvents.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(todayEvents.prefix(4)) { event in
+                            HStack(spacing: 8) {
+                                Text(event.timeLabel)
+                                    .font(.caption2.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(Color.vermilion.opacity(0.9))
+                                    .frame(minWidth: 68, alignment: .leading)
+                                Text(verbatim: event.title)
+                                    .font(.caption)
+                                    .foregroundStyle(palette.ink)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }
+                } else if !tomorrowEvents.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("明日")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(palette.tertiaryInk)
+                        Text(verbatim: tomorrowEvents.prefix(2).map(\.title).joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryInk)
+                            .lineLimit(1)
+                    }
+                }
             }
 
-            if !bridge.healthErrorHint.isEmpty {
-                gentleHintBanner(bridge.healthErrorHint)
+        case .notDetermined:
+            compactOptInRow(
+                icon: "calendar",
+                title: "接入 Apple 日历（只读负荷与空闲块）",
+                busy: requestingCalendar
+            ) {
+                guard !requestingCalendar else { return }
+                Haptics.tap()
+                requestingCalendar = true
+                Task {
+                    await bridge.requestCalendarAccess()
+                    requestingCalendar = false
+                }
             }
+
+        case .denied, .restricted, .unavailable:
+            EmptyView()
         }
-        .padding(16)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(palette.hairline, lineWidth: 0.7)
-        )
     }
 
-    private func noWatchRhythmCard(
-        health: HealthDigest?,
-        lateAnchor: (timestamp: Date, minutesPastBedtime: Int, label: String)?
-    ) -> some View {
-        var tiles: [HealthMetricTile] = []
+    @ViewBuilder
+    private var compactHealthAndRhythmBlock: some View {
+        let health = bridge.snapshot?.health
+        let lateAnchor = rhythm.lastNightLateAnchor()
+        let hasWatch = bridge.healthAccess == .authorized && health?.hasWatchGradeMetrics == true
+        let tiles = hasWatch
+            ? (health.map { watchHealthMetricTiles(for: $0) } ?? [])
+            : noWatchMetricTiles(health: health, lateAnchor: lateAnchor)
 
-        if let anchor = lateAnchor {
-            let timeStr = Self.formatHourMinute(anchor.timestamp)
-            let detail: String
-            if anchor.minutesPastBedtime >= 10 {
-                detail = "较目标晚 \(Self.formatCompactMinutes(anchor.minutesPastBedtime)) · \(anchor.label)"
-            } else {
-                detail = anchor.label
-            }
-            tiles.append(
-                HealthMetricTile(
-                    id: "late-anchor",
-                    label: "昨夜作息锚点",
-                    value: timeStr,
-                    unit: "晚睡",
-                    detail: detail,
-                    icon: "moon.stars.fill",
-                    accent: .amberWarm
-                )
-            )
-        }
+        if !tiles.isEmpty {
+            let columns = [
+                GridItem(.flexible(), spacing: 8),
+                GridItem(.flexible(), spacing: 8)
+            ]
 
-        if let steps = health?.todaySteps {
-            let detail = health?.activeKilocalories.map { "消耗 \(HealthDigest.formatInteger($0)) 千卡" } ?? "iPhone 计步"
-            tiles.append(
-                HealthMetricTile(
-                    id: "steps",
-                    label: "今日步数",
-                    value: HealthDigest.formatInteger(steps),
-                    unit: "步",
-                    detail: detail,
-                    icon: "figure.walk",
-                    accent: .jade
-                )
-            )
-        }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: hasWatch ? "heart.text.square" : "moon.stars")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(hasWatch ? Color.vermilion : Color.amberWarm)
+                    Text(hasWatch ? "健康 7 日趋势" : "作息与步数")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.secondaryInk)
+                    Spacer()
+                    Text("仅本机脱敏")
+                        .font(.caption2)
+                        .foregroundStyle(palette.tertiaryInk)
+                }
 
-        // Keep a balanced 2-tile row when only 1 of anchor/steps is available, or show schedule strip cleanly below 2 tiles
-        let showBedtimeAsTile = tiles.count < 2
-        if showBedtimeAsTile {
-            tiles.append(
-                HealthMetricTile(
-                    id: "bedtime-target",
-                    label: "目标就寝",
-                    value: rhythm.schedule.bedtimeLabel,
-                    unit: "熄屏",
-                    detail: "起床 \(rhythm.schedule.wakeLabel)\(rhythm.schedule.gentleReminderEnabled ? " · 轻提醒开" : "")",
-                    icon: "bed.double.fill",
-                    accent: slateAccent
-                )
-            )
-        }
-
-        let columns = [
-            GridItem(.flexible(), spacing: 10),
-            GridItem(.flexible(), spacing: 10)
-        ]
-
-        return VStack(alignment: .leading, spacing: 14) {
-            sectionCardHeader(
-                icon: "moon.stars.fill",
-                iconColor: .amberWarm,
-                iconWash: palette.amberWash,
-                title: "作息与日常节律",
-                trailingText: "本机节律"
-            )
-
-            if !tiles.isEmpty {
-                LazyVGrid(columns: columns, spacing: 10) {
+                LazyVGrid(columns: columns, spacing: 8) {
                     ForEach(tiles) { tile in
                         metricTileCard(tile)
                     }
                 }
             }
-
-            if !showBedtimeAsTile {
-                noWatchScheduleStrip
-            }
-
-            if bridge.healthAccess == .notDetermined {
-                Button {
-                    guard !requestingHealth else { return }
-                    Haptics.tap()
-                    requestingHealth = true
-                    Task {
-                        await bridge.requestHealthAccess()
-                        requestingHealth = false
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "heart.text.square")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.vermilion)
-                        Text(requestingHealth ? "正在请求 Apple 健康权限…" : "可选：接入 Apple 健康同步今日 iPhone 步数")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(palette.secondaryInk)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(palette.tertiaryInk)
-                    }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 8)
-                    .background(palette.surfaceSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        } else if bridge.healthAccess == .notDetermined {
+            compactOptInRow(
+                icon: "heart.text.square",
+                title: "接入 Apple 健康（只读睡眠趋势与步数）",
+                busy: requestingHealth
+            ) {
+                guard !requestingHealth else { return }
+                Haptics.tap()
+                requestingHealth = true
+                Task {
+                    await bridge.requestHealthAccess()
+                    requestingHealth = false
                 }
-                .buttonStyle(.plain)
-                .disabled(requestingHealth)
             }
         }
-        .padding(16)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private func compactBirthdaysBlock(_ birthdays: [UpcomingBirthdayDigest]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "gift")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.amberWarm)
+                Text("近期亲友生日")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.secondaryInk)
+                Spacer()
+                Text("未来 30 天 · \(birthdays.count) 位")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(palette.tertiaryInk)
+            }
+
+            VStack(spacing: 7) {
+                ForEach(birthdays.prefix(3)) { item in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: item.displayName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                            Text("\(item.isLunar ? "农历" : "公历") \(item.dateLabel) · \(item.relativeDayLabel)")
+                                .font(.caption2)
+                                .foregroundStyle(item.daysUntil <= 2 ? Color.vermilion : palette.secondaryInk)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            guard !isBusy else { return }
+                            Haptics.tap()
+                            onDraftBirthdayWish(item)
+                        } label: {
+                            Text("拟祝福草稿")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.vermilion)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(palette.vermilionWash, in: Capsule())
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.95))
+                        .disabled(isBusy)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7.5)
+                    .background(palette.surfaceSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+            }
+        }
+    }
+
+    private func compactLifeSignalsBlock(_ signals: [LifeSignal]) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "waveform.path")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(slateAccent)
+                Text("作息锚点")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.secondaryInk)
+                Spacer()
+                Text("目标 \(rhythm.schedule.bedtimeLabel)–\(rhythm.schedule.wakeLabel)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(palette.tertiaryInk)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(signals) { signal in
+                    let isLate = rhythm.isLateNight(signal)
+                    HStack(spacing: 7) {
+                        Circle()
+                            .fill(isLate ? Color.amberWarm : slateAccent)
+                            .frame(width: 5.5, height: 5.5)
+                        Text(signal.timeLabel)
+                            .font(.caption2.weight(.medium).monospacedDigit())
+                            .foregroundStyle(palette.secondaryInk)
+                        Text(verbatim: signal.label)
+                            .font(.caption)
+                            .foregroundStyle(palette.ink.opacity(0.88))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        if isLate {
+                            Text("晚于就寝")
+                                .font(.caption2)
+                                .foregroundStyle(Color.amberWarm)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(palette.surfaceSoft.opacity(0.60), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+    }
+
+    private func compactOptInRow(
+        icon: String,
+        title: String,
+        busy: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.secondaryInk)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.secondaryInk)
+                    .lineLimit(1)
+                Spacer()
+                if busy {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Text("开启")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(palette.surface, in: Capsule())
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8.5)
+            .background(palette.surfaceSoft.opacity(0.70), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+    }
+
+    // MARK: - 3A. 待审阅 Section (Awaiting Review — Human Confirmation Only)
+
+    private func reviewTasksSection(_ items: [UltronTask]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            collapsibleSectionHeader(
+                title: "待审阅",
+                count: items.count,
+                isExpanded: isReviewExpanded,
+                accentColor: .amberWarm
+            ) {
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    isReviewExpanded.toggle()
+                }
+            }
+
+            if isReviewExpanded {
+                VStack(spacing: 8) {
+                    ForEach(items) { task in
+                        DuetSwipeableTaskRow(
+                            palette: palette,
+                            reduceMotion: reduceMotion,
+                            onComplete: { completeTask(task) },
+                            onTap: {
+                                Haptics.tap()
+                                selectedTaskForDetail = task
+                            }
+                        ) {
+                            reviewTaskRowContent(task)
+                        }
+                        .contextMenu {
+                            taskContextMenu(for: task)
+                        }
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    private func reviewTaskRowContent(_ task: UltronTask) -> some View {
+        let promptTag = Self.reviewPromptBadge(for: task)
+        let summaryText = task.trimmedNote ?? task.sourceLinePreview
+
+        return HStack(alignment: .top, spacing: 12) {
+            ZStack {
+                Circle()
+                    .stroke(Color.amberWarm.opacity(0.20), lineWidth: 2.0)
+                Circle()
+                    .trim(from: 0.08, to: 0.62)
+                    .stroke(
+                        Color.amberWarm,
+                        style: StrokeStyle(lineWidth: 2.0, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+            }
+            .frame(width: 18, height: 18)
+            .padding(.top, 2)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: task.trimmedTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .multilineTextAlignment(.leading)
+
+                    Spacer(minLength: 4)
+
+                    Text(Self.formatTaskRelativeTime(task.updatedAt))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(palette.tertiaryInk)
+                        .lineLimit(1)
+                }
+
+                HStack(spacing: 5) {
+                    Text(promptTag)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.amberWarm)
+                        .lineLimit(1)
+
+                    if let summaryText, !summaryText.isEmpty {
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(palette.tertiaryInk)
+                        Text(verbatim: summaryText)
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryInk)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else if selectedChannelID == nil,
+                              let ch = task.channelName, !ch.isEmpty {
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(palette.tertiaryInk)
+                        Text(verbatim: "#\(ch)")
+                            .font(.caption)
+                            .foregroundStyle(palette.tertiaryInk)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
+            if let sessionID = task.channelID, !sessionID.isEmpty, let onJumpToSession {
+                Button {
+                    Haptics.tap()
+                    onJumpToSession(sessionID)
+                } label: {
+                    Image(systemName: "arrow.up.forward")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryInk)
+                        .frame(width: 26, height: 26)
+                        .background(palette.surfaceSoft, in: Circle())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.92))
+                .accessibilityLabel("回到原对话")
+            }
+        }
+    }
+
+    // MARK: - 3B. 重要任务 Section (Local Tasks + Read-Only Synced Apple Reminders)
+
+    private func importantTasksSection(
+        localTasks: [UltronTask],
+        reminders: [ReminderDigest]
+    ) -> some View {
+        let totalCount = localTasks.count + reminders.count
+        let referenceDate = bridge.snapshot?.updatedAt ?? Date()
+        let visibleReminders = showAllReminders ? reminders : Array(reminders.prefix(8))
+
+        return VStack(alignment: .leading, spacing: 8) {
+            collapsibleSectionHeader(
+                title: "重要任务",
+                count: totalCount,
+                isExpanded: isImportantExpanded,
+                accentColor: nil
+            ) {
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    isImportantExpanded.toggle()
+                }
+            }
+
+            if isImportantExpanded {
+                VStack(spacing: 8) {
+                    ForEach(localTasks) { task in
+                        DuetSwipeableTaskRow(
+                            palette: palette,
+                            reduceMotion: reduceMotion,
+                            onComplete: { completeTask(task) },
+                            onTap: {
+                                Haptics.tap()
+                                selectedTaskForDetail = task
+                            }
+                        ) {
+                            importantTaskRowContent(task)
+                        }
+                        .contextMenu {
+                            taskContextMenu(for: task)
+                        }
+                    }
+
+                    ForEach(visibleReminders) { reminder in
+                        appleReminderRow(reminder, referenceDate: referenceDate)
+                    }
+
+                    if reminders.count > 8 {
+                        Button {
+                            Haptics.soft()
+                            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                showAllReminders.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(showAllReminders ? "收起部分 Apple 提醒" : "展开其余 \(reminders.count - 8) 条 Apple 提醒")
+                                    .font(.caption.weight(.medium))
+                                Image(systemName: showAllReminders ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                            }
+                            .foregroundStyle(palette.secondaryInk)
+                            .padding(.horizontal, 6)
+                            .padding(.top, 2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+
+    private func importantTaskRowContent(_ task: UltronTask) -> some View {
+        let showChannel = selectedChannelID == nil && task.channelName?.isEmpty == false
+
+        return HStack(alignment: .top, spacing: 12) {
+            Button {
+                completeTask(task)
+            } label: {
+                ZStack {
+                    Circle()
+                        .stroke(
+                            task.isStarred ? Color.amberWarm.opacity(0.75) : palette.tertiaryInk.opacity(0.45),
+                            lineWidth: 1.4
+                        )
+                    if task.isStarred {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Color.amberWarm)
+                    }
+                }
+                .frame(width: 18, height: 18)
+                .padding(.top, 2)
+                .contentShape(Rectangle().inset(by: -6))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("标记「\(task.trimmedTitle)」为完成")
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: task.trimmedTitle)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    Spacer(minLength: 4)
+
+                    Text(Self.formatTaskRelativeTime(task.updatedAt))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(palette.tertiaryInk)
+                        .lineLimit(1)
+                }
+
+                if task.dueLabel != nil || showChannel || task.trimmedNote != nil {
+                    HStack(spacing: 6) {
+                        if let due = task.dueLabel, !due.isEmpty {
+                            Text(verbatim: due)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(Color.vermilion.opacity(0.92))
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(palette.vermilionWash, in: Capsule())
+                        }
+
+                        if showChannel, let ch = task.channelName, !ch.isEmpty {
+                            Text(verbatim: "#\(ch)")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(palette.secondaryInk)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(palette.surfaceSoft, in: Capsule())
+                        }
+
+                        if let note = task.trimmedNote {
+                            Text(verbatim: note)
+                                .font(.caption)
+                                .foregroundStyle(palette.secondaryInk)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func appleReminderRow(_ item: ReminderDigest, referenceDate: Date) -> some View {
+        let dueText = item.dueLabel(relativeTo: referenceDate)
+        let isOverdue = dueText?.hasPrefix("已过期") == true
+
+        return Button {
+            Haptics.tap()
+            selectedReminderForDetail = item
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(item.isHighPriority ? Color.vermilion : palette.tertiaryInk.opacity(0.55))
+                        .frame(width: 7, height: 7)
+                }
+                .frame(width: 18, height: 18)
+                .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 3.5) {
+                    Text(verbatim: item.title)
+                        .font(.subheadline)
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    if let dueText {
+                        Text(dueText)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(isOverdue ? Color.amberWarm : palette.tertiaryInk)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                Text("Apple 提醒")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(palette.tertiaryInk)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3)
+                    .background(palette.surfaceSoft, in: Capsule())
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12.5)
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(palette.hairline, lineWidth: 0.65)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.985))
+    }
+
+    // MARK: - 3C. Healing Calm Empty State ("一切平静")
+
+    private var calmEmptyStateCard: some View {
+        let isSearching = !trimmedSearchQuery.isEmpty
+        let isFiltered = selectedChannelID != nil || taskFilter != .all
+
+        return VStack(spacing: 10) {
+            Image(systemName: isSearching ? "magnifyingglass" : "cloud")
+                .font(.system(size: 26, weight: .light))
+                .foregroundStyle(palette.tertiaryInk)
+                .padding(.bottom, 2)
+
+            Text(isSearching ? "未找到相关任务" : "一切平静")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(palette.ink.opacity(0.88))
+
+            Text(
+                isSearching
+                    ? "没有与「\(trimmedSearchQuery)」匹配的事项"
+                    : "目前没有需要处理的事项"
+            )
+            .font(.caption)
+            .foregroundStyle(palette.secondaryInk)
+            .multilineTextAlignment(.center)
+
+            if isSearching {
+                Button {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        searchQuery = ""
+                    }
+                } label: {
+                    Text("清空搜索")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.ink)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(palette.surfaceSoft, in: Capsule())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.96))
+                .padding(.top, 4)
+            } else if isFiltered {
+                Button {
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        selectedChannelID = nil
+                        taskFilter = .all
+                    }
+                } label: {
+                    Text("查看全部频道任务")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.secondaryInk)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(palette.surfaceSoft, in: Capsule())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.96))
+                .padding(.top, 4)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 40)
+        .background(
+            palette.surface.opacity(palette.isDark ? 0.35 : 0.45),
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(palette.hairline, lineWidth: 0.7)
+                .strokeBorder(
+                    palette.tertiaryInk.opacity(palette.isDark ? 0.32 : 0.28),
+                    style: StrokeStyle(lineWidth: 1.0, dash: [5.5, 5.0])
+                )
         )
     }
 
-    private var noWatchScheduleStrip: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "bed.double.fill")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(slateAccent)
+    // MARK: - 3D. 已解决 Section (Collapsed by Default, Supports Restore)
 
-            Text("目标作息 \(rhythm.schedule.bedtimeLabel) – \(rhythm.schedule.wakeLabel)")
-                .font(.caption.weight(.medium).monospacedDigit())
-                .foregroundStyle(palette.ink.opacity(0.88))
+    private func resolvedTasksSection(_ items: [UltronTask]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    isResolvedExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("已解决")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(palette.secondaryInk)
+                    Text("· \(items.count)")
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(palette.tertiaryInk)
+                        .contentTransition(.numericText(value: Double(items.count)))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryInk)
+                        .rotationEffect(.degrees(isResolvedExpanded ? 90 : 0))
+                    Spacer()
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
-            Spacer(minLength: 4)
+            if isResolvedExpanded {
+                VStack(spacing: 7) {
+                    ForEach(items) { task in
+                        HStack(alignment: .center, spacing: 11) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 16, weight: .regular))
+                                .foregroundStyle(Color.jade.opacity(0.68))
 
-            Text(rhythm.schedule.gentleReminderEnabled ? "夜间轻提醒已开" : "作息契约")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(rhythm.schedule.gentleReminderEnabled ? Color.jade : palette.tertiaryInk)
+                            Button {
+                                Haptics.tap()
+                                selectedTaskForDetail = task
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2.5) {
+                                    Text(verbatim: task.trimmedTitle)
+                                        .font(.subheadline)
+                                        .strikethrough(true, color: palette.tertiaryInk.opacity(0.65))
+                                        .foregroundStyle(palette.secondaryInk)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+
+                                    if let resolvedAt = task.resolvedAt {
+                                        Text("完成于 \(Self.formatTaskRelativeTime(resolvedAt))")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(palette.tertiaryInk)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Haptics.soft()
+                                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                    observedTasks.restoreStatus(task.id, to: .active)
+                                }
+                            } label: {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "arrow.uturn.backward")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text("恢复为未完成")
+                                        .font(.caption2.weight(.medium))
+                                }
+                                .foregroundStyle(palette.secondaryInk)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(palette.surfaceSoft, in: Capsule())
+                            }
+                            .buttonStyle(PressScaleStyle(scale: 0.95))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .background(
+                            palette.surface.opacity(palette.isDark ? 0.65 : 0.78),
+                            in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                .stroke(palette.hairline, lineWidth: 0.6)
+                        )
+                        .contextMenu {
+                            Button {
+                                Haptics.soft()
+                                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                    observedTasks.restoreStatus(task.id, to: .active)
+                                }
+                            } label: {
+                                Label("恢复为未完成", systemImage: "arrow.uturn.backward")
+                            }
+                            Button(role: .destructive) {
+                                Haptics.warning()
+                                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                    observedTasks.remove(task.id)
+                                }
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8.5)
-        .background(palette.surfaceSoft.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    // MARK: - Section Header, Context Menu, Completion & Local Undo Fallback
+
+    private func collapsibleSectionHeader(
+        title: String,
+        count: Int,
+        isExpanded: Bool,
+        accentColor: Color?,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let accentColor {
+                    Circle()
+                        .fill(accentColor)
+                        .frame(width: 6, height: 6)
+                }
+                Text(title)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(palette.secondaryInk)
+                Text("· \(count)")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(palette.tertiaryInk)
+                    .contentTransition(.numericText(value: Double(count)))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.tertiaryInk)
+                    .rotationEffect(.degrees(isExpanded ? 0 : -90))
+                Spacer()
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func taskContextMenu(for task: UltronTask) -> some View {
+        if let onDispatchTaskToUltron {
+            Button {
+                Haptics.tap()
+                onDispatchTaskToUltron(task)
+            } label: {
+                Label("交给 Ultron 处理", systemImage: "sparkles")
+            }
+        }
+
+        if let sessionID = task.channelID, !sessionID.isEmpty, let onJumpToSession {
+            Button {
+                Haptics.tap()
+                onJumpToSession(sessionID)
+            } label: {
+                Label("回到原对话", systemImage: "arrow.up.forward")
+            }
+        }
+
+        Button {
+            Haptics.soft()
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                observedTasks.toggleStar(task.id)
+            }
+        } label: {
+            Label(task.isStarred ? "取消标星" : "标星置顶", systemImage: task.isStarred ? "star.slash" : "star")
+        }
+
+        Button {
+            completeTask(task)
+        } label: {
+            Label("标记为完成", systemImage: "checkmark.circle")
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            Haptics.warning()
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                observedTasks.remove(task.id)
+            }
+        } label: {
+            Label("删除", systemImage: "trash")
+        }
+    }
+
+    private func completeTask(_ task: UltronTask) {
+        Haptics.success()
+        let oldStatus: UltronTaskStatus? = UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            observedTasks.markResolved(task.id)
+        }
+        guard let previousStatus = oldStatus else { return }
+
+        let title = task.trimmedTitle
+        let shortTitle = title.count > 16 ? String(title.prefix(15)) + "…" : title
+        let message = "已完成「\(shortTitle)」"
+        let undo: () -> Void = {
+            Haptics.soft()
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                observedTasks.restoreStatus(task.id, to: previousStatus)
+            }
+        }
+
+        if let onShowToast {
+            onShowToast(message, "撤销", undo)
+        } else {
+            presentLocalUndoToast(message: message, undo: undo)
+        }
+    }
+
+    private func presentLocalUndoToast(message: String, undo: @escaping () -> Void) {
+        localToastDismissTask?.cancel()
+        let toast = LocalUndoToast(message: message, undoAction: undo)
+        UltronMotion.perform(UltronMotion.toast, reduceMotion: reduceMotion) {
+            localUndoToast = toast
+        }
+        localToastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, localUndoToast?.id == toast.id else { return }
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                localUndoToast = nil
+            }
+        }
+    }
+
+    private func localUndoBanner(_ toast: LocalUndoToast) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.jade)
+            Text(toast.message)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            Button("撤销") {
+                localToastDismissTask?.cancel()
+                toast.undoAction()
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    localUndoToast = nil
+                }
+            }
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(Color.vermilion)
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(palette.surface, in: Capsule())
+        .overlay(
+            Capsule()
+                .stroke(palette.hairline, lineWidth: 0.7)
+        )
+        .shadow(color: palette.shadow, radius: 10, x: 0, y: 4)
+    }
+
+    // MARK: - Health Metric Tile Helpers
+
+    private struct HealthMetricTile: Identifiable {
+        let id: String
+        let label: String
+        let value: String
+        let unit: String
+        let detail: String?
+        let icon: String
+        let accent: Color
     }
 
     private func metricTileCard(_ tile: HealthMetricTile) -> some View {
-        VStack(alignment: .leading, spacing: 5.5) {
-            HStack(spacing: 5) {
+        VStack(alignment: .leading, spacing: 4.5) {
+            HStack(spacing: 4.5) {
                 Image(systemName: tile.icon)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(tile.accent)
                 Text(tile.label)
-                    .font(.caption.weight(.medium))
+                    .font(.caption2.weight(.medium))
                     .foregroundStyle(palette.secondaryInk)
                     .lineLimit(1)
             }
 
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(tile.value)
-                    .font(.title3.weight(.semibold).monospacedDigit())
+                    .font(.headline.weight(.semibold).monospacedDigit())
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                 Text(tile.unit)
-                    .font(.caption)
+                    .font(.caption2)
                     .foregroundStyle(palette.tertiaryInk)
                     .lineLimit(1)
             }
@@ -2823,701 +3973,9 @@ struct TodayHubView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 13)
-        .padding(.vertical, 11)
-        .background(
-            palette.surfaceSoft,
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-        )
-    }
-
-    // MARK: - Apple Calendar Section Card (with Meeting Load & Longest Free Block)
-
-    @ViewBuilder
-    private var calendarSectionCard: some View {
-        switch bridge.calendarAccess {
-        case .authorized:
-            let todayEvents = bridge.snapshot?.todayEvents ?? []
-            let tomorrowEvents = bridge.snapshot?.tomorrowEvents ?? []
-            let load = bridge.snapshot?.scheduleLoad
-
-            VStack(alignment: .leading, spacing: 14) {
-                sectionCardHeader(
-                    icon: "calendar",
-                    iconColor: .vermilion,
-                    iconWash: palette.vermilionWash,
-                    title: "Apple 日历",
-                    trailingText: todayEvents.isEmpty && tomorrowEvents.isEmpty
-                        ? "今明空闲"
-                        : "今日 \(todayEvents.count) 场"
-                )
-
-                if let load, (load.meetingMinutesToday > 0 || load.longestFreeBlockLabel != nil) {
-                    scheduleLoadStrip(load)
-                }
-
-                if todayEvents.isEmpty && tomorrowEvents.isEmpty {
-                    Text(bridge.isRefreshing && bridge.snapshot == nil
-                         ? "正在整理今明两天的日程…"
-                         : "今明两天暂无日程安排。")
-                        .font(.subheadline)
-                        .foregroundStyle(palette.tertiaryInk)
-                        .padding(.vertical, 4)
-                } else {
-                    if !todayEvents.isEmpty {
-                        VStack(alignment: .leading, spacing: 9) {
-                            Text("今天")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(palette.secondaryInk)
-
-                            ForEach(todayEvents) { event in
-                                calendarEventRow(event, emphasized: true)
-                            }
-                        }
-                    }
-
-                    if !tomorrowEvents.isEmpty {
-                        if !todayEvents.isEmpty {
-                            Divider()
-                                .overlay(palette.hairline)
-                        }
-                        VStack(alignment: .leading, spacing: 9) {
-                            Text("明天")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(palette.tertiaryInk)
-
-                            ForEach(tomorrowEvents) { event in
-                                calendarEventRow(event, emphasized: false)
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(16)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .stroke(palette.hairline, lineWidth: 0.7)
-            )
-
-        case .notDetermined:
-            optInBridgeCard(
-                icon: "calendar",
-                iconColor: .vermilion,
-                iconWash: palette.vermilionWash,
-                title: "Apple 日历",
-                description: "本机只读整理今明两天的起止时间、会议负荷与最长连续空闲块，自动剔除参会人、地点与备注。",
-                buttonTitle: "一键授权",
-                busy: requestingCalendar,
-                hint: ""
-            ) {
-                guard !requestingCalendar else { return }
-                Haptics.tap()
-                requestingCalendar = true
-                Task {
-                    await bridge.requestCalendarAccess()
-                    requestingCalendar = false
-                }
-            }
-
-        case .denied, .restricted, .unavailable:
-            manageBridgeCard(
-                icon: "calendar",
-                iconColor: .amberWarm,
-                iconWash: palette.amberWash,
-                title: "Apple 日历",
-                detail: "当前未开启日历只读权限，开启后将在此展示今明两天的真实日程与空闲窗口。"
-            )
-        }
-    }
-
-    private func scheduleLoadStrip(_ load: ScheduleLoadDigest) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if load.meetingMinutesToday > 0 {
-                HStack(spacing: 6) {
-                    Image(systemName: "clock")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.vermilion)
-                    Text("今日会议 \(load.meetingDurationLabel)")
-                        .font(.caption.weight(.medium).monospacedDigit())
-                        .foregroundStyle(palette.ink.opacity(0.90))
-                    if load.backToBackCount > 0 {
-                        Text("· \(load.backToBackCount) 组连续衔接")
-                            .font(.caption)
-                            .foregroundStyle(Color.amberWarm)
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-
-            if let freeBlock = load.longestFreeBlockLabel, !freeBlock.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "wind")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.jade)
-                    Text("最长空闲 \(freeBlock)")
-                        .font(.caption.weight(.medium).monospacedDigit())
-                        .foregroundStyle(Color.jade)
-                    Spacer(minLength: 0)
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9.5)
         .background(palette.surfaceSoft.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func calendarEventRow(_ event: CalendarEventDigest, emphasized: Bool) -> some View {
-        HStack(alignment: .center, spacing: 11) {
-            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                .fill(emphasized ? Color.vermilion : palette.tertiaryInk.opacity(0.45))
-                .frame(width: 3, height: 22)
-
-            Text(event.timeLabel)
-                .font(.caption.weight(.medium).monospacedDigit())
-                .foregroundStyle(emphasized ? Color.vermilion.opacity(0.92) : palette.secondaryInk)
-                .frame(minWidth: 74, alignment: .leading)
-
-            Text(verbatim: event.title)
-                .font(.subheadline.weight(emphasized ? .medium : .regular))
-                .foregroundStyle(emphasized ? palette.ink : palette.secondaryInk)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            palette.surfaceSoft.opacity(emphasized ? 0.85 : 0.55),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-    }
-
-    // MARK: - Apple Reminders Section Card
-
-    @ViewBuilder
-    private var remindersSectionCard: some View {
-        switch bridge.remindersAccess {
-        case .authorized:
-            let reminders = bridge.snapshot?.pendingReminders ?? []
-            let referenceDate = bridge.snapshot?.updatedAt ?? Date()
-            let visibleReminders = showAllReminders ? reminders : Array(reminders.prefix(8))
-            let overdueCount = bridge.snapshot?.scheduleLoad?.overdueReminderCount ?? 0
-            let trailingLabel: String = {
-                if reminders.isEmpty { return "已清零" }
-                if overdueCount > 0 { return "\(reminders.count) 项 · \(overdueCount) 项逾期" }
-                return "\(reminders.count) 项未完成"
-            }()
-
-            VStack(alignment: .leading, spacing: 14) {
-                sectionCardHeader(
-                    icon: "checklist",
-                    iconColor: .jade,
-                    iconWash: palette.jadeWash,
-                    title: "Apple 提醒事项",
-                    trailingText: trailingLabel
-                )
-
-                if reminders.isEmpty {
-                    Text(bridge.isRefreshing && bridge.snapshot == nil
-                         ? "正在整理未完成的提醒事项…"
-                         : "当前没有未完成的提醒事项。")
-                        .font(.subheadline)
-                        .foregroundStyle(palette.tertiaryInk)
-                        .padding(.vertical, 4)
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(visibleReminders) { item in
-                            reminderRow(item, referenceDate: referenceDate)
-                        }
-
-                        if reminders.count > 8 {
-                            Button {
-                                Haptics.soft()
-                                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                                    showAllReminders.toggle()
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(showAllReminders ? "收起部分提醒" : "展开其余 \(reminders.count - 8) 项待办")
-                                        .font(.caption.weight(.medium))
-                                    Image(systemName: showAllReminders ? "chevron.up" : "chevron.down")
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                }
-                                .foregroundStyle(palette.secondaryInk)
-                                .padding(.top, 4)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-            .padding(16)
-            .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .stroke(palette.hairline, lineWidth: 0.7)
-            )
-
-        case .notDetermined:
-            optInBridgeCard(
-                icon: "checklist",
-                iconColor: .jade,
-                iconWash: palette.jadeWash,
-                title: "Apple 提醒事项",
-                description: "本机只读整理未完成待办、截止时间与高优先级标记，方便随晨报与晚间卸载梳理重点。",
-                buttonTitle: "一键授权",
-                busy: requestingReminders,
-                hint: ""
-            ) {
-                guard !requestingReminders else { return }
-                Haptics.tap()
-                requestingReminders = true
-                Task {
-                    await bridge.requestRemindersAccess()
-                    requestingReminders = false
-                }
-            }
-
-        case .denied, .restricted, .unavailable:
-            manageBridgeCard(
-                icon: "checklist",
-                iconColor: .amberWarm,
-                iconWash: palette.amberWash,
-                title: "Apple 提醒事项",
-                detail: "当前未开启提醒事项只读权限，开启后将在此展示未完成的真实待办。"
-            )
-        }
-    }
-
-    private func reminderRow(_ item: ReminderDigest, referenceDate: Date) -> some View {
-        let dueText = item.dueLabel(relativeTo: referenceDate)
-        let isOverdue = dueText?.hasPrefix("已过期") == true
-
-        return HStack(alignment: .top, spacing: 10) {
-            Circle()
-                .fill(item.isHighPriority ? Color.vermilion : Color.jade.opacity(0.82))
-                .frame(width: 7, height: 7)
-                .padding(.top, 6)
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    if item.isHighPriority {
-                        Text("重要")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.vermilion)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(palette.vermilionWash, in: Capsule())
-                    }
-                    Text(verbatim: item.title)
-                        .font(.subheadline)
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-
-                if let dueText {
-                    Text(dueText)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(isOverdue ? Color.amberWarm : palette.tertiaryInk)
-                }
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(palette.surfaceSoft.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    // MARK: - Upcoming Birthdays Card (Contacts, Only Shown When Real Upcoming Birthdays Exist)
-
-    private func birthdaysSectionCard(_ birthdays: [UpcomingBirthdayDigest]) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
-            sectionCardHeader(
-                icon: "gift",
-                iconColor: .amberWarm,
-                iconWash: palette.amberWash,
-                title: "近期亲友生日",
-                trailingText: "未来 30 天 · \(birthdays.count) 位"
-            )
-
-            VStack(spacing: 9) {
-                ForEach(birthdays.prefix(4)) { item in
-                    HStack(alignment: .center, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text(verbatim: item.displayName)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(palette.ink)
-                                    .lineLimit(1)
-
-                                if let org = item.organization, !org.isEmpty {
-                                    Text(verbatim: org)
-                                        .font(.caption2)
-                                        .foregroundStyle(palette.tertiaryInk)
-                                        .lineLimit(1)
-                                }
-                            }
-
-                            HStack(spacing: 5.5) {
-                                Text(item.isLunar ? "农历" : "公历")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(item.isLunar ? Color.vermilion : palette.secondaryInk)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(
-                                        item.isLunar ? palette.vermilionWash : palette.surface,
-                                        in: Capsule()
-                                    )
-
-                                Text(verbatim: item.dateLabel)
-                                    .font(.caption)
-                                    .foregroundStyle(palette.secondaryInk)
-                                    .lineLimit(1)
-
-                                Text("·")
-                                    .font(.caption)
-                                    .foregroundStyle(palette.tertiaryInk)
-
-                                Text(item.relativeDayLabel)
-                                    .font(.caption.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(item.daysUntil <= 2 ? Color.vermilion : palette.ink.opacity(0.85))
-                                    .lineLimit(1)
-                            }
-                        }
-
-                        Spacer(minLength: 6)
-
-                        Button {
-                            guard !isBusy else { return }
-                            Haptics.tap()
-                            onDraftBirthdayWish(item)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "sparkles")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text("拟祝福草稿")
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(Color.vermilion)
-                            .padding(.horizontal, 10.5)
-                            .padding(.vertical, 6.5)
-                            .background(palette.vermilionWash, in: Capsule())
-                            .opacity(isBusy ? 0.55 : 1.0)
-                        }
-                        .buttonStyle(PressScaleStyle(scale: 0.95))
-                        .disabled(isBusy)
-                        .accessibilityLabel("为\(item.displayName)拟生日祝福草稿")
-                    }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 9.5)
-                    .background(palette.surfaceSoft.opacity(0.75), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                }
-            }
-        }
-        .padding(16)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(palette.hairline, lineWidth: 0.7)
-        )
-    }
-
-    // MARK: - Today Life Rhythm Signals Minimal Timeline (Only Shown When Real Signals Exist)
-
-    private func lifeSignalsSectionCard(_ signals: [LifeSignal]) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
-            sectionCardHeader(
-                icon: "waveform.path",
-                iconColor: slateAccent,
-                iconWash: slateAccent.opacity(palette.isDark ? 0.22 : 0.12),
-                title: "今日生活节律信号",
-                trailingText: "最近 \(signals.count) 条"
-            )
-
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(signals.enumerated()), id: \.element.id) { index, signal in
-                    let isLast = index == signals.count - 1
-                    let isLate = rhythm.isLateNight(signal)
-                    let dotColor: Color = {
-                        if isLate { return .amberWarm }
-                        switch signal.kind {
-                        case .wokeUp: return .jade
-                        case .focusChanged: return .vermilion
-                        default: return slateAccent
-                        }
-                    }()
-
-                    HStack(alignment: .top, spacing: 11) {
-                        VStack(spacing: 0) {
-                            Circle()
-                                .fill(dotColor)
-                                .frame(width: 7.5, height: 7.5)
-                                .padding(.top, 5.5)
-
-                            if !isLast {
-                                Rectangle()
-                                    .fill(palette.hairline)
-                                    .frame(width: 1)
-                                    .frame(minHeight: 22)
-                                    .padding(.vertical, 3)
-                            }
-                        }
-                        .frame(width: 10)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(signal.timeLabel)
-                                    .font(.caption.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(palette.secondaryInk)
-
-                                Image(systemName: signal.kind.icon)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(dotColor)
-
-                                Text(verbatim: signal.label)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(palette.ink)
-                                    .lineLimit(1)
-
-                                Spacer(minLength: 4)
-
-                                if isLate {
-                                    Text("晚于就寝")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(Color.amberWarm)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(palette.amberWash, in: Capsule())
-                                }
-                            }
-
-                            if let note = signal.note, !note.isEmpty {
-                                Text(verbatim: note)
-                                    .font(.caption)
-                                    .foregroundStyle(palette.tertiaryInk)
-                                    .lineLimit(2)
-                            }
-                        }
-                        .padding(.bottom, isLast ? 0 : 10)
-                    }
-                }
-            }
-            .padding(.horizontal, 4)
-        }
-        .padding(16)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(palette.hairline, lineWidth: 0.7)
-        )
-    }
-
-    // MARK: - Quiet Capabilities Footer
-
-    private var quietCapabilitiesFooter: some View {
-        Button {
-            Haptics.tap()
-            onOpenCapabilities()
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "hand.raised")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(palette.secondaryInk)
-                Text("管理 6 项端侧能力、作息契约与快捷指令自动化")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(palette.secondaryInk)
-                    .lineLimit(1)
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.tertiaryInk)
-            }
-            .padding(.horizontal, 15)
-            .padding(.vertical, 13)
-            .background(palette.surface.opacity(0.75), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(palette.hairline, lineWidth: 0.65)
-            )
-        }
-        .buttonStyle(PressScaleStyle(scale: 0.98))
-    }
-
-    // MARK: - Shared Card Building Blocks
-
-    private func sectionCardHeader(
-        icon: String,
-        iconColor: Color,
-        iconWash: Color,
-        title: String,
-        trailingText: String
-    ) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 14.5, weight: .semibold))
-                .foregroundStyle(iconColor)
-                .frame(width: 30, height: 30)
-                .background(iconWash, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(palette.ink)
-
-            Spacer(minLength: 8)
-
-            Text(trailingText)
-                .font(.caption.weight(.medium).monospacedDigit())
-                .foregroundStyle(palette.tertiaryInk)
-        }
-    }
-
-    private func optInBridgeCard(
-        icon: String,
-        iconColor: Color,
-        iconWash: Color,
-        title: String,
-        description: String,
-        buttonTitle: String,
-        busy: Bool,
-        hint: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(iconColor)
-                    .frame(width: 34, height: 34)
-                    .background(iconWash, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(palette.ink)
-                    Text("尚未授权 · 本机只读")
-                        .font(.caption2)
-                        .foregroundStyle(palette.tertiaryInk)
-                }
-
-                Spacer(minLength: 8)
-
-                Button(action: action) {
-                    HStack(spacing: 5) {
-                        if busy {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(.white)
-                        }
-                        Text(buttonTitle)
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6.5)
-                    .background(Color.vermilion, in: Capsule())
-                }
-                .buttonStyle(PressScaleStyle(scale: 0.95))
-                .disabled(busy)
-            }
-
-            Text(description)
-                .font(.footnote)
-                .foregroundStyle(palette.secondaryInk)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if !hint.isEmpty {
-                gentleHintBanner(hint)
-            }
-        }
-        .padding(16)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(palette.hairline, lineWidth: 0.7)
-        )
-    }
-
-    private func manageBridgeCard(
-        icon: String,
-        iconColor: Color,
-        iconWash: Color,
-        title: String,
-        detail: String
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(iconColor)
-                    .frame(width: 34, height: 34)
-                    .background(iconWash, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(palette.ink)
-
-                Spacer(minLength: 8)
-
-                Button {
-                    Haptics.tap()
-                    onOpenCapabilities()
-                } label: {
-                    Text("前往管理")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Color.amberWarm)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(palette.amberWash, in: Capsule())
-                }
-                .buttonStyle(PressScaleStyle(scale: 0.95))
-            }
-
-            Text(detail)
-                .font(.caption)
-                .foregroundStyle(palette.secondaryInk)
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(16)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(palette.hairline, lineWidth: 0.7)
-        )
-    }
-
-    private func gentleHintBanner(_ text: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "info.circle")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color.amberWarm)
-                .padding(.top, 1)
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(palette.secondaryInk)
-                .lineSpacing(2.5)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.amberWash, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-    }
-
-    private struct HealthMetricTile: Identifiable {
-        let id: String
-        let label: String
-        let value: String
-        let unit: String
-        let detail: String?
-        let icon: String
-        let accent: Color
     }
 
     private func watchHealthMetricTiles(for health: HealthDigest) -> [HealthMetricTile] {
@@ -3631,21 +4089,145 @@ struct TodayHubView: View {
                     accent: .vermilion
                 )
             )
-        } else if let kcal = health.activeKilocalories, tiles.count < 4 {
+        }
+
+        return tiles
+    }
+
+    private func noWatchMetricTiles(
+        health: HealthDigest?,
+        lateAnchor: (timestamp: Date, minutesPastBedtime: Int, label: String)?
+    ) -> [HealthMetricTile] {
+        var tiles: [HealthMetricTile] = []
+
+        if let anchor = lateAnchor {
+            let detail = anchor.minutesPastBedtime >= 10
+                ? "较目标晚 \(Self.formatCompactMinutes(anchor.minutesPastBedtime))"
+                : anchor.label
             tiles.append(
                 HealthMetricTile(
-                    id: "energy",
-                    label: "活动消耗",
-                    value: HealthDigest.formatInteger(kcal),
-                    unit: "千卡",
-                    detail: nil,
-                    icon: "flame.fill",
+                    id: "late-anchor",
+                    label: "昨夜作息锚点",
+                    value: Self.formatHourMinute(anchor.timestamp),
+                    unit: "晚睡",
+                    detail: detail,
+                    icon: "moon.stars.fill",
                     accent: .amberWarm
                 )
             )
         }
 
+        if let steps = health?.todaySteps {
+            let detail = health?.activeKilocalories.map { "消耗 \(HealthDigest.formatInteger($0)) 千卡" } ?? "iPhone 计步"
+            tiles.append(
+                HealthMetricTile(
+                    id: "steps",
+                    label: "今日步数",
+                    value: HealthDigest.formatInteger(steps),
+                    unit: "步",
+                    detail: detail,
+                    icon: "figure.walk",
+                    accent: .jade
+                )
+            )
+        }
+
+        if tiles.count < 2 && (lateAnchor != nil || health?.todaySteps != nil || !rhythm.effectiveSignals.isEmpty) {
+            tiles.append(
+                HealthMetricTile(
+                    id: "bedtime-target",
+                    label: "目标就寝",
+                    value: rhythm.schedule.bedtimeLabel,
+                    unit: "熄屏",
+                    detail: "起床 \(rhythm.schedule.wakeLabel)",
+                    icon: "bed.double.fill",
+                    accent: slateAccent
+                )
+            )
+        }
+
         return tiles
+    }
+
+    // MARK: - Formatting & Time Helpers
+
+    private static func filterMenuTitle(for kind: TaskFilterKind) -> String {
+        switch kind {
+        case .all: return "全部"
+        case .important: return "重要任务"
+        case .awaitingReview: return "待审阅"
+        }
+    }
+
+    private static func reviewPromptBadge(for task: UltronTask) -> String {
+        let joined = [task.title, task.note ?? "", task.sourceLinePreview ?? ""].joined(separator: " ")
+        if joined.contains("输入") || joined.contains("补充") || joined.contains("澄清") || joined.contains("?") || joined.contains("？") {
+            return "需要您输入"
+        }
+        return "待您确认"
+    }
+
+    private static func compactFreeBlockPhrase(_ label: String) -> String {
+        if let open = label.firstIndex(of: "（"),
+           let close = label[label.index(after: open)...].firstIndex(of: "）") {
+            let rawDuration = String(label[label.index(after: open)..<close])
+                .replacingOccurrences(of: " 小时", with: "h")
+                .replacingOccurrences(of: "小时", with: "h")
+                .replacingOccurrences(of: " 分钟", with: "m")
+                .replacingOccurrences(of: "分钟", with: "m")
+                .replacingOccurrences(of: " 分", with: "m")
+                .replacingOccurrences(of: " ", with: "")
+            if !rawDuration.isEmpty {
+                return "今日 \(rawDuration) 完整空档"
+            }
+        }
+        return "空档 \(label)"
+    }
+
+    private static func isWithinEveningWindow(
+        schedule: SleepSchedule,
+        now: Date,
+        calendar: Calendar = .current
+    ) -> Bool {
+        if schedule.isWithinLateNightWindow(now, calendar: calendar) {
+            return true
+        }
+        let comps = calendar.dateComponents([.hour, .minute], from: now)
+        guard let hour = comps.hour, let minute = comps.minute else { return false }
+        let currentMinutes = hour * 60 + minute
+        let bedtime = ((schedule.bedtimeMinutes % 1440) + 1440) % 1440
+        guard bedtime >= 18 * 60 || bedtime < 5 * 60 else { return false }
+        let eveningStart = (bedtime - 120 + 1440) % 1440
+        if eveningStart < bedtime {
+            return currentMinutes >= eveningStart && currentMinutes < bedtime
+        } else {
+            return currentMinutes >= eveningStart || currentMinutes < bedtime
+        }
+    }
+
+    private static func formatTaskRelativeTime(
+        _ date: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let elapsed = now.timeIntervalSince(date)
+        if elapsed >= 0 && elapsed < 60 {
+            return "刚刚"
+        }
+        if elapsed >= 60 && elapsed < 3600 {
+            let mins = max(1, Int(elapsed / 60))
+            return "\(mins)分钟"
+        }
+        if calendar.isDateInToday(date) {
+            return "今天 \(formatHourMinute(date))"
+        }
+        if calendar.isDateInYesterday(date) {
+            return "昨天 \(formatHourMinute(date))"
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_Hans_CN")
+        formatter.dateFormat = "M月d日"
+        return formatter.string(from: date)
     }
 
     private static func formatHourMinute(_ date: Date) -> String {
@@ -3665,31 +4247,624 @@ struct TodayHubView: View {
     }
 }
 
-// MARK: - Memory Hub View (Primary Stage Full-Canvas "记忆" Tab)
+// MARK: - Claude Duet Right-Swipe-to-Complete Interactive Teaching Row
 
+private struct DuetSwipeableTaskRow<Content: View>: View {
+    let palette: UltronPalette
+    let reduceMotion: Bool
+    let onComplete: () -> Void
+    let onTap: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    @State private var dragOffset: CGFloat = 0
+    @State private var swipeIntentHorizontal: Bool? = nil
+    @State private var crossedThreshold = false
+
+    private let completeThreshold: CGFloat = 92
+
+    private var isTeachingVisible: Bool {
+        dragOffset > 14
+    }
+
+    private var isReadyToComplete: Bool {
+        dragOffset >= completeThreshold
+    }
+
+    private var mintTrackFill: Color {
+        if isReadyToComplete {
+            return palette.isDark
+                ? Color(red: 0.20, green: 0.48, blue: 0.37)
+                : Color(red: 0.20, green: 0.57, blue: 0.43)
+        }
+        return palette.isDark
+            ? Color(red: 0.14, green: 0.31, blue: 0.25)
+            : Color(red: 0.85, green: 0.945, blue: 0.895)
+    }
+
+    private var mintLabelColor: Color {
+        if isReadyToComplete {
+            return .white
+        }
+        return palette.isDark
+            ? Color(red: 0.62, green: 0.86, blue: 0.75)
+            : Color(red: 0.16, green: 0.47, blue: 0.36)
+    }
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            if dragOffset > 1 {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .scaleEffect(isReadyToComplete ? 1.08 : 0.92)
+                    Text("标记为完成")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(mintLabelColor)
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .background(mintTrackFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .opacity(min(1.0, Double(dragOffset / 34.0)))
+            }
+
+            Button {
+                guard dragOffset < 4 else { return }
+                onTap()
+            } label: {
+                ZStack(alignment: .leading) {
+                    content()
+                        .opacity(isTeachingVisible ? 0 : 1)
+
+                    if isTeachingVisible {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(isReadyToComplete ? "松手即可标记为完成" : "向右滑动可标记为完成")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(isReadyToComplete ? Color.jade : palette.ink)
+                            Text("或向左滑动保持未完成")
+                                .font(.caption)
+                                .foregroundStyle(palette.secondaryInk)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .transition(.opacity)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12.5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(
+                            isReadyToComplete ? Color.jade.opacity(0.45) : palette.hairline,
+                            lineWidth: isReadyToComplete ? 0.9 : 0.65
+                        )
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .offset(x: dragOffset)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 14, coordinateSpace: .local)
+                .onChanged { value in
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+
+                    if swipeIntentHorizontal == nil {
+                        if abs(dx) > abs(dy) * 1.25 && dx > 0 {
+                            swipeIntentHorizontal = true
+                        } else if abs(dy) > abs(dx) || dx < -8 {
+                            swipeIntentHorizontal = false
+                        } else {
+                            return
+                        }
+                    }
+
+                    guard swipeIntentHorizontal == true else { return }
+
+                    let clamped: CGFloat
+                    if dx <= 0 {
+                        clamped = 0
+                    } else if dx <= 145 {
+                        clamped = dx
+                    } else {
+                        clamped = 145 + (dx - 145) * 0.28
+                    }
+                    dragOffset = clamped
+
+                    let nowOver = clamped >= completeThreshold
+                    if nowOver != crossedThreshold {
+                        crossedThreshold = nowOver
+                        if nowOver {
+                            Haptics.soft()
+                        }
+                    }
+                }
+                .onEnded { value in
+                    defer {
+                        swipeIntentHorizontal = nil
+                        crossedThreshold = false
+                    }
+                    guard swipeIntentHorizontal == true else { return }
+
+                    let predictedX = value.predictedEndTranslation.width
+                    let shouldComplete = dragOffset >= completeThreshold
+                        || (dragOffset >= 58 && predictedX >= 135)
+
+                    if shouldComplete {
+                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            dragOffset = 0
+                        }
+                        onComplete()
+                    } else {
+                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            dragOffset = 0
+                        }
+                    }
+                }
+        )
+    }
+}
+
+// MARK: - Task Detail Sheet
+
+private struct UltronTaskDetailSheet: View {
+    let task: UltronTask
+    let channelProfile: ChannelProfile?
+    let onDispatchToUltron: ((UltronTask) -> Void)?
+    let onJumpToSession: ((String) -> Void)?
+    let onToggleStar: () -> Void
+    let onMarkResolved: () -> Void
+    let onRestore: () -> Void
+    let onDelete: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+
+    private var palette: UltronPalette { UltronPalette(scheme: scheme) }
+
+    private var statusBadgeText: String {
+        switch task.status {
+        case .awaitingReview: return "待审阅"
+        case .active: return "重要任务"
+        case .resolved: return "已解决"
+        }
+    }
+
+    private var statusBadgeColor: Color {
+        switch task.status {
+        case .awaitingReview: return .amberWarm
+        case .active: return palette.secondaryInk
+        case .resolved: return .jade
+        }
+    }
+
+    private var formattedCreatedDate: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_Hans_CN")
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter.string(from: task.createdAt)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Text(statusBadgeText)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(statusBadgeColor)
+                                .padding(.horizontal, 8.5)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    task.status == .awaitingReview
+                                        ? palette.amberWash
+                                        : (task.status == .resolved ? palette.jadeWash : palette.surfaceSoft),
+                                    in: Capsule()
+                                )
+
+                            Spacer()
+
+                            if task.status != .resolved {
+                                Button {
+                                    onToggleStar()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: task.isStarred ? "star.fill" : "star")
+                                            .font(.system(size: 12, weight: .semibold))
+                                        Text(task.isStarred ? "已标星" : "标星")
+                                            .font(.caption.weight(.medium))
+                                    }
+                                    .foregroundStyle(task.isStarred ? Color.amberWarm : palette.secondaryInk)
+                                    .padding(.horizontal, 9.5)
+                                    .padding(.vertical, 4.5)
+                                    .background(
+                                        task.isStarred ? palette.amberWash : palette.surfaceSoft,
+                                        in: Capsule()
+                                    )
+                                }
+                                .buttonStyle(PressScaleStyle(scale: 0.95))
+                            }
+                        }
+
+                        Text(verbatim: task.trimmedTitle)
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(palette.ink)
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if let note = task.trimmedNote {
+                            Text(verbatim: note)
+                                .font(.subheadline)
+                                .foregroundStyle(palette.secondaryInk)
+                                .lineSpacing(3.5)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if let snippet = task.sourceLinePreview,
+                           !snippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                           snippet != task.trimmedNote {
+                            Text(verbatim: snippet)
+                                .font(.caption)
+                                .foregroundStyle(palette.secondaryInk)
+                                .lineSpacing(3)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(palette.codeSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                    }
+                    .padding(16)
+                    .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(palette.hairline, lineWidth: 0.65)
+                    )
+
+                    VStack(spacing: 0) {
+                        detailMetadataRow(label: "关联频道") {
+                            HStack(spacing: 6) {
+                                if let profile = channelProfile {
+                                    ChannelIconBadge(icon: profile.icon, tint: profile.tint, size: 20, isCircular: true)
+                                    Text(verbatim: profile.trimmedName.isEmpty ? "关联频道" : profile.trimmedName)
+                                        .font(.subheadline)
+                                        .foregroundStyle(palette.ink)
+                                } else if let name = task.channelName, !name.isEmpty {
+                                    Text(verbatim: "#\(name)")
+                                        .font(.subheadline)
+                                        .foregroundStyle(palette.ink)
+                                } else {
+                                    Text("未关联频道")
+                                        .font(.subheadline)
+                                        .foregroundStyle(palette.tertiaryInk)
+                                }
+                            }
+                        }
+
+                        if let due = task.dueLabel, !due.isEmpty {
+                            Rectangle()
+                                .fill(palette.hairline)
+                                .frame(height: 0.6)
+                                .padding(.leading, 16)
+
+                            detailMetadataRow(label: "时间提示") {
+                                Text(verbatim: due)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(Color.vermilion)
+                            }
+                        }
+
+                        Rectangle()
+                            .fill(palette.hairline)
+                            .frame(height: 0.6)
+                            .padding(.leading, 16)
+
+                        detailMetadataRow(label: "创建时间") {
+                            Text(formattedCreatedDate)
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(palette.secondaryInk)
+                        }
+                    }
+                    .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(palette.hairline, lineWidth: 0.65)
+                    )
+
+                    VStack(spacing: 10) {
+                        if let onDispatchToUltron {
+                            Button {
+                                Haptics.tap()
+                                dismiss()
+                                onDispatchToUltron(task)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkles")
+                                        .font(.subheadline.weight(.semibold))
+                                    Text("交给 Ultron 处理")
+                                        .font(.subheadline.weight(.semibold))
+                                }
+                                .foregroundStyle(Color.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(Color.vermilion, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                            }
+                            .buttonStyle(PressScaleStyle(scale: 0.98))
+                        }
+
+                        if let sessionID = task.channelID, !sessionID.isEmpty, let onJumpToSession {
+                            Button {
+                                Haptics.tap()
+                                dismiss()
+                                onJumpToSession(sessionID)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.up.forward")
+                                        .font(.subheadline.weight(.medium))
+                                    Text("回到原对话")
+                                        .font(.subheadline.weight(.medium))
+                                }
+                                .foregroundStyle(palette.ink)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12.5)
+                                .background(palette.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                        .stroke(palette.hairline, lineWidth: 0.65)
+                                )
+                            }
+                            .buttonStyle(PressScaleStyle(scale: 0.98))
+                        }
+
+                        Button {
+                            dismiss()
+                            if task.status == .resolved {
+                                onRestore()
+                            } else {
+                                onMarkResolved()
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: task.status == .resolved ? "arrow.uturn.backward" : "checkmark")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(task.status == .resolved ? "恢复为未完成" : "标记为完成")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .foregroundStyle(task.status == .resolved ? palette.ink : Color.jade)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12.5)
+                            .background(
+                                task.status == .resolved ? palette.surface : palette.jadeWash,
+                                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .stroke(
+                                        task.status == .resolved ? palette.hairline : Color.jade.opacity(0.22),
+                                        lineWidth: 0.65
+                                    )
+                            )
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.98))
+
+                        Button(role: .destructive) {
+                            dismiss()
+                            onDelete()
+                        } label: {
+                            Text("删除")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Color.vermilion.opacity(0.92))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 28)
+            }
+            .ultronScrollEdgeSoft(.vertical)
+            .background(palette.paper.ignoresSafeArea())
+            .navigationTitle("任务详情")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        Haptics.tap()
+                        dismiss()
+                    }
+                    .foregroundStyle(palette.ink)
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        #endif
+        .presentationDragIndicator(.visible)
+        .modifier(CapabilitiesSheetModifier())
+    }
+
+    private func detailMetadataRow<Trailing: View>(
+        label: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .font(.subheadline)
+                .foregroundStyle(palette.secondaryInk)
+            Spacer(minLength: 8)
+            trailing()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12.5)
+    }
+}
+
+// MARK: - Read-Only Apple Reminder Detail Sheet
+
+private struct AppleReminderDetailSheet: View {
+    let reminder: ReminderDigest
+    let referenceDate: Date
+    let onDispatchToUltron: ((UltronTask) -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+
+    private var palette: UltronPalette { UltronPalette(scheme: scheme) }
+
+    var body: some View {
+        let dueText = reminder.dueLabel(relativeTo: referenceDate)
+
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("Apple 提醒事项")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(palette.secondaryInk)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(palette.surfaceSoft, in: Capsule())
+
+                        if reminder.isHighPriority {
+                            Text("高优先级")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.vermilion)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(palette.vermilionWash, in: Capsule())
+                        }
+                    }
+
+                    Text(verbatim: reminder.title)
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let dueText {
+                        Text("截止：\(dueText)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(dueText.hasPrefix("已过期") ? Color.amberWarm : palette.secondaryInk)
+                    }
+
+                    Text("Ultron 仅在本机只读同步 Apple 提醒事项，不会改写你的系统提醒库；如需勾选完成请前往「提醒事项」App。")
+                        .font(.caption)
+                        .foregroundStyle(palette.tertiaryInk)
+                        .lineSpacing(3)
+                        .padding(.top, 2)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(palette.hairline, lineWidth: 0.65)
+                )
+
+                if let onDispatchToUltron {
+                    Button {
+                        Haptics.tap()
+                        let ephemeralTask = UltronTask(
+                            title: reminder.title,
+                            note: "来自 Apple 提醒事项（本机只读同步）",
+                            status: .active,
+                            dueLabel: dueText,
+                            isStarred: reminder.isHighPriority
+                        )
+                        dismiss()
+                        onDispatchToUltron(ephemeralTask)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .font(.subheadline.weight(.semibold))
+                            Text("交给 Ultron 协助梳理")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundStyle(Color.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(Color.vermilion, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    }
+                    .buttonStyle(PressScaleStyle(scale: 0.98))
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+            .background(palette.paper.ignoresSafeArea())
+            .navigationTitle("提醒事项")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") {
+                        Haptics.tap()
+                        dismiss()
+                    }
+                    .foregroundStyle(palette.ink)
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.fraction(0.42), .medium])
+        #endif
+        .presentationDragIndicator(.visible)
+        .modifier(CapabilitiesSheetModifier())
+    }
+}
+
+// MARK: - Memory Hub View / MemoryLedgerView (Dot-Style Chronicle Timeline + Category Ledger)
+
+typealias MemoryLedgerView = MemoryHubView
+
+@MainActor
 struct MemoryHubView: View {
     @ObservedObject var memory: MemoryStore
     var addRequestTrigger: Int = 0
     var scrollDisabled: Bool = false
     var onScrollMetricsChange: ((HubScrollMetrics) -> Void)? = nil
 
+    @ObservedObject private var observedRhythm: LifeRhythmStore
+    private let hasExternalRhythm: Bool
+    private let onAskAboutMemory: ((MemoryEntry) -> Void)?
+
+    private static let fallbackRhythm = LifeRhythmStore(inMemory: true)
+
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var displayMode: MemoryDisplayMode
     @State private var selectedCategory: MemoryCategory? = nil
     @State private var editorMode: MemoryEditorMode? = nil
     @State private var showSnippetPreview = false
+    @State private var expandedProvenanceIDs: Set<UUID> = []
 
     init(
         memory: MemoryStore,
         addRequestTrigger: Int = 0,
         scrollDisabled: Bool = false,
-        onScrollMetricsChange: ((HubScrollMetrics) -> Void)? = nil
+        onScrollMetricsChange: ((HubScrollMetrics) -> Void)? = nil,
+        lifeRhythm: LifeRhythmStore? = nil,
+        onAskAboutMemory: ((MemoryEntry) -> Void)? = nil,
+        initialDisplayMode: MemoryDisplayMode = .chronicle
     ) {
         self.memory = memory
         self.addRequestTrigger = addRequestTrigger
         self.scrollDisabled = scrollDisabled
         self.onScrollMetricsChange = onScrollMetricsChange
+        self._observedRhythm = ObservedObject(wrappedValue: lifeRhythm ?? Self.fallbackRhythm)
+        self.hasExternalRhythm = lifeRhythm != nil
+        self.onAskAboutMemory = onAskAboutMemory
+        self._displayMode = State(initialValue: initialDisplayMode)
     }
 
     private var palette: UltronPalette { UltronPalette(scheme: scheme) }
@@ -3702,38 +4877,49 @@ struct MemoryHubView: View {
         memory.enabledEntries.count
     }
 
+    private var chronicleSections: [ChronicleSection] {
+        memory.chronicleSections()
+    }
+
+    private var thisWeekRhythmCue: String? {
+        guard hasExternalRhythm || !observedRhythm.effectiveSignals.isEmpty else { return nil }
+        if let summary = observedRhythm.todaySummaryLine(), !summary.isEmpty {
+            return summary
+        }
+        let recent = observedRhythm.recentSignals(limit: 2)
+        guard !recent.isEmpty else { return nil }
+        return recent.map(\.compactDescription).joined(separator: " · ")
+    }
+
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 18) {
                 mastheadSection
-                if let snippet = memory.activeContextSnippet() {
-                    plaintextPreviewCard(snippet)
+                monochromeModeSegment
+
+                if displayMode == .chronicle {
+                    chronicleContent
+                        .transition(.opacity)
+                } else {
+                    categoryContent
+                        .transition(.opacity)
                 }
-                categoryFilterStrip
-                entriesSection
             }
             .frame(maxWidth: 740, alignment: .leading)
             .padding(.horizontal, 20)
-            .padding(.top, 14)
-            .padding(.bottom, 44)
+            .padding(.top, 12)
+            .padding(.bottom, 108)
             .frame(maxWidth: .infinity)
         }
         .scrollDisabled(scrollDisabled)
         .ultronScrollEdgeSoft(.vertical)
         .modifier(HubScrollTrackerModifier(onMetricsChange: onScrollMetricsChange))
         .background(palette.paper.ignoresSafeArea())
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: selectedCategory
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: memory.entries
-        )
-        .animation(
-            UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
-            value: showSnippetPreview
-        )
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: displayMode)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: selectedCategory)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: memory.entries)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: showSnippetPreview)
+        .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: expandedProvenanceIDs)
         .onChange(of: addRequestTrigger) { _, _ in
             Haptics.tap()
             editorMode = .create(defaultCategory: selectedCategory ?? .style)
@@ -3761,7 +4947,7 @@ struct MemoryHubView: View {
         }
     }
 
-    // MARK: - Masthead
+    // MARK: - Masthead & Minimalist Monochrome Mode Switch
 
     private var mastheadSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -3770,7 +4956,7 @@ struct MemoryHubView: View {
                     Image(systemName: "lock.shield")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(Color.vermilion)
-                    Text("本机透明账本")
+                    Text("本机活记忆")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(palette.secondaryInk)
                 }
@@ -3791,7 +4977,7 @@ struct MemoryHubView: View {
 
             HStack(alignment: .center, spacing: 12) {
                 Text("关于我")
-                    .font(.system(size: 31, weight: .semibold, design: .serif))
+                    .font(.system(size: 30, weight: .semibold, design: .serif))
                     .foregroundStyle(palette.ink)
 
                 Spacer()
@@ -3800,29 +4986,27 @@ struct MemoryHubView: View {
                     Haptics.tap()
                     editorMode = .create(defaultCategory: selectedCategory ?? .style)
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4.5) {
                         Image(systemName: "plus")
                             .font(.system(size: 11.5, weight: .semibold))
-                        Text("添加偏好")
+                        Text("添加")
                             .font(.caption.weight(.semibold))
                     }
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 7.5)
-                    .background(Color.vermilion, in: Capsule())
-                    .shadow(
-                        color: Color.vermilion.opacity(palette.isDark ? 0.28 : 0.18),
-                        radius: 8,
-                        x: 0,
-                        y: 3
+                    .foregroundStyle(palette.ink)
+                    .padding(.horizontal, 12.5)
+                    .padding(.vertical, 7)
+                    .background(palette.surface, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(palette.hairline, lineWidth: 0.7)
                     )
                 }
                 .buttonStyle(PressScaleStyle(scale: 0.95))
-                .accessibilityLabel("新增个人偏好")
+                .accessibilityLabel("新增个人记忆或规则")
             }
 
-            Text("每条偏好仅存于本机并由你逐条开关，绝不后台静默上传；开启后可在对话或今日晨报中一键附带给 Hermes。")
-                .font(.subheadline)
+            Text("所有记忆与行为规则仅存在这台设备本地，可随时追溯来源、逐条开关或撤销。")
+                .font(.footnote)
                 .foregroundStyle(palette.secondaryInk)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3830,7 +5014,418 @@ struct MemoryHubView: View {
         .padding(.top, 2)
     }
 
-    // MARK: - WYSIWYG Plaintext Preview Card
+    private var monochromeModeSegment: some View {
+        HStack(spacing: 4) {
+            ForEach(MemoryDisplayMode.allCases) { mode in
+                let isSelected = displayMode == mode
+                Button {
+                    guard displayMode != mode else { return }
+                    Haptics.soft()
+                    UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                        displayMode = mode
+                    }
+                } label: {
+                    HStack(spacing: 5.5) {
+                        Image(systemName: mode.icon)
+                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                        Text(mode.title)
+                            .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                    }
+                    .foregroundStyle(isSelected ? palette.ink : palette.secondaryInk)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(palette.surface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .stroke(palette.hairline, lineWidth: 0.6)
+                                )
+                                .shadow(color: palette.contactShadow, radius: 3, x: 0, y: 1)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+            }
+        }
+        .padding(3.5)
+        .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 0.6)
+        )
+    }
+
+    // MARK: - Mode 1: Dot-Style Chronicle Timeline
+
+    @ViewBuilder
+    private var chronicleContent: some View {
+        let sections = chronicleSections
+
+        if sections.isEmpty {
+            VStack(spacing: 14) {
+                if let rhythmCue = thisWeekRhythmCue {
+                    chronicleRhythmBadge(rhythmCue)
+                        .padding(.bottom, 4)
+                }
+
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 24, weight: .light))
+                    .foregroundStyle(palette.tertiaryInk)
+                    .frame(width: 50, height: 50)
+                    .background(palette.surfaceSoft, in: Circle())
+
+                VStack(spacing: 5) {
+                    Text("时间线刚刚开始")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.ink)
+                    Text("随对话轻点采纳，或手动写下沟通习惯、作息与边界，这里会慢慢长成你的个人年表。")
+                        .font(.footnote)
+                        .foregroundStyle(palette.secondaryInk)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(3)
+                }
+
+                Button {
+                    Haptics.tap()
+                    editorMode = .create(defaultCategory: .style)
+                } label: {
+                    Label("写下第一条记忆", systemImage: "plus")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(Color.vermilion, in: Capsule())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.96))
+                .padding(.top, 2)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 22)
+            .padding(.vertical, 30)
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(palette.hairline, lineWidth: 0.65)
+            )
+        } else {
+            let hasThisWeekSection = sections.contains(where: { $0.id == "this-week" })
+
+            VStack(alignment: .leading, spacing: 22) {
+                if !hasThisWeekSection, let rhythmCue = thisWeekRhythmCue {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("本周")
+                            .font(.system(size: 18, weight: .semibold, design: .serif))
+                            .foregroundStyle(palette.ink)
+                            .padding(.horizontal, 2)
+                        chronicleRhythmBadge(rhythmCue)
+                    }
+                }
+
+                ForEach(sections) { section in
+                    chronicleSectionView(
+                        section,
+                        rhythmCue: section.id == "this-week" ? thisWeekRhythmCue : nil
+                    )
+                }
+            }
+        }
+    }
+
+    private func chronicleSectionView(_ section: ChronicleSection, rhythmCue: String?) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text(section.title)
+                    .font(.system(size: 19, weight: .semibold, design: .serif))
+                    .foregroundStyle(palette.ink)
+
+                Text("· \(section.entries.count) 条")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(palette.tertiaryInk)
+                    .contentTransition(.numericText(value: Double(section.entries.count)))
+
+                Spacer()
+            }
+            .padding(.horizontal, 2)
+
+            VStack(alignment: .leading, spacing: 0) {
+                if let rhythmCue {
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(spacing: 0) {
+                            Circle()
+                                .stroke(palette.tertiaryInk.opacity(0.55), lineWidth: 1.2)
+                                .background(palette.paper, in: Circle())
+                                .frame(width: 7.5, height: 7.5)
+                                .padding(.top, 9)
+
+                            Rectangle()
+                                .fill(palette.hairline)
+                                .frame(width: 1)
+                                .frame(minHeight: 16)
+                                .padding(.top, 3)
+                        }
+                        .frame(width: 14)
+
+                        chronicleRhythmBadge(rhythmCue)
+                            .padding(.bottom, 10)
+                    }
+                }
+
+                ForEach(Array(section.entries.enumerated()), id: \.element.id) { index, entry in
+                    let isLast = index == section.entries.count - 1
+                    let accent = memoryCategoryAccent(for: entry.category, palette: palette)
+
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(spacing: 0) {
+                            ZStack {
+                                if entry.enabled {
+                                    Circle()
+                                        .fill(accent.opacity(palette.isDark ? 0.24 : 0.16))
+                                        .frame(width: 13, height: 13)
+                                }
+                                Circle()
+                                    .fill(entry.enabled ? accent : palette.tertiaryInk.opacity(0.42))
+                                    .frame(width: 7, height: 7)
+                            }
+                            .frame(width: 14, height: 14)
+                            .padding(.top, 16)
+
+                            if !isLast {
+                                Rectangle()
+                                    .fill(palette.hairline)
+                                    .frame(width: 1)
+                                    .frame(maxHeight: .infinity)
+                                    .padding(.top, 3)
+                            }
+                        }
+                        .frame(width: 14)
+
+                        chronicleEntryCard(entry)
+                            .padding(.bottom, isLast ? 0 : 11)
+                    }
+                }
+            }
+        }
+    }
+
+    private func chronicleRhythmBadge(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "waveform.path")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(palette.tertiaryInk)
+            Text("生活节律 · \(text)")
+                .font(.caption2)
+                .foregroundStyle(palette.tertiaryInk)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5.5)
+        .background(palette.surfaceSoft.opacity(0.62), in: Capsule())
+    }
+
+    private func chronicleEntryCard(_ entry: MemoryEntry) -> some View {
+        let accent = memoryCategoryAccent(for: entry.category, palette: palette)
+        let isExpanded = expandedProvenanceIDs.contains(entry.id)
+        let provenance = entry.provenance
+        let hasProvenance = provenance?.isEmpty == false
+
+        let toggleBinding = Binding<Bool>(
+            get: { entry.enabled },
+            set: { _ in
+                Haptics.soft()
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    memory.toggle(id: entry.id)
+                }
+            }
+        )
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                HStack(spacing: 4.5) {
+                    Image(systemName: entry.category.icon)
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(entry.category.rawValue)
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(entry.enabled ? accent : palette.tertiaryInk)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3)
+                .background(
+                    entry.enabled ? accent.opacity(palette.isDark ? 0.19 : 0.10) : palette.surfaceSoft,
+                    in: Capsule()
+                )
+
+                Text(Self.formatChronicleDate(entry.updatedAt))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(palette.tertiaryInk)
+
+                Spacer(minLength: 4)
+
+                Toggle("", isOn: toggleBinding)
+                    .labelsHidden()
+                    .tint(Color.vermilion)
+                    .scaleEffect(0.84, anchor: .trailing)
+                    .accessibilityLabel("启用记忆：\(entry.trimmedText)")
+            }
+
+            Button {
+                Haptics.tap()
+                editorMode = .edit(entry)
+            } label: {
+                Text(entry.trimmedText)
+                    .font(.subheadline)
+                    .foregroundStyle(entry.enabled ? palette.ink : palette.tertiaryInk)
+                    .lineSpacing(3.5)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if hasProvenance || onAskAboutMemory != nil {
+                HStack(spacing: 8) {
+                    if let provenance, !provenance.isEmpty {
+                        Button {
+                            Haptics.soft()
+                            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                if isExpanded {
+                                    expandedProvenanceIDs.remove(entry.id)
+                                } else {
+                                    expandedProvenanceIDs.insert(entry.id)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4.5) {
+                                Image(systemName: "quote.opening")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text(Self.provenanceCapsuleLabel(for: provenance))
+                                    .font(.caption2.weight(.medium))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                            }
+                            .foregroundStyle(palette.secondaryInk)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(palette.surfaceSoft, in: Capsule())
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.96))
+                    } else if let onAskAboutMemory {
+                        Button {
+                            Haptics.tap()
+                            onAskAboutMemory(entry)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 9.5, weight: .medium))
+                                Text("和 Ultron 回顾")
+                                    .font(.caption2.weight(.medium))
+                            }
+                            .foregroundStyle(palette.secondaryInk)
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 4)
+                            .background(palette.surfaceSoft.opacity(0.8), in: Capsule())
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.96))
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        Haptics.warning()
+                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            memory.remove(id: entry.id)
+                        }
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(palette.tertiaryInk)
+                            .padding(5)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("删除这条记忆")
+                }
+            }
+
+            if isExpanded, let provenance, !provenance.isEmpty {
+                VStack(alignment: .leading, spacing: 9) {
+                    if let snippet = provenance.snippet, !snippet.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("来源语境")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(palette.tertiaryInk)
+                            Text("「\(snippet)」")
+                                .font(.caption)
+                                .foregroundStyle(palette.ink.opacity(0.86))
+                                .lineSpacing(3.5)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10.5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(palette.codeSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(palette.hairline, lineWidth: 0.55)
+                        )
+                    }
+
+                    if let onAskAboutMemory {
+                        Button {
+                            Haptics.tap()
+                            onAskAboutMemory(entry)
+                        } label: {
+                            HStack(spacing: 5.5) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Color.vermilion)
+                                Text("和 Ultron 回顾这条记忆")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(palette.ink)
+                                Spacer(minLength: 4)
+                                Image(systemName: "arrow.up.forward")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(palette.tertiaryInk)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8.5)
+                            .background(palette.surfaceSoft, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.98))
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 13)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 0.65)
+        )
+        .contextMenu {
+            memoryCardContextMenu(for: entry)
+        }
+    }
+
+    // MARK: - Mode 2: Category Ledger & Rules Management
+
+    private var categoryContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if let snippet = memory.activeContextSnippet() {
+                plaintextPreviewCard(snippet)
+            }
+            categoryFilterStrip
+            entriesSection
+        }
+    }
 
     private func plaintextPreviewCard(_ snippet: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -3884,8 +5479,6 @@ struct MemoryHubView: View {
                 .stroke(palette.hairline, lineWidth: 0.7)
         )
     }
-
-    // MARK: - Category Filter Strip
 
     private var categoryFilterStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -3948,8 +5541,6 @@ struct MemoryHubView: View {
         .buttonStyle(PressScaleStyle(scale: 0.96))
     }
 
-    // MARK: - Entries List / Calm Empty State
-
     @ViewBuilder
     private var entriesSection: some View {
         if filteredEntries.isEmpty {
@@ -3964,7 +5555,7 @@ struct MemoryHubView: View {
                     Text(selectedCategory == nil ? "还没有个人偏好条目" : "「\(selectedCategory?.rawValue ?? "")」下暂无条目")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(palette.ink)
-                    Text("记下你的沟通习惯、作息规律或工作背景，让 Hermes 的每一次回复都更贴合你的节奏。")
+                    Text("记下你的沟通习惯、作息规律、行为规则或工作背景，让 Hermes 的每一次回复都更贴合你的节奏。")
                         .font(.footnote)
                         .foregroundStyle(palette.secondaryInk)
                         .multilineTextAlignment(.center)
@@ -3975,7 +5566,7 @@ struct MemoryHubView: View {
                     Haptics.tap()
                     editorMode = .create(defaultCategory: selectedCategory ?? .style)
                 } label: {
-                    Label("添加一条偏好", systemImage: "plus")
+                    Label(selectedCategory == .rule ? "添加一条规则" : "添加一条偏好", systemImage: "plus")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(Color.white)
                         .padding(.horizontal, 18)
@@ -3996,23 +5587,35 @@ struct MemoryHubView: View {
         } else {
             VStack(alignment: .leading, spacing: 11) {
                 HStack(spacing: 6) {
-                    Text(selectedCategory?.rawValue ?? "全部偏好")
+                    Text(selectedCategory?.rawValue ?? "全部偏好与规则")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(palette.secondaryInk)
                     Text("· \(filteredEntries.count) 条")
                         .font(.footnote.monospacedDigit())
                         .foregroundStyle(palette.tertiaryInk)
                         .contentTransition(.numericText(value: Double(filteredEntries.count)))
+                    Spacer()
+                    if selectedCategory != .rule && memory.rules.isEmpty {
+                        Button {
+                            Haptics.tap()
+                            editorMode = .create(defaultCategory: .rule)
+                        } label: {
+                            Text("+ 添加规则")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(palette.secondaryInk)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 4)
 
                 LazyVStack(spacing: 11) {
                     ForEach(filteredEntries) { entry in
-                        hubMemoryCard(entry)
+                        chronicleEntryCard(entry)
                     }
                 }
 
-                Text("轻点卡片可编辑内容或分类，长按可快速停用或删除。")
+                Text("轻点卡片可编辑内容或分类，点来源胶囊可回看语境，长按可停用或删除。")
                     .font(.caption)
                     .foregroundStyle(palette.tertiaryInk)
                     .padding(.horizontal, 4)
@@ -4021,91 +5624,44 @@ struct MemoryHubView: View {
         }
     }
 
-    private func hubMemoryCard(_ entry: MemoryEntry) -> some View {
-        let accent = memoryCategoryAccent(for: entry.category, palette: palette)
-        let toggleBinding = Binding<Bool>(
-            get: { entry.enabled },
-            set: { _ in
-                Haptics.soft()
-                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                    memory.toggle(id: entry.id)
-                }
-            }
-        )
-
-        return HStack(alignment: .center, spacing: 12) {
+    @ViewBuilder
+    private func memoryCardContextMenu(for entry: MemoryEntry) -> some View {
+        if let onAskAboutMemory {
             Button {
                 Haptics.tap()
-                editorMode = .edit(entry)
+                onAskAboutMemory(entry)
             } label: {
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 5) {
-                        Image(systemName: entry.category.icon)
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text(entry.category.rawValue)
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .foregroundStyle(entry.enabled ? accent : palette.tertiaryInk)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        entry.enabled ? accent.opacity(palette.isDark ? 0.20 : 0.11) : palette.surfaceSoft,
-                        in: Capsule()
-                    )
-
-                    Text(entry.trimmedText)
-                        .font(.subheadline)
-                        .foregroundStyle(entry.enabled ? palette.ink : palette.tertiaryInk)
-                        .lineSpacing(3.5)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+                Label("和 Ultron 回顾这条记忆", systemImage: "sparkles")
             }
-            .buttonStyle(.plain)
-
-            Toggle("", isOn: toggleBinding)
-                .labelsHidden()
-                .tint(Color.vermilion)
-                .accessibilityLabel("启用偏好：\(entry.trimmedText)")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(palette.hairline, lineWidth: 0.7)
-        )
-        .contextMenu {
-            Button {
-                editorMode = .edit(entry)
-            } label: {
-                Label("编辑", systemImage: "pencil")
-            }
 
-            Button {
-                Haptics.soft()
-                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                    memory.toggle(id: entry.id)
-                }
-            } label: {
-                Label(
-                    entry.enabled ? "暂时停用" : "重新启用",
-                    systemImage: entry.enabled ? "pause.circle" : "checkmark.circle"
-                )
-            }
+        Button {
+            editorMode = .edit(entry)
+        } label: {
+            Label("编辑", systemImage: "pencil")
+        }
 
-            Divider()
-
-            Button(role: .destructive) {
-                Haptics.warning()
-                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
-                    memory.remove(id: entry.id)
-                }
-            } label: {
-                Label("删除", systemImage: "trash")
+        Button {
+            Haptics.soft()
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                memory.toggle(id: entry.id)
             }
+        } label: {
+            Label(
+                entry.enabled ? "暂时停用" : "重新启用",
+                systemImage: entry.enabled ? "pause.circle" : "checkmark.circle"
+            )
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            Haptics.warning()
+            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                memory.remove(id: entry.id)
+            }
+        } label: {
+            Label("删除", systemImage: "trash")
         }
     }
 
@@ -4114,6 +5670,28 @@ struct MemoryHubView: View {
         UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
             selectedCategory = category
         }
+    }
+
+    private static func provenanceCapsuleLabel(for provenance: MemoryProvenance) -> String {
+        if let channel = provenance.channelName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !channel.isEmpty {
+            return channel.hasPrefix("#") ? "来自 \(channel)" : "来自 #\(channel)"
+        }
+        return "来自对话记录"
+    }
+
+    private static func formatChronicleDate(_ date: Date, calendar: Calendar = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_Hans_CN")
+        if calendar.isDateInToday(date) {
+            formatter.dateFormat = "HH:mm"
+            return "今天 \(formatter.string(from: date))"
+        }
+        if calendar.isDateInYesterday(date) {
+            return "昨天"
+        }
+        formatter.dateFormat = "M月d日"
+        return formatter.string(from: date)
     }
 }
 

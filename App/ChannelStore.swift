@@ -240,7 +240,18 @@ enum ChannelIconCatalog {
     }
 }
 
-// MARK: - Channel Profile Metadata (Session ID -> Lightweight Appearance Only)
+// MARK: - Channel Quick Templates
+
+struct ChannelTemplate: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let icon: String
+    let tint: ChannelTint
+    let purpose: String
+    let defaultTone: CommunicationTone
+}
+
+// MARK: - Channel Profile Metadata (Session ID -> Lightweight Appearance & Channel Rules)
 
 struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
     let id: String
@@ -250,6 +261,20 @@ struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
     var note: String
     var isPrimary: Bool
     var updatedAt: Date
+    var defaultTone: CommunicationTone?
+    var channelRules: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case icon
+        case tint
+        case note
+        case isPrimary
+        case updatedAt
+        case defaultTone
+        case channelRules
+    }
 
     init(
         id: String,
@@ -258,7 +283,9 @@ struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
         tint: ChannelTint = .vermilion,
         note: String = "",
         isPrimary: Bool = false,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        defaultTone: CommunicationTone? = nil,
+        channelRules: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -267,6 +294,21 @@ struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
         self.note = note
         self.isPrimary = isPrimary
         self.updatedAt = updatedAt
+        self.defaultTone = defaultTone
+        self.channelRules = channelRules
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        icon = try container.decodeIfPresent(String.self, forKey: .icon) ?? "sparkles"
+        tint = try container.decodeIfPresent(ChannelTint.self, forKey: .tint) ?? .vermilion
+        note = try container.decodeIfPresent(String.self, forKey: .note) ?? ""
+        isPrimary = try container.decodeIfPresent(Bool.self, forKey: .isPrimary) ?? false
+        updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        defaultTone = try container.decodeIfPresent(CommunicationTone.self, forKey: .defaultTone)
+        channelRules = try container.decodeIfPresent([String].self, forKey: .channelRules) ?? []
     }
 
     var trimmedName: String {
@@ -277,11 +319,44 @@ struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
         note.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Formats cleaned channel-scoped rules as a collapsible `[频道专属规则]` block, or `nil` when empty.
+    func resolvedRulesSnippet() -> String? {
+        let cleaned = Self.sanitizeRules(channelRules)
+        guard !cleaned.isEmpty else { return nil }
+        let body = cleaned.map { "- \($0)" }.joined(separator: "\n")
+        return "[频道专属规则]\n\(body)"
+    }
+
     func matches(_ query: String) -> Bool {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return true }
         return trimmedName.localizedCaseInsensitiveContains(q)
             || trimmedNote.localizedCaseInsensitiveContains(q)
+            || channelRules.contains { $0.localizedCaseInsensitiveContains(q) }
+    }
+
+    static func sanitizeRules(_ rawRules: [String]) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for raw in rawRules {
+            let normalized = raw
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalized.isEmpty else { continue }
+            let clipped = normalized.count <= 200 ? normalized : String(normalized.prefix(200))
+            let dedupKey = clipped.lowercased()
+            guard seen.insert(dedupKey).inserted else { continue }
+            result.append(clipped)
+            if result.count >= 20 {
+                break
+            }
+        }
+        return result
     }
 }
 
@@ -290,6 +365,42 @@ struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
 @MainActor
 final class ChannelStore: ObservableObject {
     static let storageKey = "app.zhaoxi.ultron.channels.v1"
+
+    /// 4 curated life & work quick-start templates for creating new channels.
+    static let templates: [ChannelTemplate] = [
+        ChannelTemplate(
+            id: "project",
+            name: "项目推进",
+            icon: "briefcase",
+            tint: .indigo,
+            purpose: "聚焦核心里程碑、拆解下一步行动与关键风险，保持高信噪比推进。",
+            defaultTone: .concise
+        ),
+        ChannelTemplate(
+            id: "travel",
+            name: "出行规划",
+            icon: "airplane",
+            tint: .slate,
+            purpose: "梳理交通路线、住宿对比、行程节点与随身清单，让每次出行更省心。",
+            defaultTone: .warm
+        ),
+        ChannelTemplate(
+            id: "study",
+            name: "学习与阅读",
+            icon: "book.closed",
+            tint: .jade,
+            purpose: "沉淀阅读笔记、提炼核心观点，安排轻松可持续的学习节奏。",
+            defaultTone: .warm
+        ),
+        ChannelTemplate(
+            id: "home",
+            name: "居家生活",
+            icon: "house",
+            tint: .coral,
+            purpose: "打理居家采买、日常琐事、饮食健康与生活灵感，不急不躁。",
+            defaultTone: .companion
+        )
+    ]
 
     /// 30 curated light-outline SF Symbols (backed by `ChannelIconCatalog`).
     static var channelIcons: [String] { ChannelIconCatalog.all }
@@ -411,6 +522,7 @@ final class ChannelStore: ObservableObject {
             ? "sparkles"
             : profile.icon
         let cleanedNote = String(profile.trimmedNote.prefix(600))
+        let cleanedRules = ChannelProfile.sanitizeRules(profile.channelRules)
 
         next[cleanedID] = ChannelProfile(
             id: cleanedID,
@@ -419,7 +531,9 @@ final class ChannelStore: ObservableObject {
             tint: profile.tint,
             note: cleanedNote,
             isPrimary: profile.isPrimary,
-            updatedAt: profile.updatedAt
+            updatedAt: profile.updatedAt,
+            defaultTone: profile.defaultTone,
+            channelRules: cleanedRules
         )
 
         profiles = next

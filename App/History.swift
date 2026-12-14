@@ -84,6 +84,8 @@ struct StructuredUserMessage: Equatable, Sendable {
         case eveningContext(title: String)
         case preferences
         case rules
+        case communicationTone
+        case channelRules
         case channelContext(title: String)
         case eveningTranscript
 
@@ -94,6 +96,8 @@ struct StructuredUserMessage: Equatable, Sendable {
             case .eveningContext: return "evening-context"
             case .preferences: return "preferences"
             case .rules: return "rules"
+            case .communicationTone: return "tone"
+            case .channelRules: return "channel-rules"
             case .channelContext: return "channel"
             case .eveningTranscript: return "transcript"
             }
@@ -107,6 +111,10 @@ struct StructuredUserMessage: Equatable, Sendable {
                 return "个人偏好"
             case .rules:
                 return "个人规则"
+            case .communicationTone:
+                return "沟通风格"
+            case .channelRules:
+                return "频道专属规则"
             case .eveningTranscript:
                 return "我的晚间口述"
             }
@@ -119,6 +127,8 @@ struct StructuredUserMessage: Equatable, Sendable {
             case .eveningContext: return "已附带今明端侧上下文"
             case .preferences: return "已附带个人偏好"
             case .rules: return "已附带个人规则"
+            case .communicationTone: return "已附带沟通风格"
+            case .channelRules: return "已附带频道专属规则"
             case .channelContext: return "已附带频道背景"
             case .eveningTranscript: return "已附带端侧上下文"
             }
@@ -130,6 +140,8 @@ struct StructuredUserMessage: Equatable, Sendable {
             case .panoramicContext, .scheduleContext, .eveningContext, .eveningTranscript: return "端侧上下文"
             case .preferences: return "个人偏好"
             case .rules: return "个人规则"
+            case .communicationTone: return "沟通风格"
+            case .channelRules: return "频道规则"
             }
         }
     }
@@ -154,6 +166,8 @@ struct StructuredUserMessage: Equatable, Sendable {
             raw.contains("[我的个人偏好]") ||
             raw.contains("[个人长期偏好]") ||
             raw.contains("[请遵守以下规则]") ||
+            raw.contains("[沟通风格]") ||
+            raw.contains("[频道专属规则]") ||
             raw.contains("[我的晚间口述]") ||
             raw.contains("【频道背景")
         guard maybeStructured else {
@@ -223,6 +237,10 @@ struct StructuredUserMessage: Equatable, Sendable {
             return .preferences
         case "[请遵守以下规则]":
             return .rules
+        case "[沟通风格]":
+            return .communicationTone
+        case "[频道专属规则]":
+            return .channelRules
         case "[我的晚间口述]":
             return .eveningTranscript
         default:
@@ -463,7 +481,13 @@ struct StructuredUserMessage: Equatable, Sendable {
         if nouns.count == 2 {
             return "已附带\(nouns[0])与\(nouns[1])"
         }
-        return "已附带" + nouns.dropLast().joined(separator: "、") + "与" + nouns.last!
+        if nouns.count == 3 {
+            return "已附带" + nouns.dropLast().joined(separator: "、") + "与" + nouns.last!
+        }
+        if nouns.contains("端侧上下文") {
+            return "已附带端侧上下文与偏好"
+        }
+        return "已附带频道与偏好设置"
     }
 
     private static func makePreviewTitle(_ text: String) -> String {

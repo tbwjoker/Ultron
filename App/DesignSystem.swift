@@ -46,6 +46,20 @@ struct UltronPalette: Equatable, Sendable {
             : Color(red: 0.945, green: 0.855, blue: 0.808)
     }
 
+    /// Soft warm-stone rounded bubble surface for AI replies (#EFECE6 light / #242320 dark)
+    var aiBubbleSurface: Color {
+        isDark
+            ? Color(red: 0.141, green: 0.137, blue: 0.125)
+            : Color(red: 0.937, green: 0.925, blue: 0.902)
+    }
+
+    /// Whisper-light stroke around AI replies (crisp edge in dark mode)
+    var aiBubbleBorder: Color {
+        isDark
+            ? Color.white.opacity(0.105)
+            : Color(red: 0.22, green: 0.18, blue: 0.14).opacity(0.065)
+    }
+
     /// Code block & table surface
     var codeSurface: Color {
         isDark
@@ -527,6 +541,13 @@ enum Haptics {
         guard isEnabled else { return }
         #if os(iOS)
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        #endif
+    }
+
+    static func selection() {
+        guard isEnabled else { return }
+        #if os(iOS)
+        UISelectionFeedbackGenerator().selectionChanged()
         #endif
     }
 

@@ -1,69 +1,47 @@
 # Ultron
 
-一个 100% 纯 SwiftUI 编写的个人 AI 私人助理客户端，经由原生 **HTTPS + mTLS** 直连自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac，参考 Claude Duet 与 Muse 的温润纸感与原生 Liquid Glass 交互设计。当前版本 **1.4.0 (build 15)**。
+一个 100% 纯 SwiftUI 编写的个人 AI 私人助理客户端，经由原生 **HTTPS + mTLS** 直连自己托管的 Hermes。支持 iPhone 和 Apple Silicon Mac，融合 Claude Duet、Dot、Muse 与 Grok 的温润纸感、原生 Liquid Glass 与零焦虑伴侣交互。当前版本 **1.5.0 (build 16)**。
 
 <img src="Preview.png" width="290" alt="Ultron 对话示例"> <img src="History.png" width="290" alt="最近对话">
 
-*(上方仓库附带图为早期模拟器演示示意，实际界面以当前 1.4.0 源码为准。)*
+*(上方仓库附带图为早期模拟器演示示意，实际界面以当前 1.5.0 源码为准。)*
 
-## 1.4.0 核心特性
+## 1.5.0 核心特性
 
-- **彻底移除内置 Tailscale / Go 静态库（纯原生 Swift，IPA 瘦身 70%）**：
-  - 零内置 VPN、零 Go/CGo 运行时、零 `libtailscale` 静态库依赖；构建只需标准 Xcode，冷启即开，IPA 体积从 11.6 MB 缩减至约 3.5 MB。
-  - **原生 HTTPS (TLS 1.3) + 可选 mTLS 双向证书**：直接采用 iOS / macOS 原生 `URLSession`（`.ephemeral` 无磁盘缓存）与 `URLSessionWebSocketTask`，100% 继承系统代理（Surge / Clash / 系统 VPN）与 HTTP/2 + TLS 1.3 优化，禁止 HTTP 重定向。
-  - **应用内 `.p12 / .pfx` 客户端证书导入**：将专属客户端私钥锁进数据保护钥匙串（`app.zhaoxi.personal.mtls`，不留明文密码，**无需在 iPhone 系统设置安装描述文件或信任证书**）；默认开启「强制客户端证书 (mTLS)」（未导入前严格 fail-closed 拒绝发包），也可按需关闭以仅通过标准 HTTPS + 系统代理/VPN + Authentik 身份认证连接；支持可选服务端叶子证书 64 位 SHA-256 指纹固定。
-- **零打扰保活与防误报登录过期**：
-  - 后台静默同步全程隐形，顶栏不再闪烁「同步中…」或瞬态网络调试条，只在 Ultron 真正为你回复时呈现柔和的「正在仔细思考 → 正在处理 → 正在撰写」状态。
-  - WebSocket 内置后台 `receive` 与 20 秒 `sendPing` 心跳保活及实时 `isAlive` 感知；令牌刷新采用严格单飞锁（Single-Flight）避免 Rotating Refresh Token 并发竞态，启动/回前台静默续期，遇 HTTP 401 自动静默换票重试 1 次；发送前自动探活/安全重建连接，**严守 `prompt.submit` 写入后绝不重复发送**。
-- **Claude Duet 级液态玻璃与自然微交互**：
-  - 统一 `GlassEffectContainer` 驱动的「双行 ↔ 单行水滴+输入框」滚动流体合体形变、全屏跟手抽屉手势、`↓` 回底按钮赤陶未读点。
-  - 端侧上下文提示词纯 Foundation 自动折叠解析（新旧历史 100% 兼容）：用户气泡只呈现自然人话，右下附带可展开的脱敏上下文胶囊。
-  - 左拖消息列显露右侧时间戳、右滑单条气泡聚焦引用回复（附紧凑引用卡与 `┐` 连线）、流式回复期间不锁输入框的非阻塞排队发送（`PromptQueue`）、带内联「撤销」按钮的液态玻璃 Toast。
-- **频道、6 维端侧只读桥接与可控记忆**：
-  - 10 色莫兰迪频道与 30 枚轻线框图标（1:1 映射 Hermes 真实会话）、侧栏长按菜单与未读橙点、「新回复」波浪分隔线。
-  - 纯端侧只读桥接（仅在设备本地脱敏整理，显式操作才随消息发送）：Apple 日历（日程负荷与连续空闲块）、提醒事项、Apple 健康 7 日精力趋势、通讯录未来 30 天公/农历生日、粗略城市位置（`NSLocationDefaultAccuracyReduced = true`）、作息节律与安静时段，以及单 Target 原生 `AppIntents` 快捷指令与端侧语音记事。
-  - 极简单色可搜索设置页：支持 `规则`（含一键示例）、`安静时段`、`朗读回复`（端侧 `AVSpeechSynthesizer`）、`一键打开 Ultron`、`外观 / 触感反馈 / 链接打开方式`、`记忆`（含对话提取开关与采纳后一键撤销）以及硬件保护的本机秒开渲染缓存（`Application Support/UltronCache`，登出自动覆写清除）。
+- **纯原生 Swift · HTTPS + mTLS 极速直连（零内置 Tailscale / Go 依赖）**：
+  - 零内置 VPN、零 Go/CGo 运行时与静态库依赖；直接采用 iOS / macOS 原生 `URLSession`（`.ephemeral` 无磁盘缓存）与 `URLSessionWebSocketTask`，100% 继承系统代理（Surge / Clash / 系统 VPN）与 HTTP/2 + TLS 1.3 优化，禁止 HTTP 重定向，未签名 IPA 仅 ~4 MB。
+  - **应用内 `.p12 / .pfx` 客户端证书导入**：将专属客户端私钥锁进数据保护钥匙串（`app.zhaoxi.personal.mtls`，不留明文密码，**无需在 iPhone 系统设置安装描述文件或信任证书**）；默认开启「强制客户端证书 (mTLS)」（未导入前严格 fail-closed），也可按需关闭以走标准 HTTPS + 系统代理/VPN + Authentik 身份认证；支持可选服务端叶子证书 64 位 SHA-256 指纹固定。
+  - **零打扰保活与防误报登录过期**：后台静默同步全程隐形，顶栏不再闪烁「同步中…」或网络调试条；WebSocket 后台 `receive` + 20 秒 `sendPing` 实时探活；令牌刷新严格单飞锁 + 提前 5 分钟静默续期 + 401 自动静默换票重试 1 次；发送前死链重建，**严守 `prompt.submit` 写入后绝不重复发送**。
+- **Claude Duet × Dot × Muse × Grok 旗舰私人秘书交互**：
+  - **纯图标 3-Tab Liquid Glass 底栏 + 语义微点**：底栏采用极简纯图标液态玻璃胶囊（大字号无障碍模式自动回显文字），仅在有他频道未读、待办/待审阅或待确认记忆时亮起 `5.5pt` 赤陶微点；同一 `GlassEffectContainer` 支持上滑「双行 ↔ 单行水滴+输入框」流体合体形变。
+  - **暖石圆角 AI 气泡 + `↳` 上下文快捷跟进胶囊**：柔和暖石底托起 AI 回复，首字落屏给极轻触感，最新回复下方由纯端侧启发式引擎生成 2–3 枚细边 `↳` 跟进胶囊（零额外模型请求，支持直发追问或一键转为任务）；长按菜单支持 `精简重述 / 转为任务 / 标记待审阅`。
+  - **极简「任务」工作台 + Daily Pulse 轻脉搏**：频道筛选、搜索与状态过滤；1 行可收起/展开的白天/晚间 Daily Pulse 脉搏条；`待审阅`（真实承接 `approval.request`/`clarify.request` 或手动标定）、`重要任务`（本地任务 + 只读 Apple 提醒，支持右滑薄荷绿 `✓ 标记为完成` 即时教学与撤销）、治愈空态 `一切平静`、`已解决` 折叠区，以及底部悬浮 `添加任务...` 文本/语音一句话直录。
+  - **Dot 风格 Chronicle 活记忆时间线 + 沟通风格**：`记忆` Tab 支持 `时间线 / 分类` 双视图，按周/月分段纵轴串联记忆与生活节律，记录并回溯 `来自 #频道` 来源语境；设置与输入框均支持 3 档沟通风格（`精炼` / `温和` / `陪伴`）及频道专属规则与模板，所有注入上下文均由纯 Foundation `StructuredUserMessage` 自动折叠进精致胶囊。
+  - **全套自然微交互与 6 维端侧只读桥接**：全屏跟手抽屉、左拖显时间戳、右滑单条引用回复、流式不锁输入框的 `PromptQueue` 排队发送、按住即说/上滑取消端侧语音与 `AVSpeechSynthesizer` 朗读回复、内联「撤销」Toast；本地只读整合日历、提醒、健康 7 日趋势、通讯录 30 天公/农历生日、粗略城市（`NSLocationDefaultAccuracyReduced = true`）、安静时段与原生 `AppIntents` 快捷指令。
 
 ## 使用方式
 
 1. 打开 **设置 → 连接与账户**：
-   - 填写你的 HTTPS 端点（如 `https://hermes.yourdomain.com`，如打包了 `App/Local.json` 也可一键填入默认 `root`）；
+   - 填写你的 HTTPS 端点（如 `https://hermes.yourdomain.com`，若含 `App/Local.json` 支持一键填入默认 `root`）；
    - **推荐（默认开启「强制客户端证书 mTLS」）**：从「文件」App 导入 `.p12 / .pfx` 客户端证书并输入一次导出密码；若使用正规 CA 证书（Let's Encrypt 等），服务端 SHA-256 指纹留空即可；
-   - 如暂未启用 mTLS、通过系统代理/系统 VPN + Authentik 登录，可关闭「强制客户端证书」开关；
-   - 点「检测连接」验证连通与毫秒延迟，再通过 Authentik（OIDC Authorization Code + PKCE S256）登录。登录凭据加密存于本机数据保护钥匙串（`app.zhaoxi.personal.hermes` / `owner`）。
+   - 如暂未启用 mTLS、走系统代理/系统 VPN + Authentik 登录，可关闭「强制客户端证书」开关；
+   - 点「检测连接」验证延迟，再通过 Authentik（OIDC Authorization Code + PKCE S256）登录（凭据加密存于 `app.zhaoxi.personal.hermes` / `owner`）。
 
-## 本地构建
+## 本地构建与验证
 
-开发环境采用 Apple Silicon、Xcode 27.2，最低系统目标为 iOS 17 和 macOS 15（iOS 26+ / macOS 26+ 启用原生 Liquid Glass API，旧版自动回落玻璃材质）。无需 Go 或任何第三方构建脚本：
+开发环境采用 Apple Silicon、Xcode 27.2，最低系统目标为 iOS 17 和 macOS 15（iOS 26+ / macOS 26+ 启用原生 Liquid Glass API）。纯 Swift 工程无需 Go 或外部构建依赖：
 
 ```sh
 open PersonalAssistant.xcodeproj
-```
-
-选择 `Ultron` scheme 即可直接编译运行（真机需配置自己的签名团队，保持 Bundle ID `app.zhaoxi.personal` 可无缝延续既有钥匙串登录态）。
-
-## 可选预置配置（`App/Local.json`）
-
-该文件被 Git 忽略，禁止提交至仓库，亦禁止放入任何密钥或口令。只需提供默认 Authentik 授权与端点根地址（向后兼容旧版含 `pin`/`cert`/`relayPin` 字段的 JSON，其余字段自动忽略）：
-
-```json
-{
-  "root": "https://assistant.example.org"
-}
-```
-
-## 验证
-
-```sh
+# 运行纯 Swift 回归测试（macOS & iOS 模拟器）
 ./Scripts/check-sessions.sh
-# 在已启动的独立 iOS 模拟器复测
 SIM_DEVICE=UDID ./Scripts/check-sessions.sh
 ```
 
-纯 Swift 回归测试覆盖 `Site` 兼容解析、HTTPS 端点与 64 位 SHA-256 指纹校验、mTLS `requireClientCertificate` fail-closed 隔离、API 路径白名单、PKCE、单飞令牌刷新、401 自动恢复、端侧上下文折叠解析、`prompt.submit` 写入后零重发回归及 Markdown 解析。测试不访问正式 Hermes。
+可选 `App/Local.json`（被 Git 忽略，严禁提交或放入密钥）只需 `{"root": "https://assistant.example.org"}`（自动向后兼容旧版多余字段）。
 
 ## 当前限制
 
-- 服务端原生 APNs 推送与远程审批回调尚未接入，保持单 Target 无 `.entitlements` 以兼容个人重签。
+- 服务端原生 APNs 推送、远程审批回调与云端后台持续任务尚未接入，保持单 Target 无 `.entitlements` 以兼容个人重签。
 - 消息单帧上限为 4 MiB；不展示模型内部推理原文。
 - 可使用 `python3 Scripts/check-push.py /path/to/signed.ipa` 离线检查重签包是否包含 `aps-environment`。

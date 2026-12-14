@@ -33,6 +33,81 @@ enum MemoryCategory: String, CaseIterable, Codable, Sendable, Identifiable {
     }
 }
 
+// MARK: - Communication Tone
+
+enum CommunicationTone: String, CaseIterable, Codable, Identifiable, Sendable {
+    case concise
+    case warm
+    case companion
+
+    var id: String { rawValue }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = CommunicationTone(rawValue: raw) ?? .warm
+    }
+
+    var title: String {
+        switch self {
+        case .concise: return "精炼"
+        case .warm: return "温和"
+        case .companion: return "陪伴"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .concise: return "结论先行，克制直给"
+        case .warm: return "自然有温度的私人秘书"
+        case .companion: return "慢节奏倾听与温和共情"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .concise: return "bolt.horizontal"
+        case .warm: return "sun.horizon"
+        case .companion: return "heart.text.square"
+        }
+    }
+
+    var promptInstruction: String {
+        switch self {
+        case .concise:
+            return "结论先行，克制直给，省略客套与寒暄，优先用简短要点回应。"
+        case .warm:
+            return "保持自然、冷静、有温度的私人秘书语气，清晰回应且不显冗长。"
+        case .companion:
+            return "放慢节奏，先温和倾听与共情，再轻轻给出建议，不催促不施压。"
+        }
+    }
+}
+
+// MARK: - Memory Provenance & Chronicle Timeline
+
+struct MemoryProvenance: Codable, Equatable, Sendable {
+    let channelName: String?
+    let snippet: String?
+
+    init(channelName: String? = nil, snippet: String? = nil) {
+        self.channelName = channelName
+        self.snippet = snippet
+    }
+
+    var isEmpty: Bool {
+        let hasChannel = channelName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hasSnippet = snippet?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        return !hasChannel && !hasSnippet
+    }
+}
+
+struct ChronicleSection: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let entries: [MemoryEntry]
+}
+
 // MARK: - Memory Entry
 
 typealias MemoryItem = MemoryEntry
@@ -43,19 +118,22 @@ struct MemoryEntry: Identifiable, Codable, Equatable, Sendable {
     var text: String
     var enabled: Bool
     var updatedAt: Date
+    var provenance: MemoryProvenance?
 
     init(
         id: UUID = UUID(),
         category: MemoryCategory,
         text: String,
         enabled: Bool = true,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        provenance: MemoryProvenance? = nil
     ) {
         self.id = id
         self.category = category
         self.text = text
         self.enabled = enabled
         self.updatedAt = updatedAt
+        self.provenance = provenance
     }
 
     var trimmedText: String {
@@ -69,6 +147,7 @@ struct MemoryEntry: Identifiable, Codable, Equatable, Sendable {
 final class MemoryStore: ObservableObject {
     static let storageKey = "app.zhaoxi.ultron.memory.v1"
     static let autoExtractStorageKey = "app.zhaoxi.ultron.memory.autoExtract.v1"
+    static let defaultToneStorageKey = "app.zhaoxi.ultron.tone.default.v1"
 
     static let ruleExamples: [String] = [
         "周末不要安排工作与日程",
@@ -85,6 +164,13 @@ final class MemoryStore: ObservableObject {
             defaults.set(autoExtractCandidates, forKey: Self.autoExtractStorageKey)
         }
     }
+    @Published var defaultTone: CommunicationTone {
+        didSet {
+            guard !isSuppressingPersistence, defaultTone != oldValue else { return }
+            guard !inMemory else { return }
+            defaults.set(defaultTone.rawValue, forKey: Self.defaultToneStorageKey)
+        }
+    }
 
     let inMemory: Bool
     private let defaults: UserDefaults
@@ -96,8 +182,15 @@ final class MemoryStore: ObservableObject {
         self.isSuppressingPersistence = true
         if inMemory {
             self.autoExtractCandidates = true
+            self.defaultTone = .warm
         } else {
             self.autoExtractCandidates = defaults.object(forKey: Self.autoExtractStorageKey) as? Bool ?? true
+            if let rawTone = defaults.string(forKey: Self.defaultToneStorageKey),
+               let parsedTone = CommunicationTone(rawValue: rawTone) {
+                self.defaultTone = parsedTone
+            } else {
+                self.defaultTone = .warm
+            }
         }
         self.isSuppressingPersistence = false
         if !inMemory {
@@ -161,7 +254,11 @@ final class MemoryStore: ObservableObject {
     }
 
     @discardableResult
-    func add(category: MemoryCategory, text: String) -> MemoryEntry? {
+    func add(
+        category: MemoryCategory,
+        text: String,
+        provenance: MemoryProvenance? = nil
+    ) -> MemoryEntry? {
         let cleaned = Self.sanitize(text)
         guard !cleaned.isEmpty else { return nil }
         let entry = MemoryEntry(
@@ -169,7 +266,8 @@ final class MemoryStore: ObservableObject {
             category: category,
             text: cleaned,
             enabled: true,
-            updatedAt: Date()
+            updatedAt: Date(),
+            provenance: Self.sanitizeProvenance(provenance)
         )
         var next = entries
         next.insert(entry, at: 0)
@@ -180,8 +278,15 @@ final class MemoryStore: ObservableObject {
 
     /// Accepts a lightweight on-device candidate and returns the created entry so callers can offer instant undo.
     @discardableResult
-    func acceptCandidate(_ candidate: MemoryCandidate) -> MemoryEntry? {
-        add(category: candidate.category, text: candidate.text)
+    func acceptCandidate(
+        _ candidate: MemoryCandidate,
+        channelName: String? = nil,
+        sourceSnippet: String? = nil
+    ) -> MemoryEntry? {
+        let provenance = Self.sanitizeProvenance(
+            MemoryProvenance(channelName: channelName, snippet: sourceSnippet)
+        )
+        return add(category: candidate.category, text: candidate.text, provenance: provenance)
     }
 
     /// Immediately revokes a previously accepted memory entry or rule by ID.
@@ -206,7 +311,8 @@ final class MemoryStore: ObservableObject {
             category: entry.category,
             text: cleaned,
             enabled: entry.enabled,
-            updatedAt: Date()
+            updatedAt: Date(),
+            provenance: Self.sanitizeProvenance(entry.provenance)
         )
         entries = next
         persistIfNeeded()
@@ -271,12 +377,90 @@ final class MemoryStore: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
+    /// Computes the effective communication tone context block.
+    /// Returns `nil` when using the default `.warm` tone without an explicit override to keep payloads lean.
+    func effectiveToneSnippet(override: CommunicationTone? = nil) -> String? {
+        let tone = override ?? defaultTone
+        if override == nil && tone == .warm {
+            return nil
+        }
+        return "[沟通风格]\n- \(tone.title)：\(tone.promptInstruction)"
+    }
+
+    /// Groups non-empty memory entries into a Dot-style Chronicle timeline（「本周」「上周」「本月」及「YYYY年M月」）.
+    func chronicleSections(calendar: Calendar = .current) -> [ChronicleSection] {
+        chronicleSections(relativeTo: Date(), calendar: calendar)
+    }
+
+    func chronicleSections(relativeTo now: Date, calendar: Calendar = .current) -> [ChronicleSection] {
+        let nonEmpty = entries
+            .filter { !$0.trimmedText.isEmpty }
+            .sorted { $0.updatedAt > $1.updatedAt }
+        guard !nonEmpty.isEmpty else { return [] }
+
+        let startOfThisWeek = calendar.dateInterval(of: .weekOfYear, for: now)?.start
+            ?? calendar.startOfDay(for: now)
+        let startOfLastWeek = calendar.date(byAdding: .day, value: -7, to: startOfThisWeek)
+            ?? startOfThisWeek.addingTimeInterval(-7 * 86_400)
+        let startOfThisMonth = calendar.dateInterval(of: .month, for: now)?.start
+            ?? startOfThisWeek
+
+        var orderedKeys: [String] = []
+        var titlesByKey: [String: String] = [:]
+        var grouped: [String: [MemoryEntry]] = [:]
+
+        for entry in nonEmpty {
+            let date = entry.updatedAt
+            let key: String
+            let title: String
+
+            if date >= startOfThisWeek {
+                key = "this-week"
+                title = "本周"
+            } else if date >= startOfLastWeek {
+                key = "last-week"
+                title = "上周"
+            } else if date >= startOfThisMonth {
+                key = "this-month"
+                title = "本月"
+            } else {
+                let comps = calendar.dateComponents([.year, .month], from: date)
+                let year = comps.year ?? 2026
+                let month = comps.month ?? 1
+                key = String(format: "%04d-%02d", year, month)
+                title = "\(year)年\(month)月"
+            }
+
+            if grouped[key] == nil {
+                orderedKeys.append(key)
+                titlesByKey[key] = title
+            }
+            grouped[key, default: []].append(entry)
+        }
+
+        return orderedKeys.compactMap { key in
+            guard let items = grouped[key], !items.isEmpty, let title = titlesByKey[key] else {
+                return nil
+            }
+            return ChronicleSection(id: key, title: title, entries: items)
+        }
+    }
+
     /// Populates in-memory preview items only. Never touches `UserDefaults`.
-    func seedPreview(_ items: [MemoryEntry], autoExtractCandidates: Bool? = nil) {
+    func seedPreview(
+        _ items: [MemoryEntry],
+        autoExtractCandidates: Bool? = nil,
+        defaultTone: CommunicationTone? = nil
+    ) {
         guard inMemory else { return }
-        if let autoExtractCandidates {
+        if autoExtractCandidates != nil || defaultTone != nil {
             isSuppressingPersistence = true
-            self.autoExtractCandidates = autoExtractCandidates
+            if let autoExtractCandidates {
+                self.autoExtractCandidates = autoExtractCandidates
+            }
+            if let defaultTone {
+                self.defaultTone = defaultTone
+            }
             isSuppressingPersistence = false
         }
         entries = items.compactMap { item in
@@ -287,7 +471,8 @@ final class MemoryStore: ObservableObject {
                 category: item.category,
                 text: cleaned,
                 enabled: item.enabled,
-                updatedAt: item.updatedAt
+                updatedAt: item.updatedAt,
+                provenance: Self.sanitizeProvenance(item.provenance)
             )
         }
     }
@@ -319,6 +504,16 @@ final class MemoryStore: ObservableObject {
             return trimmed
         }
         return String(trimmed.prefix(300))
+    }
+
+    private static func sanitizeProvenance(_ provenance: MemoryProvenance?) -> MemoryProvenance? {
+        guard let provenance else { return nil }
+        let rawChannel = provenance.channelName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawSnippet = provenance.snippet?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanChannel = rawChannel.isEmpty ? nil : String(rawChannel.prefix(80))
+        let cleanSnippet = rawSnippet.isEmpty ? nil : String(rawSnippet.prefix(160))
+        guard cleanChannel != nil || cleanSnippet != nil else { return nil }
+        return MemoryProvenance(channelName: cleanChannel, snippet: cleanSnippet)
     }
 
     private static func flattenParagraphBreaks(_ raw: String) -> String {
@@ -359,6 +554,8 @@ enum MemoryCandidateExtractor {
         "[本机脱敏",
         "[我的个人偏好]",
         "[请遵守以下规则]",
+        "[沟通风格]",
+        "[频道专属规则]",
         "[我的晚间口述",
         "请结合我本机真实",
         "下面是我刚口述的「晚间脑力卸载」"

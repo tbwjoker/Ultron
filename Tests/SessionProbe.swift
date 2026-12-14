@@ -434,7 +434,97 @@ final class Fixture {
         let truncatedOld = "[本机脱敏全景上下文]\n【当下情境】\n- 当前时间：2026年12月14日"
         precondition(StructuredUserMessage.parse(truncatedOld).kind == .contextual)
         precondition(Conversation.clean(truncatedOld) == nil)
-        print("PASS StructuredUserMessage 4 kinds + old/new orders + Conversation.clean")
+
+        // 5g. v1.5 [沟通风格] & [频道专属规则] collapsible blocks (single, combined, old & new orders, inline immunity)
+        let inlineToneMention = StructuredUserMessage.parse("请问 [沟通风格] 和 [频道专属规则] 在哪里设置？")
+        precondition(inlineToneMention.kind == .plain && inlineToneMention.attachments.isEmpty && inlineToneMention.summaryLabel == nil)
+
+        let toneOnlyNew = """
+        帮我拟一封婉拒周五会议的简短回复。
+
+        [沟通风格]
+        - 精炼：结论先行，克制直给，省略客套与寒暄，优先用简短要点回应。
+        """
+        let parsedToneOnly = StructuredUserMessage.parse(toneOnlyNew)
+        precondition(parsedToneOnly.kind == .contextual)
+        precondition(parsedToneOnly.displayText == "帮我拟一封婉拒周五会议的简短回复。")
+        precondition(parsedToneOnly.attachments.count == 1 && parsedToneOnly.attachments[0].title == "沟通风格")
+        precondition(parsedToneOnly.summaryLabel == "已附带沟通风格")
+        precondition(Conversation.clean(toneOnlyNew) == "帮我拟一封婉拒周五会议的简短回复。")
+
+        let channelRulesOnlyOld = """
+        [频道专属规则]
+        - 路线优先步行或地铁直达
+        - 住宿预算控制在每晚 1200 以内
+
+        帮我筛选两家涩谷附近的酒店。
+        """
+        let parsedRulesOnly = StructuredUserMessage.parse(channelRulesOnlyOld)
+        precondition(parsedRulesOnly.kind == .contextual)
+        precondition(parsedRulesOnly.displayText == "帮我筛选两家涩谷附近的酒店。")
+        precondition(parsedRulesOnly.attachments.count == 1 && parsedRulesOnly.attachments[0].title == "频道专属规则")
+        precondition(parsedRulesOnly.attachments[0].body.contains("路线优先步行或地铁直达"))
+        precondition(parsedRulesOnly.summaryLabel == "已附带频道专属规则")
+
+        let toneAndRulesNew = """
+        把下周版本发布清单整理出来。
+
+        [沟通风格]
+        - 精炼：结论先行，克制直给
+
+        [频道专属规则]
+        - 只列出必须执行的阻塞项
+        """
+        let parsedToneAndRulesNew = StructuredUserMessage.parse(toneAndRulesNew)
+        precondition(parsedToneAndRulesNew.kind == .contextual)
+        precondition(parsedToneAndRulesNew.displayText == "把下周版本发布清单整理出来。")
+        precondition(parsedToneAndRulesNew.attachments.count == 2)
+        precondition(parsedToneAndRulesNew.attachments[0].title == "沟通风格")
+        precondition(parsedToneAndRulesNew.attachments[1].title == "频道专属规则")
+        precondition(parsedToneAndRulesNew.summaryLabel == "已附带沟通风格与频道规则")
+        precondition(Conversation.clean(toneAndRulesNew) == "把下周版本发布清单整理出来。")
+
+        let toneAndRulesOld = """
+        [沟通风格]
+        - 陪伴：放慢节奏，先温和倾听与共情
+
+        [频道专属规则]
+        - 晚间讨论不安排具体工期
+
+        今天有点累，想随便聊聊搬家进度。
+        """
+        let parsedToneAndRulesOld = StructuredUserMessage.parse(toneAndRulesOld)
+        precondition(parsedToneAndRulesOld.kind == .contextual)
+        precondition(parsedToneAndRulesOld.displayText == "今天有点累，想随便聊聊搬家进度。")
+        precondition(parsedToneAndRulesOld.attachments.count == 2)
+        precondition(parsedToneAndRulesOld.attachments[0].title == "沟通风格")
+        precondition(parsedToneAndRulesOld.attachments[1].title == "频道专属规则")
+        precondition(parsedToneAndRulesOld.summaryLabel == "已附带沟通风格与频道规则")
+
+        let fullV15New = """
+        明天上午帮我排两个小时深度编码。
+
+        [本机脱敏全景上下文]
+        【今明日程】
+        - 10:30 产品同步
+
+        [我的个人偏好]
+        - [作息与日程] 上午优先深度工作
+
+        [沟通风格]
+        - 精炼：结论先行
+
+        [频道专属规则]
+        - 避免把评审排在上午
+        """
+        let parsedFullV15 = StructuredUserMessage.parse(fullV15New)
+        precondition(parsedFullV15.kind == .contextual)
+        precondition(parsedFullV15.displayText == "明天上午帮我排两个小时深度编码。")
+        precondition(parsedFullV15.attachments.count == 4)
+        precondition(parsedFullV15.attachments.map(\.title) == ["今日端侧上下文", "个人偏好", "沟通风格", "频道专属规则"])
+        precondition(parsedFullV15.summaryLabel == "已附带端侧上下文与偏好")
+        precondition(Conversation.clean(fullV15New) == "明天上午帮我排两个小时深度编码。")
+        print("PASS StructuredUserMessage 4 kinds + old/new orders + v1.5 tone/channelRules + Conversation.clean")
 
         // 6. Single-flight refresh coalescing, 401 silent auto-refresh recovery, and credential preservation
         let authGW = Gateway()

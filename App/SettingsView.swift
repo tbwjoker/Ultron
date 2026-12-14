@@ -42,6 +42,7 @@ struct SettingsView: View {
     private enum RootItem: String, Hashable, CaseIterable {
         case accountAndNetwork
         case rules
+        case communicationTone
         case capabilities
         case quietHours
         case speakReplies
@@ -60,9 +61,11 @@ struct SettingsView: View {
             case .accountAndNetwork:
                 return ["账户", "连接", "直连", "https", "HTTPS", "mtls", "mTLS", "证书", "客户端证书", "p12", "pfx", "指纹", "sha256", "authentik", "Authentik", "登录", "端点", "代理", "诊断", "account", "network", "transport", "tls"]
             case .rules:
-                return ["规则", "rules", "边界", "约束", "示例", "个人助理"]
+                return ["规则", "rules", "边界", "约束", "示例", "任务", "个人助理"]
+            case .communicationTone:
+                return ["沟通风格", "语气", "风格", "精炼", "温和", "陪伴", "回复语气", "tone", "style", "concise", "warm", "companion", "个人助理"]
             case .capabilities:
-                return ["端侧数据", "能力", "日历", "提醒", "健康", "通讯录", "生日", "通知", "语音", "capabilities"]
+                return ["端侧数据", "能力", "日历", "提醒", "任务", "待办", "健康", "通讯录", "生日", "通知", "语音", "capabilities"]
             case .quietHours:
                 return ["安静时段", "作息", "就寝", "起床", "睡眠", "晚间", "提醒", "quiet", "sleep"]
             case .speakReplies:
@@ -76,7 +79,7 @@ struct SettingsView: View {
             case .linkMode:
                 return ["链接打开方式", "链接", "浏览器", "safari", "应用内", "links", "体验"]
             case .memory:
-                return ["记忆", "从对话生成记忆", "偏好", "账本", "memory", "隐私"]
+                return ["记忆", "时间线", "chronicle", "来源", "从对话生成记忆", "偏好", "账本", "memory", "隐私"]
             case .shareLocation:
                 return ["共享位置", "位置", "城市", "大致区域", "时区", "location", "隐私"]
             case .snapshotCache:
@@ -239,7 +242,7 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.0"
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
         return build.isEmpty ? ver : "\(ver) (\(build))"
     }
@@ -347,7 +350,7 @@ struct SettingsView: View {
                             accountAndNetworkCard
                         }
 
-                        let assistantItems = visibleItems(in: [.rules, .capabilities, .quietHours])
+                        let assistantItems = visibleItems(in: [.rules, .communicationTone, .capabilities, .quietHours])
                         if !assistantItems.isEmpty {
                             settingsGroup(title: "个人助理") {
                                 renderRows(assistantItems)
@@ -419,6 +422,10 @@ struct SettingsView: View {
             .animation(
                 UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
                 value: snapshotCache.isEnabled
+            )
+            .animation(
+                UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
+                value: memoryStore.defaultTone
             )
             .onAppear {
                 if !isPreviewIsolated {
@@ -530,7 +537,7 @@ struct SettingsView: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(palette.ink)
 
-            Text("试试搜索「规则」「HTTPS」「mTLS」「证书」或「安静时段」")
+            Text("试试搜索「规则」「沟通风格」「时间线」「HTTPS」或「安静时段」")
                 .font(.caption)
                 .foregroundStyle(palette.secondaryInk)
         }
@@ -639,6 +646,33 @@ struct SettingsView: View {
                 )
             }
             .buttonStyle(SettingsRowButtonStyle(palette: palette))
+
+        case .communicationTone:
+            SettingsMenuRow(
+                icon: "text.bubble",
+                title: "沟通风格",
+                subtitle: memoryStore.defaultTone.subtitle,
+                selectedLabel: memoryStore.defaultTone.title,
+                palette: palette
+            ) {
+                Picker(
+                    "沟通风格",
+                    selection: Binding(
+                        get: { memoryStore.defaultTone },
+                        set: { next in
+                            guard next != memoryStore.defaultTone else { return }
+                            fireSoftHaptic()
+                            UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                                memoryStore.defaultTone = next
+                            }
+                        }
+                    )
+                ) {
+                    Text("温和（默认）").tag(CommunicationTone.warm)
+                    Text("精炼").tag(CommunicationTone.concise)
+                    Text("陪伴").tag(CommunicationTone.companion)
+                }
+            }
 
         case .capabilities:
             NavigationLink(value: Destination.capabilities) {
@@ -1252,17 +1286,29 @@ private struct SettingsToggleRow: View {
 private struct SettingsMenuRow<MenuContent: View>: View {
     let icon: String
     let title: String
+    var subtitle: String? = nil
     let selectedLabel: String
     let palette: UltronPalette
     @ViewBuilder let menuContent: () -> MenuContent
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(alignment: .center, spacing: 12) {
             SettingsMonoIcon(icon, palette: palette)
 
-            Text(title)
-                .font(.subheadline)
-                .foregroundStyle(palette.ink)
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text(title)
+                    .font(.subheadline)
+                    .foregroundStyle(palette.ink)
+
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryInk)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .contentTransition(.opacity)
+                }
+            }
 
             Spacer(minLength: 8)
 

@@ -33,6 +33,10 @@ enum PreviewScene: String {
     case v13SettingsMonochrome = "v13-settings-monochrome"
     case v13SettingsRules = "v13-settings-rules"
     case v13SettingsMTLS = "v13-settings-mtls"
+    case v15DuetChat = "v15-duet-chat"
+    case v15DuetTasks = "v15-duet-tasks"
+    case v15DotChronicle = "v15-dot-chronicle"
+    case v15CalmEmpty = "v15-calm-empty"
 
     static var current: PreviewScene? {
         let args = ProcessInfo.processInfo.arguments
@@ -856,6 +860,272 @@ enum PreviewScene: String {
             expiresAt: Date().addingTimeInterval(240 * 86_400),
             installedAt: Date().addingTimeInterval(-12 * 86_400)
         )
+    }
+
+    // MARK: - v1.5.0 Flagship Companion Acceptance Fixtures (Strictly In-Memory)
+
+    static let v15MovingChannelSessionID = "demo-moving"
+
+    static var sampleV15Channels: [ChannelProfile] {
+        let now = Date()
+        return [
+            ChannelProfile(
+                id: primarySessionID,
+                name: "全部",
+                icon: "sparkles",
+                tint: .vermilion,
+                note: "日常随手问询、日程整理与灵感速记",
+                isPrimary: true,
+                updatedAt: now.addingTimeInterval(-4 * 60),
+                defaultTone: nil,
+                channelRules: []
+            ),
+            ChannelProfile(
+                id: v15MovingChannelSessionID,
+                name: "搬家规划",
+                icon: "house",
+                tint: .coral,
+                note: "新居搬迁节点、比价清单与水电交接核对",
+                isPrimary: false,
+                updatedAt: now.addingTimeInterval(-18 * 60),
+                defaultTone: .concise,
+                channelRules: [
+                    "对比方案直接给推荐项与预估预算",
+                    "清单按时间倒推并标出最晚截止日"
+                ]
+            ),
+            ChannelProfile(
+                id: "demo-1",
+                name: "东京出差",
+                icon: "airplane",
+                tint: .slate,
+                note: "周二至周五东京差旅安排，优先给出高效交通路线与轻装建议",
+                isPrimary: false,
+                updatedAt: now.addingTimeInterval(-45 * 60)
+            ),
+            ChannelProfile(
+                id: "demo-2",
+                name: "设计系统",
+                icon: "paintbrush",
+                tint: .blush,
+                note: "纸面质感、Liquid Glass 克制原则与动效手感沉淀",
+                isPrimary: false,
+                updatedAt: now.addingTimeInterval(-3 * 3600)
+            )
+        ]
+    }
+
+    static var sampleV15History: [Conversation] {
+        let now = Date()
+        let movingConv = Conversation(
+            id: v15MovingChannelSessionID,
+            title: "新居搬家规划与比价清单",
+            opening: "帮我按时间节点整理下周搬家的核心准备项",
+            answer: "搬家前的三个核心节点帮你理清了，要不要先按这个顺序锁定下来？",
+            date: now.addingTimeInterval(-12 * 60),
+            count: 6
+        )
+        return [movingConv] + sampleHistory
+    }
+
+    static var sampleV15ChatLines: [Line] {
+        [
+            Line(
+                mine: true,
+                text: "在搬家规划里优先按时间节点给可执行清单，不用展开客套。"
+            ),
+            Line(
+                mine: false,
+                text: "明白，后续都直接按时间倒推给精简清单。"
+            ),
+            Line(
+                mine: true,
+                text: "下周准备搬家，东西不算多，帮我把最关键的准备节点理一版精简清单。"
+            ),
+            Line(
+                mine: false,
+                text: """
+                搬家前的三个核心节点帮你理清了：
+
+                - **本周五前**：确认搬家公司档期与纸箱数量
+                - **下周二晚**：打包非日常物品并按房间贴标
+                - **搬家当天**：水电燃气抄表拍照留底
+
+                要不要先按这个顺序锁定下来？
+                """
+            )
+        ]
+    }
+
+    static var sampleV15Tasks: [UltronTask] {
+        let now = Date()
+        return [
+            // 1 Awaiting Review (待审阅 · 1)
+            UltronTask(
+                title: "确认写入搬家比价与档期摘要",
+                note: "Hermes 等待确认后将比价结论归档至搬家规划清单",
+                status: .awaitingReview,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                sourceLinePreview: "已对比 3 家搬家团队报价与打包服务，建议优先锁定周五上午档期",
+                dueLabel: nil,
+                createdAt: now.addingTimeInterval(-25 * 60),
+                updatedAt: now.addingTimeInterval(-20 * 60),
+                isStarred: false
+            ),
+            // 2 Important Active Tasks (重要任务 · 2)
+            UltronTask(
+                title: "确认搬家公司档期与纸箱数量",
+                note: "优先确认周五上午档期及大件拆装费用",
+                status: .active,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                sourceLinePreview: "本周五前：确认搬家公司档期与纸箱数量",
+                dueLabel: "周五 18:00",
+                createdAt: now.addingTimeInterval(-90 * 60),
+                updatedAt: now.addingTimeInterval(-35 * 60),
+                isStarred: true
+            ),
+            UltronTask(
+                title: "核对下周东京出差轻装清单",
+                note: "带一件可折叠防风外套与高功率 C-to-C 线",
+                status: .active,
+                channelID: "demo-1",
+                channelName: "东京出差",
+                sourceLinePreview: "东京这周夜间降温，带一件可折叠防风外套即可",
+                dueLabel: "明天 12:00",
+                createdAt: now.addingTimeInterval(-3 * 3600),
+                updatedAt: now.addingTimeInterval(-70 * 60),
+                isStarred: false
+            ),
+            // 3 Resolved Tasks (已解决 · 3 >)
+            UltronTask(
+                title: "完成新居宽带迁移预约",
+                note: "已预约下周三下午上门装机",
+                status: .resolved,
+                channelID: v15MovingChannelSessionID,
+                channelName: "搬家规划",
+                createdAt: now.addingTimeInterval(-18 * 3600),
+                updatedAt: now.addingTimeInterval(-4 * 3600),
+                resolvedAt: now.addingTimeInterval(-4 * 3600),
+                isStarred: false
+            ),
+            UltronTask(
+                title: "同步本周产品与设计评审结论",
+                note: nil,
+                status: .resolved,
+                channelID: primarySessionID,
+                channelName: "全部",
+                createdAt: now.addingTimeInterval(-22 * 3600),
+                updatedAt: now.addingTimeInterval(-6 * 3600),
+                resolvedAt: now.addingTimeInterval(-6 * 3600),
+                isStarred: false
+            ),
+            UltronTask(
+                title: "预订羽田往返接送与酒店入住",
+                note: nil,
+                status: .resolved,
+                channelID: "demo-1",
+                channelName: "东京出差",
+                createdAt: now.addingTimeInterval(-30 * 3600),
+                updatedAt: now.addingTimeInterval(-9 * 3600),
+                resolvedAt: now.addingTimeInterval(-9 * 3600),
+                isStarred: false
+            )
+        ]
+    }
+
+    static var sampleV15TodayPulseSnapshot: TodayBriefSnapshot {
+        let base = sampleTodayPanoramicSnapshot
+        let calmLoad = ScheduleLoadDigest(
+            meetingMinutesToday: 105,
+            backToBackCount: 0,
+            longestFreeBlockLabel: "13:30–16:00（2.5 小时）",
+            overdueReminderCount: 0
+        )
+        return TodayBriefSnapshot(
+            todayEvents: Array(base.todayEvents.prefix(2)),
+            tomorrowEvents: base.tomorrowEvents,
+            pendingReminders: [],
+            health: sampleHealthDigest,
+            scheduleLoad: calmLoad,
+            upcomingBirthdays: base.upcomingBirthdays,
+            ambient: sampleAmbientCity,
+            updatedAt: base.updatedAt
+        )
+    }
+
+    static var sampleV15CalmEmptySnapshot: TodayBriefSnapshot {
+        let now = Date()
+        let calmLoad = ScheduleLoadDigest(
+            meetingMinutesToday: 0,
+            backToBackCount: 0,
+            longestFreeBlockLabel: "全天舒展",
+            overdueReminderCount: 0
+        )
+        return TodayBriefSnapshot(
+            todayEvents: [],
+            tomorrowEvents: [],
+            pendingReminders: [],
+            health: sampleHealthDigest,
+            scheduleLoad: calmLoad,
+            upcomingBirthdays: [],
+            ambient: sampleAmbientCity,
+            updatedAt: now
+        )
+    }
+
+    static var sampleV15ChronicleEntries: [MemoryEntry] {
+        let cal = Calendar.current
+        let now = Date()
+        let startOfThisWeek = cal.dateInterval(of: .weekOfYear, for: now)?.start
+            ?? cal.startOfDay(for: now)
+        let earlierThisWeek = max(startOfThisWeek.addingTimeInterval(3600), now.addingTimeInterval(-5 * 3600))
+        let lastWeekRecent = startOfThisWeek.addingTimeInterval(-2 * 86_400)
+        let lastWeekEarlier = startOfThisWeek.addingTimeInterval(-4 * 86_400)
+
+        return [
+            MemoryEntry(
+                category: .rule,
+                text: "搬家与大额采买对比方案时，直接给首选建议与预估预算区间。",
+                enabled: true,
+                updatedAt: now.addingTimeInterval(-90 * 60),
+                provenance: MemoryProvenance(
+                    channelName: "搬家规划",
+                    snippet: "搬家预算尽量控制在五千以内，对比方案直接给推荐项和预算区间。"
+                )
+            ),
+            MemoryEntry(
+                category: .style,
+                text: "回复先给核心结论，再按要点展开，保持克制简洁，少用感叹号。",
+                enabled: true,
+                updatedAt: earlierThisWeek,
+                provenance: MemoryProvenance(
+                    channelName: "全部",
+                    snippet: "平时回复结论先行，克制一点，不要太官方。"
+                )
+            ),
+            MemoryEntry(
+                category: .schedule,
+                text: "工作日 09:00–11:30 优先保留为不被打扰的深度写作与编码时段。",
+                enabled: true,
+                updatedAt: lastWeekRecent,
+                provenance: MemoryProvenance(
+                    channelName: "设计系统",
+                    snippet: "上午九点到十一点半尽量别排会，我要留整块时间写代码。"
+                )
+            ),
+            MemoryEntry(
+                category: .life,
+                text: "手冲偏爱浅烘水洗豆，晚间 10 点后不安排高强度任务。",
+                enabled: true,
+                updatedAt: lastWeekEarlier,
+                provenance: MemoryProvenance(
+                    channelName: "搬家规划",
+                    snippet: "晚上十点后就收尾休息，不再安排高强度事务。"
+                )
+            )
+        ]
     }
 }
 #endif

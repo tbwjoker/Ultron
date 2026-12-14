@@ -1,10 +1,20 @@
 import SwiftUI
 
+struct ChannelEditorResult: Equatable, Sendable {
+    let name: String
+    let icon: String
+    let tint: ChannelTint
+    let note: String
+    let isPrimary: Bool
+    let defaultTone: CommunicationTone?
+    let channelRules: [String]
+}
+
 struct ChannelEditorView: View {
     let isEditing: Bool
     let titleOverride: String?
     let initialFocusInstructions: Bool
-    let onSave: (_ name: String, _ icon: String, _ tint: ChannelTint, _ note: String, _ isPrimary: Bool) -> Void
+    let onSaveResult: (ChannelEditorResult) -> Void
     let onRemove: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
@@ -16,6 +26,10 @@ struct ChannelEditorView: View {
     @State private var tint: ChannelTint
     @State private var note: String
     @State private var isPrimary: Bool
+    @State private var defaultTone: CommunicationTone?
+    @State private var channelRules: [String]
+    @State private var newRuleDraft: String = ""
+    @State private var selectedTemplateID: String? = nil
     @State private var pickerExpanded: Bool
     @State private var hasAppliedInitialFocus = false
     #if os(iOS)
@@ -26,6 +40,7 @@ struct ChannelEditorView: View {
     private enum Field: Hashable {
         case name
         case note
+        case newRule
     }
 
     init(
@@ -36,21 +51,25 @@ struct ChannelEditorView: View {
         initialTint: ChannelTint = .vermilion,
         initialNote: String = "",
         initialIsPrimary: Bool = false,
+        initialDefaultTone: CommunicationTone? = nil,
+        initialChannelRules: [String] = [],
         initialPickerExpanded: Bool = false,
         initialFocusInstructions: Bool = false,
-        onSave: @escaping (_ name: String, _ icon: String, _ tint: ChannelTint, _ note: String, _ isPrimary: Bool) -> Void,
+        onSaveResult: @escaping (ChannelEditorResult) -> Void,
         onRemove: (() -> Void)? = nil
     ) {
         self.isEditing = isEditing
         self.titleOverride = title
         self.initialFocusInstructions = initialFocusInstructions
-        self.onSave = onSave
+        self.onSaveResult = onSaveResult
         self.onRemove = onRemove
         _name = State(initialValue: initialName)
         _icon = State(initialValue: initialIcon.isEmpty ? "sparkles" : initialIcon)
         _tint = State(initialValue: initialTint)
         _note = State(initialValue: initialNote)
         _isPrimary = State(initialValue: initialIsPrimary)
+        _defaultTone = State(initialValue: initialDefaultTone)
+        _channelRules = State(initialValue: ChannelProfile.sanitizeRules(initialChannelRules))
         let shouldExpandPicker = initialFocusInstructions ? false : initialPickerExpanded
         _pickerExpanded = State(initialValue: shouldExpandPicker)
         #if os(iOS)
@@ -59,10 +78,44 @@ struct ChannelEditorView: View {
     }
 
     init(
-        profile: ChannelProfile,
+        isEditing: Bool = false,
+        title: String? = nil,
+        initialName: String = "",
+        initialIcon: String = "sparkles",
+        initialTint: ChannelTint = .vermilion,
+        initialNote: String = "",
+        initialIsPrimary: Bool = false,
+        initialDefaultTone: CommunicationTone? = nil,
+        initialChannelRules: [String] = [],
         initialPickerExpanded: Bool = false,
         initialFocusInstructions: Bool = false,
         onSave: @escaping (_ name: String, _ icon: String, _ tint: ChannelTint, _ note: String, _ isPrimary: Bool) -> Void,
+        onRemove: (() -> Void)? = nil
+    ) {
+        self.init(
+            isEditing: isEditing,
+            title: title,
+            initialName: initialName,
+            initialIcon: initialIcon,
+            initialTint: initialTint,
+            initialNote: initialNote,
+            initialIsPrimary: initialIsPrimary,
+            initialDefaultTone: initialDefaultTone,
+            initialChannelRules: initialChannelRules,
+            initialPickerExpanded: initialPickerExpanded,
+            initialFocusInstructions: initialFocusInstructions,
+            onSaveResult: { result in
+                onSave(result.name, result.icon, result.tint, result.note, result.isPrimary)
+            },
+            onRemove: onRemove
+        )
+    }
+
+    init(
+        profile: ChannelProfile,
+        initialPickerExpanded: Bool = false,
+        initialFocusInstructions: Bool = false,
+        onSaveResult: @escaping (ChannelEditorResult) -> Void,
         onRemove: (() -> Void)? = nil
     ) {
         self.init(
@@ -73,9 +126,29 @@ struct ChannelEditorView: View {
             initialTint: profile.tint,
             initialNote: profile.note,
             initialIsPrimary: profile.isPrimary,
+            initialDefaultTone: profile.defaultTone,
+            initialChannelRules: profile.channelRules,
             initialPickerExpanded: initialPickerExpanded,
             initialFocusInstructions: initialFocusInstructions,
-            onSave: onSave,
+            onSaveResult: onSaveResult,
+            onRemove: onRemove
+        )
+    }
+
+    init(
+        profile: ChannelProfile,
+        initialPickerExpanded: Bool = false,
+        initialFocusInstructions: Bool = false,
+        onSave: @escaping (_ name: String, _ icon: String, _ tint: ChannelTint, _ note: String, _ isPrimary: Bool) -> Void,
+        onRemove: (() -> Void)? = nil
+    ) {
+        self.init(
+            profile: profile,
+            initialPickerExpanded: initialPickerExpanded,
+            initialFocusInstructions: initialFocusInstructions,
+            onSaveResult: { result in
+                onSave(result.name, result.icon, result.tint, result.note, result.isPrimary)
+            },
             onRemove: onRemove
         )
     }
@@ -117,6 +190,9 @@ struct ChannelEditorView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 16) {
+                        if !isEditing {
+                            quickTemplatesSection
+                        }
                         heroPreviewSection
                         if pickerExpanded {
                             customizationPanel
@@ -178,6 +254,54 @@ struct ChannelEditorView: View {
         .presentationBackgroundInteraction(.disabled)
         #endif
         .modifier(ChannelEditorSheetModifier())
+    }
+
+    // MARK: - Quick-Start Monochrome Templates (New Channel Only)
+
+    private var quickTemplatesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("快速模板")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(palette.tertiaryInk)
+                .padding(.horizontal, 4)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(ChannelStore.templates) { template in
+                        let isSelected = selectedTemplateID == template.id
+                        Button {
+                            applyTemplate(template)
+                        } label: {
+                            HStack(spacing: 5.5) {
+                                Image(systemName: template.icon)
+                                    .font(.system(size: 12, weight: .regular))
+                                    .foregroundStyle(isSelected ? palette.ink : palette.secondaryInk)
+                                Text(template.name)
+                                    .font(.footnote.weight(isSelected ? .medium : .regular))
+                                    .foregroundStyle(isSelected ? palette.ink : palette.secondaryInk)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(
+                                isSelected ? palette.surfaceSoft : palette.surface,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule()
+                                    .stroke(
+                                        isSelected ? palette.ink.opacity(0.24) : palette.hairline,
+                                        lineWidth: isSelected ? 0.9 : 0.65
+                                    )
+                            )
+                        }
+                        .buttonStyle(PressScaleStyle(scale: 0.96))
+                        .accessibilityLabel("使用\(template.name)模板")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+        }
     }
 
     // MARK: - Hero Circular Morandi Medallion Preview
@@ -498,6 +622,12 @@ struct ChannelEditorView: View {
                 .padding(.horizontal, 6)
             }
 
+            // Channel default communication tone card
+            channelToneCard
+
+            // Channel-scoped rules card
+            channelRulesCard
+
             // Primary channel toggle card
             Toggle(isOn: $isPrimary) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -527,6 +657,166 @@ struct ChannelEditorView: View {
             UltronMotion.resolve(UltronMotion.composer, reduceMotion: reduceMotion),
             value: focusedField
         )
+    }
+
+    // MARK: - Channel Tone & Scoped Rules Cards
+
+    private var channelToneCard: some View {
+        let toneOptions: [(tone: CommunicationTone?, label: String)] = [
+            (nil, "跟随全局"),
+            (.concise, CommunicationTone.concise.title),
+            (.warm, CommunicationTone.warm.title),
+            (.companion, CommunicationTone.companion.title)
+        ]
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("本频道默认语气")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.secondaryInk)
+                Spacer()
+                Text(defaultTone?.subtitle ?? "沿用全局回复语气")
+                    .font(.caption)
+                    .foregroundStyle(palette.tertiaryInk)
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(toneOptions.indices, id: \.self) { index in
+                    let option = toneOptions[index]
+                    let isSelected = defaultTone == option.tone
+                    Button {
+                        Haptics.soft()
+                        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                            defaultTone = option.tone
+                        }
+                    } label: {
+                        Text(option.label)
+                            .font(.caption.weight(isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? tintColor : palette.secondaryInk)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                Capsule()
+                                    .fill(isSelected ? tint.wash(for: scheme) : palette.surfaceSoft.opacity(0.75))
+                            )
+                            .overlay(
+                                Capsule()
+                                    .stroke(
+                                        isSelected ? tint.stroke(for: scheme, emphasized: true) : Color.clear,
+                                        lineWidth: 0.85
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("本频道默认语气：\(option.label)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 0.65)
+        )
+    }
+
+    private var channelRulesCard: some View {
+        let trimmedRule = newRuleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("频道专属规则")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.secondaryInk)
+                    Spacer()
+                    Text(channelRules.isEmpty ? "可选" : "\(channelRules.count) 条")
+                        .font(.caption)
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+
+                if !channelRules.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(channelRules.enumerated()), id: \.offset) { index, rule in
+                            HStack(alignment: .top, spacing: 8) {
+                                Circle()
+                                    .fill(tintColor.opacity(0.75))
+                                    .frame(width: 5, height: 5)
+                                    .padding(.top, 7)
+
+                                Text(rule)
+                                    .font(.subheadline)
+                                    .foregroundStyle(palette.ink)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                Button {
+                                    removeRule(at: index)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(palette.tertiaryInk)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("删除规则：\(rule)")
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    Rectangle()
+                        .fill(palette.hairline)
+                        .frame(height: 0.6)
+                }
+
+                HStack(spacing: 8) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(trimmedRule.isEmpty ? palette.tertiaryInk : tintColor)
+
+                    TextField("添加规则，例如：优先给可执行清单", text: $newRuleDraft)
+                        .textFieldStyle(.plain)
+                        .font(.subheadline)
+                        .foregroundStyle(palette.ink)
+                        .focused($focusedField, equals: .newRule)
+                        #if os(iOS)
+                        .submitLabel(.done)
+                        #endif
+                        .onSubmit {
+                            appendRule()
+                        }
+
+                    if !trimmedRule.isEmpty {
+                        Button("添加") {
+                            appendRule()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(tintColor)
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .id(Field.newRule)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(
+                        focusedField == .newRule ? tint.stroke(for: scheme, emphasized: true) : palette.hairline,
+                        lineWidth: focusedField == .newRule ? 1.1 : 0.65
+                    )
+            )
+
+            Text("仅在此频道生效，发送时自动随上下文折叠附带，不影响其他频道。")
+                .font(.caption)
+                .foregroundStyle(palette.tertiaryInk)
+                .lineSpacing(2)
+                .padding(.horizontal, 6)
+        }
     }
 
     // MARK: - Edit Mode Remove Action
@@ -566,6 +856,37 @@ struct ChannelEditorView: View {
 
     // MARK: - Actions
 
+    private func applyTemplate(_ template: ChannelTemplate) {
+        Haptics.soft()
+        focusedField = nil
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            selectedTemplateID = template.id
+            name = template.name
+            icon = template.icon
+            tint = template.tint
+            note = template.purpose
+            defaultTone = template.defaultTone
+        }
+    }
+
+    private func appendRule() {
+        let candidate = newRuleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return }
+        Haptics.soft()
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            channelRules = ChannelProfile.sanitizeRules(channelRules + [candidate])
+            newRuleDraft = ""
+        }
+    }
+
+    private func removeRule(at index: Int) {
+        guard channelRules.indices.contains(index) else { return }
+        Haptics.soft()
+        UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+            channelRules.remove(at: index)
+        }
+    }
+
     private func togglePicker() {
         Haptics.soft()
         focusedField = nil
@@ -581,9 +902,23 @@ struct ChannelEditorView: View {
 
     private func commitSave() {
         guard canSave else { return }
+        let pendingRule = newRuleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalRules = pendingRule.isEmpty
+            ? ChannelProfile.sanitizeRules(channelRules)
+            : ChannelProfile.sanitizeRules(channelRules + [pendingRule])
         Haptics.success()
         focusedField = nil
-        onSave(trimmedName, icon, tint, trimmedNote, isPrimary)
+        onSaveResult(
+            ChannelEditorResult(
+                name: trimmedName,
+                icon: icon,
+                tint: tint,
+                note: trimmedNote,
+                isPrimary: isPrimary,
+                defaultTone: defaultTone,
+                channelRules: finalRules
+            )
+        )
         dismiss()
     }
 }
