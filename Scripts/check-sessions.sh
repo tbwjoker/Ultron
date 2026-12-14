@@ -12,5 +12,5 @@ if [[ -n "${SIM_DEVICE:-}" ]]; then
   platform=(-target arm64-apple-ios17.0-simulator -sdk "$SDKROOT")
   run=(xcrun simctl spawn "$SIM_DEVICE")
 fi
-swiftc -D SESSION_TEST App/{Access,Gateway,Site,Channel,History,MessageBody,ChannelStore,TaskStore,MemoryStore,LifeRhythmStore,DocumentStore,CloudSyncEngine,FollowUpEngine}.swift Tests/SessionProbe.swift "${platform[@]}" -framework Security -framework CoreFoundation -framework SwiftUI -o "$tmp/probe"
+swiftc -D SESSION_TEST App/{Access,Gateway,Site,Channel,History,MessageBody,ChannelStore,TaskStore,MemoryStore,LifeRhythmStore,DocumentStore,CloudSyncEngine,FollowUpEngine}.swift Tests/SessionProbe.swift ${platform[@]+"${platform[@]}"} -framework Security -framework CoreFoundation -framework SwiftUI -o "$tmp/probe"
 if [[ -n "${SIM_DEVICE:-}" ]]; then "${run[@]}" "$tmp/probe"; else "$tmp/probe"; fi
