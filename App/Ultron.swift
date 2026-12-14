@@ -16079,6 +16079,7 @@ private final class ReplySpeechSpeaker: NSObject, ObservableObject {
 
     #if canImport(AVFoundation)
     private let synthesizer = AVSpeechSynthesizer()
+    private var activeUtterance: AVSpeechUtterance?
     #endif
 
     override init() {
@@ -16096,6 +16097,7 @@ private final class ReplySpeechSpeaker: NSObject, ObservableObject {
             synthesizer.stopSpeaking(at: .immediate)
         }
         #if os(iOS)
+        deactivateAudioSession()
         let audioSession = AVAudioSession.sharedInstance()
         try? audioSession.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try? audioSession.setActive(true, options: .notifyOthersOnDeactivation)
@@ -16104,6 +16106,7 @@ private final class ReplySpeechSpeaker: NSObject, ObservableObject {
         utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 0.98
         utterance.pitchMultiplier = 1.0
+        activeUtterance = utterance
         isSpeaking = true
         synthesizer.speak(utterance)
         #endif
@@ -16111,14 +16114,24 @@ private final class ReplySpeechSpeaker: NSObject, ObservableObject {
 
     func stop() {
         #if canImport(AVFoundation)
+        activeUtterance = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
+        #if os(iOS)
+        deactivateAudioSession()
+        #endif
         #endif
         if isSpeaking {
             isSpeaking = false
         }
     }
+
+    #if os(iOS)
+    private func deactivateAudioSession() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+    #endif
 
     private static let speechCodeFenceRegex = try? NSRegularExpression(pattern: "```[\\s\\S]*?```")
     private static let speechMarkdownLinkRegex = try? NSRegularExpression(pattern: "\\[([^\\]]+)\\]\\([^)]+\\)")
@@ -16152,13 +16165,23 @@ private final class ReplySpeechSpeaker: NSObject, ObservableObject {
 extension ReplySpeechSpeaker: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
-            self?.isSpeaking = false
+            guard let self, self.activeUtterance === utterance else { return }
+            self.activeUtterance = nil
+            self.isSpeaking = false
+            #if os(iOS)
+            self.deactivateAudioSession()
+            #endif
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
-            self?.isSpeaking = false
+            guard let self, self.activeUtterance === utterance else { return }
+            self.activeUtterance = nil
+            self.isSpeaking = false
+            #if os(iOS)
+            self.deactivateAudioSession()
+            #endif
         }
     }
 }
