@@ -42,7 +42,7 @@ struct ChannelHomeView: View {
     let onToggleTaskComplete: (UltronTask) -> Void
     let onRestoreTask: (UltronTask) -> Void
     let onOpenTask: (UltronTask) -> Void
-    let onSubmitQuestion: (String) -> Void
+    let onSubmitQuestion: (String) -> Bool
     let onStartVoiceQuestion: () -> Void
     let onSelectSearchLine: ((Line) -> Void)?
 
@@ -94,7 +94,7 @@ struct ChannelHomeView: View {
         onToggleTaskComplete: @escaping (UltronTask) -> Void,
         onRestoreTask: @escaping (UltronTask) -> Void,
         onOpenTask: @escaping (UltronTask) -> Void,
-        onSubmitQuestion: @escaping (String) -> Void,
+        onSubmitQuestion: @escaping (String) -> Bool,
         onStartVoiceQuestion: @escaping () -> Void,
         onSelectSearchLine: ((Line) -> Void)? = nil
     ) {
@@ -152,12 +152,10 @@ struct ChannelHomeView: View {
     }
 
     private var scopedTasks: [UltronTask] {
-        taskStore.tasks.filter { task in
-            if let cleanChannelID {
-                return task.channelID == cleanChannelID
-            }
-            return true
+        if let cleanChannelID {
+            return taskStore.tasks.filter { $0.channelID == cleanChannelID }
         }
+        return isPrimaryChannel ? taskStore.tasks : []
     }
 
     private var unresolvedTasks: [UltronTask] {
@@ -191,7 +189,10 @@ struct ChannelHomeView: View {
     }
 
     private var channelDocuments: [UltronDocument] {
-        documentStore.documents(forChannelID: cleanChannelID)
+        if let cleanChannelID {
+            return documentStore.documents(forChannelID: cleanChannelID)
+        }
+        return isPrimaryChannel ? documentStore.documents(forChannelID: nil) : []
     }
 
     private var instructionsSummaryText: String {
@@ -1110,9 +1111,10 @@ struct ChannelHomeView: View {
         let trimmed = questionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         Haptics.tap()
-        questionDraft = ""
-        isQuestionFocused = false
-        onSubmitQuestion(trimmed)
+        if onSubmitQuestion(trimmed) {
+            questionDraft = ""
+            isQuestionFocused = false
+        }
     }
 
     private func dispatchPendingSearchSelection() {

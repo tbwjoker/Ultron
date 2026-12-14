@@ -128,11 +128,6 @@ private struct PresentedDocumentItem: Identifiable, Equatable {
     var zoomSourceID: String? = nil
 }
 
-private struct PresentedChannelHubItem: Identifiable, Equatable {
-    let id = UUID()
-    var zoomSourceID: String? = nil
-}
-
 private struct PresentedWorkspaceItem: Identifiable, Equatable {
     let id = UUID()
     var zoomSourceID: String? = nil
@@ -153,14 +148,13 @@ private struct RejectedRevisionPayload: Equatable {
 }
 
 private enum PendingSheetHandoff {
-    case editActiveChannel
     case openTaskThread(UUID, zoomSourceID: String?)
     case openChannel(String)
     case openDocument(UltronDocument)
     case dispatchTaskToUltron(UltronTask)
     case createChannel
     case createAndOpenDocument
-    case openChannelHub
+    case openChannelHome
     case openCapabilitiesBridge
     case openSettingsAccountAndNetwork
 }
@@ -744,7 +738,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @Namespace private var dockGlassNS
     @Namespace private var dockSegmentNS
     @Namespace private var documentZoomNS
-    @Namespace private var hubDocumentZoomNS
     @Namespace private var taskThreadDocZoomNS
     @Namespace private var chromeZoomNS
 
@@ -892,12 +885,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var settings = false
     @State private var settingsInitialDestination: SettingsView.InitialDestination = .root
     @State private var presentedDocument: PresentedDocumentItem?
-    @State private var presentedHubDocument: PresentedDocumentItem?
     @State private var revisingDocumentID: UUID?
     @State private var revisingStatusText: String?
     @State private var activeRevisionToken: UUID?
     @State private var rejectedRevision: RejectedRevisionPayload?
-    @State private var presentedChannelHub: PresentedChannelHubItem? = nil
+    @State private var isShowingChannelHome = false
     @State private var presentedWorkspace: PresentedWorkspaceItem? = nil
     @State private var presentedTaskThread: PresentedTaskThreadItem?
     @State private var presentedTaskThreadDocument: PresentedDocumentItem?
@@ -950,6 +942,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         _selectedTab = State(initialValue: initialTab)
         _dockCollapsedByScroll = State(initialValue: scene == .v11ChatScrolled || scene == .v13GlassMorph)
         _showHistory = State(initialValue: scene == .history || scene == .v200DuetDrawer)
+        _isShowingChannelHome = State(initialValue: scene == .v210ChannelHub)
         _homeRevealed = State(initialValue: inMemory)
         #else
         let inMemory = false
@@ -1661,13 +1654,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }) { item in
                 documentSheetContent(for: item)
             }
-            .sheet(item: $presentedChannelHub, onDismiss: {
-                presentedHubDocument = nil
-                flushPendingSheetHandoff()
-            }) { item in
-                channelHubSheetContent
-                    .ultronZoomDestination(id: item.zoomSourceID, in: chromeZoomNS)
-            }
             .sheet(item: $presentedWorkspace, onDismiss: {
                 flushPendingSheetHandoff()
             }) { item in
@@ -1717,9 +1703,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 Button("取消", role: .cancel) {}
                 Button("移入垃圾桶", role: .destructive) {
                     if let id = activeSessionID {
-                        let item = history.first(where: { $0.id == id })
-                            ?? Conversation(id: id, title: currentTitle, opening: lines.first(where: { $0.mine })?.text, answer: nil, date: currentSessionDate, count: lines.count)
-                        archiveConversation(item, true)
+                        archiveConversation(activeConversationSnapshot(for: id), true)
                     }
                 }
             } message: {
@@ -1780,10 +1764,19 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
                 // Main Stage (对话 / 任务 / 记忆与规则 + Persistent Liquid Glass Top & Bottom Chrome)
                 ZStack(alignment: .top) {
-                    mainStage(width: geo.size.width, height: geo.size.height)
-                        .environment(\.openURL, OpenURLAction { url in
-                            handleConversationLink(url)
-                        })
+                    NavigationStack {
+                        mainStage(width: geo.size.width, height: geo.size.height)
+                            .background(palette.paper.ignoresSafeArea())
+                            #if os(iOS)
+                            .toolbar(.hidden, for: .navigationBar)
+                            #endif
+                            .navigationDestination(isPresented: $isShowingChannelHome) {
+                                channelHomeDestination
+                            }
+                    }
+                    .environment(\.openURL, OpenURLAction { url in
+                        handleConversationLink(url)
+                    })
 
                     if let toastNotice, resolvedToastPlacement(for: toastNotice) == .top {
                         toastPill(toastNotice)
@@ -1859,7 +1852,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     #endif
                 }
                 .modifier(DrawerStagePanModifier(
-                    canOpen: live && !showHistory && !typing && !typingTask && !isVoiceActive && !isReplyFocusActive && longPressTarget == nil,
+                    canOpen: live && !showHistory && !isShowingChannelHome && !typing && !typingTask && !isVoiceActive && !isReplyFocusActive && longPressTarget == nil,
                     isOpen: showHistory,
                     restrictToLeftEdge: shouldRestrictDrawerToLeftEdge,
                     timestampReveal: timestampReveal,
@@ -1894,6 +1887,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .padding(.bottom, bottomToastOffset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 .animation(UltronMotion.resolve(UltronMotion.drawer, reduceMotion: reduceMotion), value: showHistory)
+                .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isShowingChannelHome)
                 .animation(UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion), value: dockCollapsedByScroll)
                 .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: hasVisibleServerRequestCard)
                 .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: hasVisibleSnoozedClarifyBar)
@@ -2151,7 +2145,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func openDrawerGesture(width: CGFloat, height: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .named("ultron-root"))
             .onChanged { value in
-                guard live && !showHistory && !typing && !timestampReveal.isDragging && !isReplyFocusActive && longPressTarget == nil else { return }
+                guard live && !showHistory && !isShowingChannelHome && !typing && !timestampReveal.isDragging && !isReplyFocusActive && longPressTarget == nil else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
                 if !drawerMotion.isDragging {
@@ -2372,89 +2366,25 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @ViewBuilder
     private var centerBrandEmblem: some View {
         if let custom = activeCustomChannelAppearance {
-            let docCount = activeHubDocumentCount
-            Menu {
-                Section(custom.name) {
-                    Button {
-                        openChannelHub()
-                    } label: {
-                        Label(
-                            docCount > 0 ? "频道中枢与文档（\(docCount)）" : "频道中枢与文档",
-                            systemImage: "square.grid.2x2"
-                        )
-                    }
-
-                    if live && activeSessionID != nil {
-                        Button {
-                            openEditCurrentChannel(focusInstructions: true)
-                        } label: {
-                            Label("频道说明与指令", systemImage: "text.alignleft")
-                        }
-                        .disabled(isSending)
-
-                        Button {
-                            openEditCurrentChannel(expandPicker: true)
-                        } label: {
-                            Label("自定义频道", systemImage: "slider.horizontal.3")
-                        }
-                        .disabled(isSending)
-
-                        Button {
-                            setCurrentAsPrimary()
-                        } label: {
-                            Label("设为主频道", systemImage: "star")
-                        }
-                        .disabled(isSending)
-
-                        Button {
-                            if isPreviewMode {
-                                showToast("对话已是最新状态")
-                            } else {
-                                restore()
-                            }
-                        } label: {
-                            Label("重新同步", systemImage: "arrow.clockwise")
-                        }
-                        .disabled(isSending)
-                    } else if pendingChannel != nil {
-                        Button {
-                            openEditPendingChannel()
-                        } label: {
-                            Label("编辑频道", systemImage: "slider.horizontal.3")
-                        }
-                    }
-                }
-
-                if live && activeSessionID != nil {
-                    Section {
-                        Button(role: .destructive) {
-                            confirmArchiveCurrent = true
-                        } label: {
-                            Label("移入垃圾桶", systemImage: "archivebox")
-                        }
-                        .disabled(isSending)
-                    }
-                }
+            Button {
+                openChannelHome()
             } label: {
                 customChannelTopCapsule(custom)
             }
-            #if os(macOS)
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            #endif
+            .buttonStyle(PressScaleStyle(scale: 0.96))
             .ultronGlassID("top-center", in: headerGlassNS)
             .ultronGlassTransition(.matchedGeometry)
             .accessibilityLabel("当前频道：\(custom.name)")
-            .accessibilityHint("轻点打开频道中枢、文档与频道设置")
+            .accessibilityHint("轻点进入频道主页")
         } else if live {
             let docCount = activeHubDocumentCount
             Menu {
                 Section(centerMenuTitle) {
                     Button {
-                        openChannelHub()
+                        openChannelHome(fromMenu: true)
                     } label: {
                         Label(
-                            docCount > 0 ? "频道中枢与文档（\(docCount)）" : "频道中枢与文档",
+                            docCount > 0 ? "频道主页与文档（\(docCount)）" : "频道主页与文档",
                             systemImage: "square.grid.2x2"
                         )
                     }
@@ -2661,10 +2591,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             Menu {
                 Section {
                     Button {
-                        openChannelHub(zoomSourceID: "top-channel-hub", fromMenu: true)
+                        openChannelHome(fromMenu: true)
                     } label: {
                         Label(
-                            docCount > 0 ? "频道中枢与文档（\(docCount)）" : "频道中枢与文档",
+                            docCount > 0 ? "频道主页与文档（\(docCount)）" : "频道主页与文档",
                             systemImage: "square.grid.2x2"
                         )
                     }
@@ -2691,7 +2621,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
 
                     Button {
-                        createNewDocumentAndOpen(fromHub: false)
+                        createNewDocumentAndOpen()
                     } label: {
                         Label("新建协作文档", systemImage: "doc.badge.plus")
                     }
@@ -2714,7 +2644,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .buttonStyle(.plain)
             #endif
             .ultronZoomSource(id: "top-channel-hub", in: chromeZoomNS, cornerRadius: 20)
-            .accessibilityLabel("频道中枢与端侧能力")
+            .accessibilityLabel("频道主页与端侧能力")
 
             Button {
                 Haptics.tap()
@@ -2979,7 +2909,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 openDocumentSheet(doc, zoomSourceID: nil)
             },
             onCreateDocument: {
-                createNewDocumentAndOpen(fromHub: false)
+                createNewDocumentAndOpen()
             }
         )
         .overlay(alignment: .bottom) {
@@ -3163,7 +3093,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .ultronScrollEdgeSoft(.top)
             .modifier(BottomSizeChangeScrollAnchorModifier())
             .modifier(ConversationHorizontalPanModifier(
-                enabled: selectedTab == .chat && !showHistory && !lines.isEmpty && !isReplyFocusActive && longPressTarget == nil,
+                enabled: selectedTab == .chat && !showHistory && !isShowingChannelHome && !lines.isEmpty && !isReplyFocusActive && longPressTarget == nil,
                 reveal: timestampReveal,
                 drawerMotion: drawerMotion,
                 frameRegistry: rowFrameRegistry,
@@ -7599,6 +7529,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func resolvedToastPlacement(for notice: ToastNotice) -> ToastPlacement {
         guard notice.placement == .bottom else { return .top }
         if !showHistory
+            && !isShowingChannelHome
             && selectedTab == .chat
             && (!pendingServerRequests.isEmpty || activeApprovalNotice != nil || isReplyFocusActive) {
             return .top
@@ -7609,6 +7540,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private var bottomToastOffset: CGFloat {
         if showHistory {
             return 16
+        }
+        if isShowingChannelHome {
+            return 10 + UltronDockMetrics.composerMinHeight + 12
         }
         switch selectedTab {
         case .chat:
@@ -7827,7 +7761,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                   channelInstructionsTarget == nil,
                   channelCustomizeTarget == nil,
                   presentedDocument == nil,
-                  presentedChannelHub == nil,
+                  !isShowingChannelHome,
                   presentedWorkspace == nil,
                   presentedTaskThread == nil,
                   presentedTaskThreadDocument == nil else { return }
@@ -8349,10 +8283,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             queuedPrompts = []
             toastNotice = nil
             presentedDocument = nil
-            presentedHubDocument = nil
             clearActiveRevision()
             rejectedRevision = nil
-            presentedChannelHub = nil
+            isShowingChannelHome = false
             presentedWorkspace = nil
             presentedTaskThread = nil
             presentedTaskThreadDocument = nil
@@ -9091,7 +9024,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 currentTitle = "搬家规划"
                 currentSessionDate = Date()
                 syncState = .idle
-                presentedChannelHub = PresentedChannelHubItem()
+                isShowingChannelHome = true
             case .v210TasksBranchDoc:
                 let chatLines = PreviewScene.sampleV210DocChatLines
                 selectedTab = .today
@@ -9539,7 +9472,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         switchToChatTab: Bool = true,
         attachContextChips: Bool = false,
         revisionContext: DocumentRevisionContext? = nil,
-        dispatchedTaskID: UUID? = nil
+        dispatchedTaskID: UUID? = nil,
+        allowFallbackToPrimary: Bool = true,
+        restoreDraftOnFailure: Bool = false
     ) -> Bool {
         if historyLoading && historyIsSilent {
             cancelSilentHistoryPrewarm()
@@ -9562,6 +9497,26 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
         #if DEBUG
         if isPreviewMode {
+            if !allowFallbackToPrimary && explicitTargetID == nil {
+                guard (pendingChannel != nil && previewSessionID == nil)
+                    || (pendingChannel == nil && previewSessionID == nil && channels.primaryProfile() == nil) else {
+                    if let revisionContext {
+                        clearRevisionIfMatching(token: revisionContext.token)
+                    }
+                    return false
+                }
+                if pendingChannel == nil && previewSessionID == nil && channels.primaryProfile() == nil {
+                    isComposingInUnboundPrimaryChannel = true
+                }
+                return send(
+                    overrideText: prompt,
+                    attachContextChips: attachContextChips,
+                    titleHint: titleHint,
+                    fromVoice: fromVoice,
+                    revisionContext: revisionContext,
+                    dispatchedTaskID: dispatchedTaskID
+                )
+            }
             let resolvedPreviewID = explicitTargetID ?? previewSessionID ?? PreviewScene.primarySessionID
             if previewSessionID != resolvedPreviewID {
                 if let prevID = previewSessionID {
@@ -9608,6 +9563,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         #endif
 
         if !live {
+            guard allowFallbackToPrimary else {
+                if let revisionContext {
+                    clearRevisionIfMatching(token: revisionContext.token)
+                }
+                return false
+            }
             return send(
                 overrideText: prompt,
                 attachContextChips: attachContextChips,
@@ -9618,8 +9579,23 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             )
         }
 
-        // Route into specified channel, current active channel, or Primary Channel (avoiding scattered one-off sessions)
-        let targetID: String? = explicitTargetID ?? activeSessionID ?? channels.primaryProfile()?.id
+        // Route into specified channel, current active channel, or Primary Channel (when fallback is allowed)
+        let targetID: String?
+        if allowFallbackToPrimary {
+            targetID = explicitTargetID ?? activeSessionID ?? channels.primaryProfile()?.id
+        } else if let explicitTargetID, !explicitTargetID.isEmpty {
+            targetID = explicitTargetID
+        } else if pendingChannel != nil && activeSessionID == nil {
+            targetID = nil
+        } else if pendingChannel == nil && activeSessionID == nil && channels.primaryProfile() == nil {
+            targetID = nil
+        } else {
+            if let revisionContext {
+                clearRevisionIfMatching(token: revisionContext.token)
+            }
+            return false
+        }
+
         guard let targetID, !targetID.isEmpty else {
             if pendingChannel == nil && activeSessionID == nil && channels.primaryProfile() == nil {
                 isComposingInUnboundPrimaryChannel = true
@@ -9634,7 +9610,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             )
         }
 
-        if gateway.selected == targetID && pendingRestoreSessionID == nil && !syncState.isSilentSyncing && !requiresExplicitSyncBeforeSend {
+        if gateway.selected == targetID && activeSessionID == targetID && pendingRestoreSessionID == nil && !syncState.isSilentSyncing && !requiresExplicitSyncBeforeSend {
             isComposingInUnboundPrimaryChannel = false
             return send(
                 overrideText: prompt,
@@ -9708,10 +9684,20 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
         syncTask = Task {
             var handedOffRevisionToSend = false
+            var handedOffPromptToSend = false
+            var didRestorePromptDraft = false
+
+            @MainActor func restorePromptDraftIfNeeded(toastMessage: String?) {
+                guard restoreDraftOnFailure, !handedOffPromptToSend, !didRestorePromptDraft else { return }
+                didRestorePromptDraft = true
+                restoreUnsentDraft(prompt, forSessionID: targetID, toastMessage: toastMessage)
+            }
+
             defer {
                 if let revisionContext, !handedOffRevisionToSend {
                     clearRevisionIfMatching(token: revisionContext.token)
                 }
+                restorePromptDraftIfNeeded(toastMessage: nil)
                 if gen == syncGeneration {
                     if syncTaskSessionID == targetID {
                         syncTask = nil
@@ -9791,6 +9777,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     syncState = resumed.running ? .serverRunning : .idle
                     if let revisionContext {
                         restoreRejectedRevision(revisionContext, toastMessage: "目标频道有待处理的确认请求，已保留修订指令")
+                    } else if restoreDraftOnFailure {
+                        restorePromptDraftIfNeeded(toastMessage: "当前频道有待处理的确认请求，已保留草稿")
                     } else if dispatchedTaskID != nil {
                         showToast("目标频道有待处理的确认请求，消息未发出")
                     } else {
@@ -9801,6 +9789,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     syncState = .serverRunning
                     if let revisionContext {
                         restoreRejectedRevision(revisionContext, toastMessage: "目标频道仍在生成回复，已保留修订指令")
+                    } else if restoreDraftOnFailure {
+                        restorePromptDraftIfNeeded(toastMessage: "当前频道仍在生成回复，已保留草稿")
                     } else if dispatchedTaskID != nil {
                         showToast("目标频道仍在生成回复，消息未发出")
                     } else {
@@ -9823,8 +9813,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     )
                     if accepted {
                         handedOffRevisionToSend = true
+                        handedOffPromptToSend = true
                     } else if let revisionContext {
                         restoreRejectedRevision(revisionContext, toastMessage: "当前无法发起修订，已保留指令")
+                    } else if restoreDraftOnFailure {
+                        restorePromptDraftIfNeeded(toastMessage: "当前暂无法发送，已保留草稿")
                     } else if dispatchedTaskID != nil {
                         showToast("当前暂无法发送，请稍后再试")
                     }
@@ -9839,6 +9832,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 syncState = .failed(.authExpired)
                 if let revisionContext {
                     restoreRejectedRevision(revisionContext, toastMessage: "登录已过期，已保留修订指令")
+                } else if restoreDraftOnFailure {
+                    restorePromptDraftIfNeeded(toastMessage: "登录已过期，已保留草稿")
                 } else if dispatchedTaskID != nil {
                     showToast("登录已过期，消息未发出")
                 }
@@ -9847,6 +9842,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 syncState = .failed(.mtlsNotConfigured)
                 if let revisionContext {
                     restoreRejectedRevision(revisionContext, toastMessage: "连接配置未就绪，已保留修订指令")
+                } else if restoreDraftOnFailure {
+                    restorePromptDraftIfNeeded(toastMessage: "连接配置未就绪，已保留草稿")
                 } else if dispatchedTaskID != nil {
                     showToast("连接配置未就绪，消息未发出")
                 }
@@ -9855,6 +9852,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 syncState = .failed(.invalidResponse)
                 if let revisionContext {
                     restoreRejectedRevision(revisionContext, toastMessage: "服务返回异常，已保留修订指令")
+                } else if restoreDraftOnFailure {
+                    restorePromptDraftIfNeeded(toastMessage: "服务返回异常，已保留草稿")
                 } else if dispatchedTaskID != nil {
                     showToast("服务返回异常，消息未发出")
                 }
@@ -9868,12 +9867,45 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 syncState = .failed(.network("请求未能发出"))
                 if let revisionContext {
                     restoreRejectedRevision(revisionContext, toastMessage: "切换频道失败，已保留修订指令")
+                } else if restoreDraftOnFailure {
+                    restorePromptDraftIfNeeded(toastMessage: "频道同步失败，已保留草稿")
                 } else if dispatchedTaskID != nil {
                     showToast("切换频道失败，消息未发出")
                 }
             }
         }
         return true
+    }
+
+    private func restoreUnsentDraft(_ text: String, forSessionID sessionID: String, toastMessage: String?) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let key = "session:\(sessionID)"
+        if activeSessionID == sessionID {
+            let current = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if current.isEmpty {
+                draft = cleaned
+            } else if current != cleaned {
+                draft = "\(draft)\n\(cleaned)"
+            }
+            draftsBySession[key] = draft
+        } else {
+            let existing = (draftsBySession[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if existing.isEmpty {
+                draftsBySession[key] = cleaned
+            } else if existing != cleaned {
+                draftsBySession[key] = "\(existing)\n\(cleaned)"
+            }
+        }
+        if let toastMessage, !toastMessage.isEmpty {
+            showToast(
+                toastMessage,
+                icon: "exclamationmark.circle",
+                iconColor: .amberWarm,
+                duration: 3.2,
+                placement: .bottom
+            )
+        }
     }
 
     // MARK: - v1.5.0 Task Entry, Dispatch, Session Jump, Follow-Up, Tone & Memory Reflection
@@ -10303,6 +10335,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         guard let action = UltronIntentActionBridge.consumePending() else { return }
 
         closeDrawer()
+        isShowingChannelHome = false
         settings = false
         capabilitiesSheet = nil
         presentedWorkspace = nil
@@ -10416,6 +10449,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 onRemove: {
                     let previousKey = currentDraftKey
                     draftsBySession.removeValue(forKey: previousKey)
+                    isShowingChannelHome = false
                     pendingChannel = nil
                     currentTitle = nil
                     isComposingInUnboundPrimaryChannel = (activeSessionID == nil && channels.primaryProfile() == nil)
@@ -10631,26 +10665,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         typing = false
         channelEditorInitialExpanded = expandPicker
         channelEditorInitialFocusInstructions = focusInstructions
-        let conversation = history.first(where: { $0.id == sid })
-            ?? Conversation(
-                id: sid,
-                title: currentTitle,
-                opening: lines.first(where: { $0.mine })?.text,
-                answer: lines.last(where: { !$0.mine })?.text,
-                date: resolvedConversationDate,
-                count: lines.count
-            )
         channelEditorTarget = .editSession(
-            conversation: conversation,
+            conversation: activeConversationSnapshot(for: sid),
             existing: channels.profile(for: sid)
         )
     }
 
-    private func openEditPendingChannel() {
+    private func openEditPendingChannel(expandPicker: Bool = false, focusInstructions: Bool = false) {
         guard let pending = pendingChannel else { return }
         typing = false
-        channelEditorInitialExpanded = false
-        channelEditorInitialFocusInstructions = false
+        channelEditorInitialExpanded = expandPicker
+        channelEditorInitialFocusInstructions = focusInstructions
         channelEditorTarget = .editPending(pending)
     }
 
@@ -10668,6 +10693,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func enterPendingChannel(_ pending: PendingChannel) {
+        isShowingChannelHome = false
         if selectedTab != .chat {
             selectTab(.chat)
         }
@@ -10815,6 +10841,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func selectConversation(_ item: Conversation) {
         let wasDrawerOpen = showHistory
         closeDrawer()
+        isShowingChannelHome = false
         if selectedTab != .chat {
             selectTab(.chat, animated: !wasDrawerOpen)
         }
@@ -10918,6 +10945,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func enterEmptyPrimaryChannel() {
+        isShowingChannelHome = false
         cancelActiveTurnIfNeeded(closeGateway: !isPreviewMode)
         replySpeaker.stop()
         queueDrainTask?.cancel()
@@ -11050,6 +11078,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func compose() {
         Haptics.tap()
+        isShowingChannelHome = false
         cancelActiveTurnIfNeeded(closeGateway: !isPreviewMode)
         replySpeaker.stop()
         queueDrainTask?.cancel()
@@ -12708,6 +12737,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func resetAfterRemovingCurrentConversation() {
+        isShowingChannelHome = false
         poll?.cancel()
         syncTask?.cancel()
         syncTask = nil
@@ -12833,6 +12863,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 draftsBySession.removeValue(forKey: "session:\(item.id)")
                 channels.markArchived(item.id)
                 if previewSessionID == item.id {
+                    isShowingChannelHome = false
                     clearActiveDispatchedTask()
                     clearActiveRevision()
                     revisionDocIDByLineID.removeAll()
@@ -13028,7 +13059,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func documentSheetContent(
         for item: PresentedDocumentItem,
-        inHub: Bool = false,
         zoomNamespace: Namespace.ID? = nil
     ) -> some View {
         let matchingRejected = (rejectedRevision?.documentID == item.id) ? rejectedRevision : nil
@@ -13060,68 +13090,285 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 handleDeleteDocument(id: id, fallbackSourceMessageID: item.sourceMessageID)
             }
         )
-        .ultronZoomDestination(id: item.zoomSourceID, in: zoomNamespace ?? (inHub ? hubDocumentZoomNS : documentZoomNS))
+        .ultronZoomDestination(id: item.zoomSourceID, in: zoomNamespace ?? documentZoomNS)
     }
 
-    private var channelHubSheetContent: some View {
-        let hubName: String = {
+    private func activeConversationSnapshot(for sessionID: String) -> Conversation {
+        history.first(where: { $0.id == sessionID })
+            ?? Conversation(
+                id: sessionID,
+                title: currentTitle,
+                opening: lines.first(where: { $0.mine })?.text,
+                answer: lines.last(where: { !$0.mine })?.text,
+                date: resolvedConversationDate,
+                count: lines.count
+            )
+    }
+
+    private var channelHomeDestination: some View {
+        let isPending = (activeSessionID == nil && pendingChannel != nil)
+        let isPrimary = !isPending && (activeCustomChannelAppearance == nil)
+        let homeChannelID: String? = activeHubChannelID
+        let homeSendSessionID: String? = {
+            if isPending { return nil }
+            if let sid = activeSessionID { return sid }
+            return isPrimary ? channels.primaryProfile()?.id : nil
+        }()
+        let homeName: String = {
             if let custom = activeCustomChannelAppearance {
                 return custom.name
             }
             return primaryCapsuleTitle
         }()
-        let hubIcon: String = {
+        let homeIcon: String = {
             if let custom = activeCustomChannelAppearance {
                 return custom.icon
             }
             return activeChannelProfile?.icon ?? "sparkles"
         }()
-        let hubTint: ChannelTint = {
+        let homeTint: ChannelTint = {
             if let custom = activeCustomChannelAppearance {
                 return custom.tint
             }
             return activeChannelTint
         }()
-        let hubInstruction: String? = {
-            let note = activeChannelProfile?.trimmedNote
+        let homeNote: String? = {
+            let raw = activeChannelProfile?.trimmedNote
                 ?? pendingChannel?.note.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let note, !note.isEmpty {
-                return note
+            if let raw, !raw.isEmpty {
+                return raw
             }
             return nil
         }()
-        let canEditChannel = (activeSessionID != nil && live) || pendingChannel != nil
+        let homeRulesCount = ChannelProfile.sanitizeRules(
+            activeChannelProfile?.channelRules ?? pendingChannel?.channelRules ?? []
+        ).count
+        let homeTone = activeChannelProfile?.defaultTone ?? pendingChannel?.defaultTone
+        let canArchive = !isPrimary && !isPending && activeSessionID != nil && (live || isPreviewMode)
+        let isGenerating = isSending || syncState == .serverRunning
+        let canSetPrimary = !isPrimary && !isPending && activeSessionID != nil && (live || isPreviewMode)
+        let canResync = !isPending && activeSessionID != nil && (live || isPreviewMode)
 
-        return ChannelHubSheetView(
-            channelName: hubName,
-            channelIcon: hubIcon,
-            channelTint: hubTint,
-            channelID: activeHubChannelID,
-            channelInstruction: hubInstruction,
+        return ChannelHomeView(
+            channelID: homeChannelID,
+            channelName: homeName,
+            channelIcon: homeIcon,
+            channelTint: homeTint,
+            isPrimaryChannel: isPrimary,
+            channelNote: homeNote,
+            channelRulesCount: homeRulesCount,
+            channelTone: homeTone,
+            canArchiveChannel: canArchive,
+            isChannelGenerating: isGenerating,
+            runningTaskIDs: runningTaskIDs,
+            pendingInputTaskIDs: pendingInputTaskIDs,
+            recentLines: lines,
             documentStore: documentStore,
             taskStore: taskStore,
             palette: palette,
-            zoomNamespace: hubDocumentZoomNS,
-            onEditChannel: canEditChannel ? {
-                pendingSheetHandoff = .editActiveChannel
-                presentedChannelHub = nil
-            } : nil,
-            onOpenDocument: { doc in
-                openDocumentSheet(doc, fromHub: true, zoomSourceID: "hub-\(doc.id.uuidString)")
+            zoomNamespace: documentZoomNS,
+            onBack: {
+                isShowingChannelHome = false
             },
+            onOpenInstructions: {
+                openInstructionsFromChannelHome()
+            },
+            onOpenCustomize: {
+                openCustomizeFromChannelHome()
+            },
+            onSetPrimary: canSetPrimary ? {
+                guard !isSending else {
+                    showToast("当前正在生成回复，请稍后再试", icon: "clock", iconColor: .amberWarm, placement: .bottom)
+                    return
+                }
+                setCurrentAsPrimary()
+            } : nil,
+            onResyncChannel: canResync ? {
+                if isSending {
+                    showToast("当前正在生成回复，请稍后再试", icon: "clock", iconColor: .amberWarm, placement: .bottom)
+                } else if isPreviewMode {
+                    showToast("对话已是最新状态", placement: .bottom)
+                } else {
+                    restore()
+                }
+            } : nil,
+            onArchiveChannel: canArchive ? {
+                archiveCurrentChannelFromHome()
+            } : nil,
             onCreateDocument: {
-                createDocumentFromChannelHub()
+                createNewDocumentAndOpen()
+            },
+            onOpenDocument: { doc in
+                openDocumentSheet(doc, zoomSourceID: "hub-\(doc.id.uuidString)")
             },
             onToggleTaskComplete: { task in
                 handleToggleTaskFromHub(task)
             },
+            onRestoreTask: { task in
+                handleToggleTaskFromHub(task)
+            },
             onOpenTask: { task in
                 openLinkedTask(task)
+            },
+            onSubmitQuestion: { text in
+                submitQuestionFromChannelHome(
+                    text,
+                    targetSessionID: homeSendSessionID,
+                    isPendingChannel: isPending,
+                    channelName: homeName
+                )
+            },
+            onStartVoiceQuestion: {
+                startVoiceQuestionFromChannelHome()
             }
         )
-        .sheet(item: $presentedHubDocument) { item in
-            documentSheetContent(for: item, inHub: true)
+    }
+
+    private func openInstructionsFromChannelHome() {
+        if let sid = activeSessionID {
+            openChannelInstructions(for: activeConversationSnapshot(for: sid))
+        } else if pendingChannel != nil {
+            openEditPendingChannel(focusInstructions: true)
+        } else if let primaryID = channels.primaryProfile()?.id, !primaryID.isEmpty {
+            openChannelInstructions(for: activeConversationSnapshot(for: primaryID))
+        } else {
+            showToast("发送首条消息建立会话后即可设置频道指令", placement: .bottom)
         }
+    }
+
+    private func openCustomizeFromChannelHome() {
+        if let sid = activeSessionID {
+            openChannelCustomize(for: activeConversationSnapshot(for: sid))
+        } else if pendingChannel != nil {
+            openEditPendingChannel(expandPicker: true)
+        } else if let primaryID = channels.primaryProfile()?.id, !primaryID.isEmpty {
+            openChannelCustomize(for: activeConversationSnapshot(for: primaryID))
+        } else {
+            showToast("发送首条消息建立会话后即可自定义频道", placement: .bottom)
+        }
+    }
+
+    private func archiveCurrentChannelFromHome() {
+        guard let sid = activeSessionID else { return }
+        let conversation = activeConversationSnapshot(for: sid)
+        if isPreviewMode || !gatewayBusy {
+            isShowingChannelHome = false
+        }
+        archiveConversation(conversation, true)
+    }
+
+    @discardableResult
+    private func submitQuestionFromChannelHome(
+        _ text: String,
+        targetSessionID: String?,
+        isPendingChannel: Bool,
+        channelName: String
+    ) -> Bool {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return false }
+
+        guard live || isPreviewMode else {
+            showToast(
+                "请先连接 Hermes 后再在频道内提问",
+                icon: "wifi.slash",
+                iconColor: .amberWarm,
+                placement: .bottom
+            )
+            return false
+        }
+
+        guard !isSending && !probing && !syncState.isForegroundSyncing && !(historyLoading && !historyIsSilent) && !trashLoading && !routineStore.isPending else {
+            showToast(
+                "当前频道正忙，已保留草稿",
+                icon: "clock",
+                iconColor: .amberWarm,
+                placement: .bottom
+            )
+            return false
+        }
+
+        guard pendingServerRequests.isEmpty else {
+            showToast(
+                "当前频道有待处理的确认请求，已保留草稿",
+                icon: "exclamationmark.circle",
+                iconColor: .amberWarm,
+                placement: .bottom
+            )
+            return false
+        }
+
+        if isPendingChannel {
+            guard pendingChannel != nil, activeSessionID == nil else {
+                showToast(
+                    "当前频道状态已变化，已保留草稿",
+                    icon: "exclamationmark.circle",
+                    iconColor: .amberWarm,
+                    placement: .bottom
+                )
+                return false
+            }
+        } else if let targetSessionID, !targetSessionID.isEmpty {
+            let matchesCurrent = (activeSessionID == targetSessionID)
+            let matchesPrimaryFallback = (activeSessionID == nil && pendingChannel == nil && channels.primaryProfile()?.id == targetSessionID)
+            guard matchesCurrent || matchesPrimaryFallback else {
+                showToast(
+                    "当前频道状态已变化，已保留草稿",
+                    icon: "exclamationmark.circle",
+                    iconColor: .amberWarm,
+                    placement: .bottom
+                )
+                return false
+            }
+            if matchesCurrent && requiresExplicitSyncBeforeSend {
+                showToast(
+                    "当前频道需先重新同步，已保留草稿",
+                    icon: "arrow.clockwise",
+                    iconColor: .amberWarm,
+                    placement: .bottom
+                )
+                return false
+            }
+        } else {
+            guard pendingChannel == nil, activeSessionID == nil, channels.primaryProfile() == nil else {
+                showToast(
+                    "当前频道状态已变化，已保留草稿",
+                    icon: "exclamationmark.circle",
+                    iconColor: .amberWarm,
+                    placement: .bottom
+                )
+                return false
+            }
+        }
+
+        let accepted = sendInChannel(
+            targetID: isPendingChannel ? nil : targetSessionID,
+            prompt: cleaned,
+            titleHint: channelName,
+            fromVoice: false,
+            switchToChatTab: true,
+            attachContextChips: false,
+            allowFallbackToPrimary: false,
+            restoreDraftOnFailure: true
+        )
+        guard accepted else {
+            showToast(
+                "当前暂无法发送，已保留草稿",
+                icon: "exclamationmark.circle",
+                iconColor: .amberWarm,
+                placement: .bottom
+            )
+            return false
+        }
+        isShowingChannelHome = false
+        return true
+    }
+
+    private func startVoiceQuestionFromChannelHome() {
+        isShowingChannelHome = false
+        if selectedTab != .chat {
+            selectTab(.chat)
+        }
+        startVoiceCapture(eveningUnload: false, target: .chat)
     }
 
     private func makeTaskThreadSlice(
@@ -13442,20 +13689,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func flushPendingSheetHandoff() {
         guard presentedDocument == nil,
-              presentedHubDocument == nil,
-              presentedChannelHub == nil,
               presentedWorkspace == nil,
               presentedTaskThread == nil,
               presentedTaskThreadDocument == nil,
               let handoff = pendingSheetHandoff else { return }
         pendingSheetHandoff = nil
         switch handoff {
-        case .editActiveChannel:
-            if pendingChannel != nil {
-                openEditPendingChannel()
-            } else {
-                openEditCurrentChannel()
-            }
         case .openTaskThread(let taskID, let zoomSourceID):
             presentTaskThread(taskID: taskID, zoomSourceID: zoomSourceID)
         case .openChannel(let channelID):
@@ -13467,9 +13706,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         case .createChannel:
             openCreateChannel()
         case .createAndOpenDocument:
-            createNewDocumentAndOpen(fromHub: false)
-        case .openChannelHub:
-            openChannelHub()
+            createNewDocumentAndOpen()
+        case .openChannelHome:
+            openChannelHome()
         case .openCapabilitiesBridge:
             typing = false
             typingTask = false
@@ -13552,8 +13791,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 presentedWorkspace = nil
                 triggerMorningBriefFromHub()
             },
-            onOpenChannelHub: {
-                pendingSheetHandoff = .openChannelHub
+            onOpenChannelHome: {
+                pendingSheetHandoff = .openChannelHome
                 presentedWorkspace = nil
             },
             onOpenCapabilities: {
@@ -13566,7 +13805,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     private func openDocumentSheet(
         _ doc: UltronDocument,
         openRevisionBar: Bool = false,
-        fromHub: Bool = false,
         inTaskThread: Bool = false,
         zoomSourceID: String? = nil
     ) {
@@ -13581,32 +13819,30 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         )
         if inTaskThread || presentedTaskThread != nil {
             presentedTaskThreadDocument = item
-        } else if fromHub || presentedChannelHub != nil {
-            presentedHubDocument = item
         } else {
             presentedDocument = item
         }
     }
 
-    private func openChannelHub(zoomSourceID: String? = nil, fromMenu: Bool = false) {
+    private func openChannelHome(fromMenu: Bool = false) {
         Haptics.tap()
         typing = false
         typingTask = false
-        let item = PresentedChannelHubItem(zoomSourceID: zoomSourceID)
+        longPressTarget = nil
+        cancelPendingHoldToTalk()
+        if isVoiceActive {
+            finishVoiceCapture()
+        }
         if fromMenu {
             DispatchQueue.main.async {
-                presentedChannelHub = item
+                isShowingChannelHome = true
             }
         } else {
-            presentedChannelHub = item
+            isShowingChannelHome = true
         }
     }
 
-    private func createDocumentFromChannelHub() {
-        createNewDocumentAndOpen(fromHub: true)
-    }
-
-    private func createNewDocumentAndOpen(fromHub: Bool) {
+    private func createNewDocumentAndOpen() {
         let targetChannelID = activeSessionID
         let targetChannelName = activeChannelDisplayName ?? primaryCapsuleTitle
         let doc = documentStore.createManual(
@@ -13617,7 +13853,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             channelName: targetChannelName
         )
         Haptics.success()
-        openDocumentSheet(doc, fromHub: fromHub, zoomSourceID: nil)
+        openDocumentSheet(doc, zoomSourceID: nil)
     }
 
     private func openLinkedTask(_ task: UltronTask, zoomSourceID: String? = nil) {
@@ -13632,10 +13868,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             pendingSheetHandoff = .openTaskThread(task.id, zoomSourceID: nil)
             presentedTaskThreadDocument = nil
             presentedTaskThread = nil
-        } else if presentedChannelHub != nil {
-            pendingSheetHandoff = .openTaskThread(task.id, zoomSourceID: zoomSourceID)
-            presentedHubDocument = nil
-            presentedChannelHub = nil
         } else if presentedDocument != nil {
             pendingSheetHandoff = .openTaskThread(task.id, zoomSourceID: zoomSourceID)
             presentedDocument = nil
@@ -13948,9 +14180,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         documentStore.delete(id: id)
         if presentedDocument?.id == id {
             presentedDocument = nil
-        }
-        if presentedHubDocument?.id == id {
-            presentedHubDocument = nil
         }
         if presentedTaskThreadDocument?.id == id {
             presentedTaskThreadDocument = nil
@@ -14356,10 +14585,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 channelInstructionsTarget = nil
                 channelCustomizeTarget = nil
                 presentedDocument = nil
-                presentedHubDocument = nil
                 clearActiveRevision()
                 rejectedRevision = nil
-                presentedChannelHub = nil
+                isShowingChannelHome = false
                 presentedWorkspace = nil
                 presentedTaskThread = nil
                 presentedTaskThreadDocument = nil
@@ -14519,10 +14747,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             channelInstructionsTarget = nil
             channelCustomizeTarget = nil
             presentedDocument = nil
-            presentedHubDocument = nil
             clearActiveRevision()
             rejectedRevision = nil
-            presentedChannelHub = nil
+            isShowingChannelHome = false
             presentedWorkspace = nil
             presentedTaskThread = nil
             presentedTaskThreadDocument = nil
@@ -14651,7 +14878,7 @@ private struct VPSWorkspaceSheet: View {
     let onCreateChannel: () -> Void
     let onCreateDocument: () -> Void
     let onStartMorningBrief: () -> Void
-    let onOpenChannelHub: () -> Void
+    let onOpenChannelHome: () -> Void
     let onOpenCapabilities: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -14855,12 +15082,12 @@ private struct VPSWorkspaceSheet: View {
                     hairlineDivider
                     workspaceActionRow(
                         icon: "square.grid.2x2",
-                        title: "打开频道中枢",
+                        title: "打开频道主页",
                         subtitle: activeChannelDocCount > 0
                             ? "\(activeChannelName) · \(activeChannelDocCount) 份协作文档"
                             : "查看「\(activeChannelName)」任务与文档",
                         disabled: false,
-                        action: onOpenChannelHub
+                        action: onOpenChannelHome
                     )
                     hairlineDivider
                     workspaceActionRow(
