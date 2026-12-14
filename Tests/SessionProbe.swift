@@ -1608,6 +1608,7 @@ final class Fixture {
         try await documentProbes()
         try await v210AuditRegressionProbes()
         try composerStackProbes()
+        try channelArchiveProbes()
     }
 
     // MARK: - 2.0.0 Cloud Sync Probes
@@ -3676,6 +3677,169 @@ final class Fixture {
             precondition(clamped.lineWrapHeightDelta == 1 && clamped.singleLineHeightTolerance == 0 && clamped.minimumInlineWidth == 1)
         }
         print("PASS ComposerStackHysteresis inline width, entry, Pinyin deadband & collapse")
+    }
+
+    @MainActor static func channelArchiveProbes() throws {
+        // ChannelTint.duetPalette9, ChannelIconCatalog.duet24, soft-archive, instructions & sync dedupe
+        do {
+            precondition(ChannelTint.duetPalette9 == [.vermilion, .blush, .amber, .coral, .jade, .slate, .indigo, .lavender, .plum])
+            precondition(ChannelTint.allCases.count == 10 && ChannelTint.allCases.contains(.stone))
+            precondition(ChannelIconCatalog.duet24.count == 24 && ChannelIconCatalog.all.count == 30)
+            precondition(ChannelIconCatalog.duet24 == Array(ChannelIconCatalog.all.prefix(24)))
+
+            // Legacy local JSON without `isArchived` decodes with `isArchived == false`
+            let legacyLocalJSON = Data(#"{"id":"s-legacy","name":"旧频道","icon":"airplane","tint":"slate","note":"保留说明","isPrimary":false,"updatedAt":1700000000,"channelRules":["规则1"]}"#.utf8)
+            let legacyLocal = try JSONDecoder().decode(ChannelProfile.self, from: legacyLocalJSON)
+            precondition(legacyLocal.id == "s-legacy" && legacyLocal.name == "旧频道" && !legacyLocal.isArchived)
+            precondition(legacyLocal.note == "保留说明" && legacyLocal.channelRules == ["规则1"])
+
+            // Round-trip `isArchived: true`
+            let archivedCopy = ChannelProfile(id: "s-arch", name: "已归档", icon: "book.closed", tint: .jade, note: "旧笔记", isPrimary: false, isArchived: true)
+            let decodedArchived = try JSONDecoder().decode(ChannelProfile.self, from: try JSONEncoder().encode(archivedCopy))
+            precondition(decodedArchived.isArchived && decodedArchived.note == "旧笔记" && decodedArchived.tint == .jade)
+
+            // Legacy CloudSyncPayload JSON omitting `isArchived` decodes cleanly
+            let legacyCloudJSON = Data(#"{"revision":4,"channels":[{"id":"s-cloud","name":"云端旧频道","icon":"house","tint":"coral","note":"","isPrimary":true,"updatedAt":"2027-01-01T00:00:00Z","channelRules":[]}],"tasks":[],"memories":[]}"#.utf8)
+            let legacyCloud = try CloudSyncPayload.decode(from: legacyCloudJSON)
+            precondition(legacyCloud.channels.count == 1 && legacyCloud.channels[0].id == "s-cloud" && !legacyCloud.channels[0].isArchived && legacyCloud.channels[0].isPrimary)
+
+            // `resolvedInstructionsSnippet()` merges multiline note + channelRules with zero blank lines & folds cleanly
+            let emptyProfile = ChannelProfile(id: "s-empty", name: "空白")
+            precondition(emptyProfile.resolvedInstructionsSnippet() == nil)
+            let ruleProfile = ChannelProfile(
+                id: "s-rules",
+                name: "项目频道",
+                note: "先给结论\n\n- 控制在三点内\n• 标注风险点",
+                channelRules: ["控制在三点内", "给出下一步行动"]
+            )
+            guard let snippet = ruleProfile.resolvedInstructionsSnippet() else {
+                fatalError("expected resolvedInstructionsSnippet")
+            }
+            precondition(snippet.hasPrefix("[频道专属规则]\n") && !snippet.contains("\n\n"))
+            precondition(snippet.contains("- 先给结论") && snippet.contains("- 控制在三点内") && snippet.contains("- 标注风险点") && snippet.contains("- 给出下一步行动"))
+            let snippetLines = snippet.components(separatedBy: "\n")
+            precondition(snippetLines.count == 5, "expected deduplicated header + 4 bullets, got \(snippetLines)")
+            let parsedInstr = StructuredUserMessage.parse("帮我看下这周进度\n\n\(snippet)")
+            precondition(parsedInstr.kind == .contextual && parsedInstr.displayText == "帮我看下这周进度")
+            precondition(parsedInstr.attachments.count == 1 && parsedInstr.attachments[0].title == "频道专属规则")
+            precondition(parsedInstr.summaryLabel == "已附带频道专属规则")
+            precondition(Conversation.clean("帮我看下这周进度\n\n\(snippet)") == "帮我看下这周进度")
+
+            // Soft-archive & unarchive lifecycle preserves metadata and excludes archived from pinned/primary
+            let store = ChannelStore(inMemory: true)
+            var mutations = 0
+            store.onDidMutate = { mutations += 1 }
+            store.setPrimary(sessionID: "s-main", fallbackTitle: "全部")
+            store.upsert(ChannelProfile(
+                id: "s-trip",
+                name: "东京出行",
+                icon: "airplane",
+                tint: .slate,
+                note: "优先直飞",
+                defaultTone: .concise,
+                channelRules: ["预算两万内"]
+            ))
+            store.markUnread("s-trip")
+            precondition(store.isUnread("s-trip"))
+
+            let convs = try Conversation.list([
+                "sessions": [
+                    ["id": "s-main", "title": "全部", "message_count": 3],
+                    ["id": "s-trip", "title": "东京出行", "message_count": 5]
+                ]
+            ])
+            precondition(store.pinnedProfiles(matching: convs).map(\.0.id) == ["s-main", "s-trip"])
+            precondition(store.secondaryProfiles(matching: convs).map(\.0.id) == ["s-trip"])
+
+            let mutationsBeforeArchive = mutations
+            store.markArchived("s-trip")
+            precondition(mutations == mutationsBeforeArchive + 1)
+            precondition(!store.isUnread("s-trip"))
+            guard let archivedTrip = store.profile(for: "s-trip") else { fatalError("soft archive must keep profile") }
+            precondition(archivedTrip.isArchived && !archivedTrip.isPrimary)
+            precondition(archivedTrip.name == "东京出行" && archivedTrip.icon == "airplane" && archivedTrip.tint == .slate)
+            precondition(archivedTrip.note == "优先直飞" && archivedTrip.defaultTone == .concise && archivedTrip.channelRules == ["预算两万内"])
+            precondition(store.pinnedProfiles(matching: convs).map(\.0.id) == ["s-main"])
+            precondition(store.secondaryProfiles(matching: convs).isEmpty)
+
+            // Idempotent re-archive must not mutate again
+            store.markArchived("s-trip")
+            precondition(mutations == mutationsBeforeArchive + 1)
+
+            // `clearAllNonCustomIfNeeded()` must not remove archived profiles (even placeholder-shaped)
+            store.upsert(ChannelProfile(id: "s-arch-placeholder", name: "", icon: "sparkles", isArchived: true))
+            precondition(store.clearAllNonCustomIfNeeded() == 0 && store.profile(for: "s-arch-placeholder") != nil)
+
+            // `upsert` with `isArchived: true, isPrimary: true` forces `isPrimary = false` without stealing active primary
+            store.upsert(ChannelProfile(id: "s-arch-try-primary", name: "归档试图抢主", isPrimary: true, isArchived: true))
+            precondition(store.profile(for: "s-arch-try-primary")?.isPrimary == false && store.profile(for: "s-arch-try-primary")?.isArchived == true)
+            precondition(store.primaryProfile()?.id == "s-main")
+
+            // `exportProfiles()` retains archived profiles ordered after active ones
+            let exported = store.exportProfiles()
+            precondition(exported.first?.id == "s-main" && exported.contains(where: { $0.id == "s-trip" && $0.isArchived }))
+
+            // `markUnarchived` restores lossless metadata and returns to pinned/secondary lists
+            let mutationsBeforeUnarchive = mutations
+            store.markUnarchived("s-trip")
+            precondition(mutations == mutationsBeforeUnarchive + 1)
+            guard let restoredTrip = store.profile(for: "s-trip") else { fatalError("missing restored profile") }
+            precondition(!restoredTrip.isArchived && restoredTrip.name == "东京出行" && restoredTrip.icon == "airplane" && restoredTrip.tint == .slate)
+            precondition(restoredTrip.note == "优先直飞" && restoredTrip.defaultTone == .concise && restoredTrip.channelRules == ["预算两万内"])
+            precondition(store.secondaryProfiles(matching: convs).map(\.0.id) == ["s-trip"])
+            store.markUnarchived("s-trip")
+            precondition(mutations == mutationsBeforeUnarchive + 1)
+
+            // `applyCloudProfiles` preserves `isArchived` and strips `isPrimary` from archived entries without firing `onDidMutate`
+            let mutationsBeforeCloud = mutations
+            store.applyCloudProfiles([
+                ChannelProfile(id: "s-main", name: "全部", isPrimary: true, isArchived: false),
+                ChannelProfile(id: "s-cloud-arch", name: "云归档", icon: "folder", tint: .plum, isPrimary: true, isArchived: true)
+            ])
+            precondition(mutations == mutationsBeforeCloud)
+            precondition(store.primaryProfile()?.id == "s-main")
+            precondition(store.profile(for: "s-cloud-arch")?.isArchived == true && store.profile(for: "s-cloud-arch")?.isPrimary == false)
+
+            // `detachSession` permanently removes profile
+            store.detachSession("s-cloud-arch")
+            precondition(store.profile(for: "s-cloud-arch") == nil)
+
+            // Disk load `normalizePrimary` strips `isPrimary` from corrupted archived entry
+            let suiteName = "app.zhaoxi.ultron.wave0.channel.test.\(UUID().uuidString)"
+            let suite = UserDefaults(suiteName: suiteName)!
+            defer { suite.removePersistentDomain(forName: suiteName) }
+            let rawCorrupt: [String: ChannelProfile] = [
+                "s-main": ChannelProfile(id: "s-main", name: "全部", isPrimary: true, updatedAt: Date(timeIntervalSince1970: 1_800_000_010), isArchived: false),
+                "s-bad": ChannelProfile(id: "s-bad", name: "旧主归档", isPrimary: true, updatedAt: Date(timeIntervalSince1970: 1_800_000_999), isArchived: true)
+            ]
+            suite.set(try JSONEncoder().encode(rawCorrupt), forKey: ChannelStore.storageKey)
+            let reloaded = ChannelStore(inMemory: false, defaults: suite)
+            precondition(reloaded.primaryProfile()?.id == "s-main")
+            precondition(reloaded.profile(for: "s-bad")?.isArchived == true && reloaded.profile(for: "s-bad")?.isPrimary == false)
+
+            // CloudSyncPayload.merge: archived primary with newer updatedAt must NEVER steal primary from active primary
+            let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+            let activePrimary = ChannelProfile(id: "s-active-main", name: "全部", isPrimary: true, updatedAt: t0.addingTimeInterval(10), isArchived: false)
+            let archivedNewerPrimary = ChannelProfile(id: "s-archived-main", name: "已归档旧主", isPrimary: true, updatedAt: t0.addingTimeInterval(100), isArchived: true)
+            let merged = CloudSyncPayload.merge(
+                base: nil,
+                local: CloudSyncPayload(revision: 1, channels: [activePrimary]),
+                remote: CloudSyncPayload(revision: 2, channels: [archivedNewerPrimary])
+            )
+            let mergedActive = merged.channels.first(where: { $0.id == "s-active-main" })
+            let mergedArchived = merged.channels.first(where: { $0.id == "s-archived-main" })
+            precondition(mergedActive?.isPrimary == true && mergedActive?.isArchived == false)
+            precondition(mergedArchived?.isPrimary == false && mergedArchived?.isArchived == true)
+
+            // CloudSyncPayload.merge: lone archived channel with isPrimary == true also gets demoted
+            let mergedSingle = CloudSyncPayload.merge(
+                base: nil,
+                local: CloudSyncPayload(revision: 1, channels: [archivedNewerPrimary]),
+                remote: CloudSyncPayload(revision: 2, channels: [])
+            )
+            precondition(mergedSingle.channels.count == 1 && mergedSingle.channels[0].isArchived && !mergedSingle.channels[0].isPrimary)
+        }
+        print("PASS ChannelStore soft-archive, legacy JSON decode, resolvedInstructionsSnippet & CloudSync archived-primary dedupe")
     }
 }
 

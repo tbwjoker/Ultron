@@ -337,14 +337,20 @@ struct CloudSyncPayload: Codable, Equatable, Sendable {
             id: { $0.id },
             stamp: { $0.updatedAt }
         )
-        let primaries = merged.channels.filter(\.isPrimary).sorted {
-            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
-            return $0.id < $1.id
-        }
-        if primaries.count > 1, let winner = primaries.first?.id {
+        let activePrimaries = merged.channels
+            .filter { $0.isPrimary && !$0.isArchived }
+            .sorted {
+                if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+                return $0.id < $1.id
+            }
+        let hasArchivedPrimary = merged.channels.contains { $0.isPrimary && $0.isArchived }
+        if activePrimaries.count > 1 || hasArchivedPrimary {
+            let winner = activePrimaries.first?.id
             merged.channels = merged.channels.map { profile in
                 var copy = profile
-                if copy.id != winner { copy.isPrimary = false }
+                if copy.isArchived || copy.id != winner {
+                    copy.isPrimary = false
+                }
                 return copy
             }
         }

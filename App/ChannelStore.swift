@@ -159,6 +159,12 @@ enum ChannelTint: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
+    /// Claude Duet 9-swatch customization spectrum (ordered per Duet customize sheet;
+    /// `.stone` remains supported for default/legacy profiles).
+    static let duetPalette9: [ChannelTint] = [
+        .vermilion, .blush, .amber, .coral, .jade, .slate, .indigo, .lavender, .plum
+    ]
+
     /// Whisper-thin tinted hairline border paired with `userBubbleBackground(for:)`.
     func userBubbleBorder(for scheme: ColorScheme) -> Color {
         foreground(for: scheme).opacity(scheme == .dark ? 0.24 : 0.14)
@@ -202,6 +208,9 @@ enum ChannelIconCatalog {
         "gift",
         "star"
     ]
+
+    /// First 24 curated light-outline SF Symbols for the Duet 3×8 customize sheet grid.
+    static let duet24: [String] = Array(all.prefix(24))
 
     static func accessibilityLabel(for symbol: String) -> String {
         switch symbol {
@@ -263,6 +272,7 @@ struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
     var updatedAt: Date
     var defaultTone: CommunicationTone?
     var channelRules: [String]
+    var isArchived: Bool
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -274,6 +284,7 @@ struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
         case updatedAt
         case defaultTone
         case channelRules
+        case isArchived
     }
 
     init(
@@ -285,7 +296,8 @@ struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
         isPrimary: Bool = false,
         updatedAt: Date = Date(),
         defaultTone: CommunicationTone? = nil,
-        channelRules: [String] = []
+        channelRules: [String] = [],
+        isArchived: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -296,6 +308,7 @@ struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
         self.updatedAt = updatedAt
         self.defaultTone = defaultTone
         self.channelRules = channelRules
+        self.isArchived = isArchived
     }
 
     init(from decoder: Decoder) throws {
@@ -309,6 +322,7 @@ struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         defaultTone = try container.decodeIfPresent(CommunicationTone.self, forKey: .defaultTone)
         channelRules = try container.decodeIfPresent([String].self, forKey: .channelRules) ?? []
+        isArchived = try container.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
     }
 
     var trimmedName: String {
@@ -325,6 +339,40 @@ struct ChannelProfile: Codable, Equatable, Sendable, Identifiable {
         guard !cleaned.isEmpty else { return nil }
         let body = cleaned.map { "- \($0)" }.joined(separator: "\n")
         return "[频道专属规则]\n\(body)"
+    }
+
+    /// Formats channel instructions (`note`) and cleaned `channelRules` together as a single
+    /// collapsible `[频道专属规则]` block (guaranteed free of blank lines so `StructuredUserMessage.parse`
+    /// keeps the entire block folded out of the visible chat bubble), or `nil` when both are empty.
+    func resolvedInstructionsSnippet() -> String? {
+        var lines: [String] = []
+        var seen = Set<String>()
+
+        let normalizedNote = String(trimmedNote.prefix(600))
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        for rawLine in normalizedNote.components(separatedBy: "\n") {
+            var cleaned = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            if cleaned.hasPrefix("- ") {
+                cleaned = String(cleaned.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            } else if cleaned.hasPrefix("• ") {
+                cleaned = String(cleaned.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
+            guard !cleaned.isEmpty else { continue }
+            if seen.insert(cleaned.lowercased()).inserted {
+                lines.append("- \(cleaned)")
+            }
+        }
+
+        for rule in Self.sanitizeRules(channelRules) {
+            if seen.insert(rule.lowercased()).inserted {
+                lines.append("- \(rule)")
+            }
+        }
+
+        guard !lines.isEmpty else { return nil }
+        return "[频道专属规则]\n" + lines.joined(separator: "\n")
     }
 
     func matches(_ query: String) -> Bool {
@@ -474,7 +522,7 @@ final class ChannelStore: ObservableObject {
 
     private static func resolvePrimaryProfile(in map: [String: ChannelProfile]) -> ChannelProfile? {
         var winner: ChannelProfile?
-        for profile in map.values where profile.isPrimary {
+        for profile in map.values where profile.isPrimary && !profile.isArchived {
             if let current = winner {
                 if profile.updatedAt > current.updatedAt
                     || (profile.updatedAt == current.updatedAt && profile.id < current.id) {
@@ -494,11 +542,11 @@ final class ChannelStore: ObservableObject {
         return conversation.label
     }
 
-    /// Returns active conversations that have a `ChannelProfile`, ordered with the primary channel first,
+    /// Returns active conversations that have an active (non-archived) `ChannelProfile`, ordered with the primary channel first,
     /// followed by custom project channels sorted by most recent activity.
     func pinnedProfiles(matching conversations: [Conversation]) -> [(Conversation, ChannelProfile)] {
         let matched: [(Conversation, ChannelProfile)] = conversations.compactMap { conversation in
-            guard let profile = profiles[conversation.id] else { return nil }
+            guard let profile = profiles[conversation.id], !profile.isArchived else { return nil }
             return (conversation, profile)
         }
 
@@ -530,8 +578,11 @@ final class ChannelStore: ObservableObject {
         let cleanedID = profile.id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedID.isEmpty else { return }
 
+        let resolvedArchived = profile.isArchived
+        let resolvedPrimary = resolvedArchived ? false : profile.isPrimary
+
         var next = profiles
-        if profile.isPrimary {
+        if resolvedPrimary {
             for key in next.keys where key != cleanedID {
                 next[key]?.isPrimary = false
             }
@@ -554,10 +605,11 @@ final class ChannelStore: ObservableObject {
             icon: resolvedIcon,
             tint: profile.tint,
             note: cleanedNote,
-            isPrimary: profile.isPrimary,
+            isPrimary: resolvedPrimary,
             updatedAt: profile.updatedAt,
             defaultTone: profile.defaultTone,
-            channelRules: cleanedRules
+            channelRules: cleanedRules,
+            isArchived: resolvedArchived
         )
 
         profiles = next
@@ -576,6 +628,7 @@ final class ChannelStore: ObservableObject {
         let cleanedFallback = String(fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
         if var existing = next[cleanedID] {
             existing.isPrimary = true
+            existing.isArchived = false
             existing.updatedAt = Date()
             if existing.trimmedName.isEmpty {
                 existing.name = cleanedFallback.isEmpty ? "主频道" : cleanedFallback
@@ -605,8 +658,38 @@ final class ChannelStore: ObservableObject {
         didMutate()
     }
 
-    /// Detaches any channel profile (including the primary channel) bound to an archived or removed session ID
-    /// so neither the drawer nor cold launch keeps a ghost reference to an archived conversation.
+    /// Soft-archives a channel profile while preserving its name, icon, tint, instructions, tone, and rules
+    /// so unarchiving restores the full appearance and configuration losslessly.
+    func markArchived(_ sessionID: String) {
+        let cleanedID = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedID.isEmpty else { return }
+        clearUnread(cleanedID)
+        guard var existing = profiles[cleanedID] else { return }
+        guard !existing.isArchived || existing.isPrimary else { return }
+        existing.isArchived = true
+        existing.isPrimary = false
+        existing.updatedAt = Date()
+        var next = profiles
+        next[cleanedID] = existing
+        profiles = next
+        didMutate()
+    }
+
+    /// Restores a soft-archived channel profile back to active status with all preserved metadata intact.
+    func markUnarchived(_ sessionID: String) {
+        let cleanedID = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedID.isEmpty else { return }
+        guard var existing = profiles[cleanedID], existing.isArchived else { return }
+        existing.isArchived = false
+        existing.updatedAt = Date()
+        var next = profiles
+        next[cleanedID] = existing
+        profiles = next
+        didMutate()
+    }
+
+    /// Permanently detaches any channel profile (including the primary channel) bound to a deleted session ID.
+    /// Use `markArchived(_:)` for reversible archiving; reserve `detachSession(_:)` for confirmed permanent deletion.
     func detachSession(_ sessionID: String) {
         let cleanedID = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedID.isEmpty else { return }
@@ -620,17 +703,18 @@ final class ChannelStore: ObservableObject {
 
     // MARK: - Cloud Sync Hooks
 
-    /// Snapshot of all channel profiles for cross-device sync, primary first then newest first.
+    /// Snapshot of all channel profiles for cross-device sync, primary first then active before archived, newest first.
     func exportProfiles() -> [ChannelProfile] {
         profiles.values.sorted { lhs, rhs in
             if lhs.isPrimary != rhs.isPrimary { return lhs.isPrimary }
+            if lhs.isArchived != rhs.isArchived { return !lhs.isArchived }
             if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
             return lhs.id < rhs.id
         }
     }
 
     /// Replaces local profiles with an authoritative cloud snapshot without triggering `onDidMutate`.
-    /// Sanitizes names/rules and enforces a single primary channel.
+    /// Sanitizes names/rules, preserves `isArchived`, and enforces a single active primary channel.
     func applyCloudProfiles(_ incoming: [ChannelProfile]) {
         var next: [String: ChannelProfile] = [:]
         for item in incoming {
@@ -638,16 +722,18 @@ final class ChannelStore: ObservableObject {
             guard !cleanedID.isEmpty else { continue }
             let name = String(item.trimmedName.prefix(80))
             let icon = item.icon.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedPrimary = item.isArchived ? false : item.isPrimary
             next[cleanedID] = ChannelProfile(
                 id: cleanedID,
-                name: name.isEmpty ? (item.isPrimary ? Self.primaryChannelName : "未命名频道") : name,
+                name: name.isEmpty ? (resolvedPrimary ? Self.primaryChannelName : "未命名频道") : name,
                 icon: icon.isEmpty ? "sparkles" : icon,
                 tint: item.tint,
                 note: String(item.trimmedNote.prefix(600)),
-                isPrimary: item.isPrimary,
+                isPrimary: resolvedPrimary,
                 updatedAt: item.updatedAt,
                 defaultTone: item.defaultTone,
-                channelRules: ChannelProfile.sanitizeRules(item.channelRules)
+                channelRules: ChannelProfile.sanitizeRules(item.channelRules),
+                isArchived: item.isArchived
             )
         }
         let normalized = normalizePrimary(next)
@@ -672,7 +758,7 @@ final class ChannelStore: ObservableObject {
         return profiles[cleanedID]
     }
 
-    /// Removes auto-generated placeholder profiles (non-primary, default name/icon, no note, rules or tone)
+    /// Removes auto-generated placeholder profiles (non-primary, non-archived, default name/icon, no note, rules or tone)
     /// so the drawer only lists the primary channel plus genuinely customized project channels.
     /// Returns the number of removed profiles.
     @discardableResult
@@ -680,6 +766,7 @@ final class ChannelStore: ObservableObject {
         let placeholderNames: Set<String> = ["", "未命名频道", "主频道", Self.primaryChannelName]
         let removable = profiles.values.filter { profile in
             !profile.isPrimary
+                && !profile.isArchived
                 && placeholderNames.contains(profile.trimmedName)
                 && profile.icon == "sparkles"
                 && profile.trimmedNote.isEmpty
@@ -712,7 +799,9 @@ final class ChannelStore: ObservableObject {
             let cleanedID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanedID.isEmpty else { continue }
             var copy = item
-            if copy.isPrimary {
+            if copy.isArchived {
+                copy.isPrimary = false
+            } else if copy.isPrimary {
                 if hasPrimary {
                     copy.isPrimary = false
                 } else {
@@ -752,14 +841,25 @@ final class ChannelStore: ObservableObject {
     }
 
     private func normalizePrimary(_ map: [String: ChannelProfile]) -> [String: ChannelProfile] {
-        let primaries = map.values.filter(\.isPrimary).sorted {
-            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
-            return $0.id < $1.id
-        }
-        guard primaries.count > 1, let winnerID = primaries.first?.id else { return map }
+        let activePrimaries = map.values
+            .filter { $0.isPrimary && !$0.isArchived }
+            .sorted {
+                if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+                return $0.id < $1.id
+            }
+        let hasArchivedPrimary = map.values.contains { $0.isPrimary && $0.isArchived }
+        guard activePrimaries.count > 1 || hasArchivedPrimary else { return map }
+
+        let winnerID = activePrimaries.first?.id
         var normalized = map
-        for key in normalized.keys where key != winnerID {
-            normalized[key]?.isPrimary = false
+        for key in normalized.keys {
+            guard var entry = normalized[key] else { continue }
+            if entry.isArchived || key != winnerID {
+                if entry.isPrimary {
+                    entry.isPrimary = false
+                    normalized[key] = entry
+                }
+            }
         }
         return normalized
     }
