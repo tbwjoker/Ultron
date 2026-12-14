@@ -7,7 +7,7 @@
 | 能力 | 后端 | 客户端缺什么 |
 |---|---|---|
 | 审批、追问 | 会话权威网关发 `approval.request`、`clarify.request` 事件，客户端用 `approval.respond`、`clarify.respond` 回复 | 客户端已接，待真机验证；只覆盖危险命令与提问 |
-| 定时任务 | 网关 RPC `cron.manage`（list/add/remove/pause/resume），结果进 `inbox.list`；服务器时区目前是 UTC | 客户端已接，待真机对真实后端验证；没有改名和立即运行 |
+| 定时任务 | 网关 RPC `cron.manage`（list/add/remove/pause/resume），结果进 `inbox.list`；服务器时区 2026-12-14 起为 Asia/Shanghai | 客户端已接，待真机对真实后端验证；没有改名和立即运行 |
 | 云端桌面与接管 | `display.status/start/observe`、`display.lease.acquire/release`、`/api/display/ws`（原始 RFB）；带 Chromium，桌面组件未装 | 没有查看器 |
 | 手机数据按需读取 | 现有设备桥只面向桌面电脑（终端与文件） | 需要服务端插件加客户端处理 |
 | 跨会话检索 | 有 `session_search` 和记忆 | 是否启用待核对 |
