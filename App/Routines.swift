@@ -648,6 +648,27 @@ final class RoutineStore: ObservableObject {
         inbox.contains(where: \.unread)
     }
 
+    static func optimisticallyToggledJob(
+        _ item: RoutineJob,
+        nowPaused: Bool,
+        now: Date = Date()
+    ) -> RoutineJob {
+        RoutineJob(
+            id: item.id,
+            name: item.name,
+            promptPreview: item.promptPreview,
+            schedule: item.schedule,
+            repeatLabel: item.repeatLabel,
+            deliver: item.deliver,
+            nextRunAt: nowPaused ? nil : (item.nextRunAt ?? now.addingTimeInterval(3600)),
+            lastRunAt: item.lastRunAt,
+            lastStatus: item.lastStatus,
+            enabled: !nowPaused,
+            state: nowPaused ? "paused" : "active",
+            pausedAt: nowPaused ? now : nil
+        )
+    }
+
     func refresh(using gateway: Gateway) async {
         guard !inMemory, !isPending else { return }
         isLoading = true
@@ -803,20 +824,7 @@ final class RoutineStore: ObservableObject {
             let nowPaused = !job.isPaused
             jobs = Self.sortedJobs(jobs.map { item in
                 guard item.id == job.id else { return item }
-                return RoutineJob(
-                    id: item.id,
-                    name: item.name,
-                    promptPreview: item.promptPreview,
-                    schedule: item.schedule,
-                    repeatLabel: item.repeatLabel,
-                    deliver: item.deliver,
-                    nextRunAt: nowPaused ? nil : (item.nextRunAt ?? Date().addingTimeInterval(3600)),
-                    lastRunAt: item.lastRunAt,
-                    lastStatus: item.lastStatus,
-                    enabled: !nowPaused,
-                    state: nowPaused ? "paused" : "active",
-                    pausedAt: nowPaused ? Date() : nil
-                )
+                return Self.optimisticallyToggledJob(item, nowPaused: nowPaused)
             })
             errorMessage = nil
             return nil
@@ -837,6 +845,11 @@ final class RoutineStore: ObservableObject {
             } else {
                 try await gateway.pauseRoutine(job.id)
             }
+            let nowPaused = !job.isPaused
+            jobs = Self.sortedJobs(jobs.map { item in
+                guard item.id == job.id else { return item }
+                return Self.optimisticallyToggledJob(item, nowPaused: nowPaused)
+            })
             if let refreshed = try? await gateway.listRoutines() {
                 jobs = Self.sortedJobs(refreshed)
             }
