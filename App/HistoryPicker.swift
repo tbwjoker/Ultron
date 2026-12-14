@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Pure Claude Duet channel drawer:
 /// `全部 · 您的主频道` pinned first → tree of project channels (+ legacy non-empty conversations folded in as channels)
-/// → `+ 新建频道` → a soft collapsible `已归档 (N) >` row with one-tap `↺` restore.
+/// → `+ 新建频道` → a soft collapsible `已归档 N >` row with one-tap `↺` restore.
 /// Empty sessions are never surfaced as their own section.
 struct HistoryPicker: View {
     var items: [Conversation]
@@ -22,6 +22,7 @@ struct HistoryPicker: View {
     var delete: ((Conversation) -> Void)? = nil
     var createChannel: () -> Void
     var editChannel: (Conversation) -> Void
+    /// Retained for backward compatibility with existing callers; the active channel context menu no longer exposes a primary toggle.
     var setPrimary: (Conversation) -> Void
     var isDrawer: Bool = false
     /// Enables top-to-bottom staggered channel row fade-in when the drawer opens.
@@ -36,12 +37,13 @@ struct HistoryPicker: View {
     var restoreArchived: ((Conversation) -> Void)? = nil
     /// Optional quiet sync caption (e.g. `CloudSyncEngine.statusSummary`).
     var syncSummary: String? = nil
+    /// Indicates archived items have already been fetched from the server; when `true` and `trashItems` is empty, hides the empty `已归档` section.
+    var hasLoadedTrash: Bool = false
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
-    @State private var confirmArchive: Conversation?
     @State private var confirmDelete: Conversation?
     @State private var showArchived = false
     @State private var showAllLegacy = false
@@ -75,7 +77,8 @@ struct HistoryPicker: View {
         unreadIDs: Set<String> = [],
         selectPrimary: (() -> Void)? = nil,
         restoreArchived: ((Conversation) -> Void)? = nil,
-        syncSummary: String? = nil
+        syncSummary: String? = nil,
+        hasLoadedTrash: Bool = false
     ) {
         self.items = items
         self.trashItems = trashItems
@@ -103,6 +106,7 @@ struct HistoryPicker: View {
         self.selectPrimary = selectPrimary
         self.restoreArchived = restoreArchived
         self.syncSummary = syncSummary
+        self.hasLoadedTrash = hasLoadedTrash
     }
 
     private var palette: UltronPalette { UltronPalette(scheme: scheme) }
@@ -277,18 +281,6 @@ struct HistoryPicker: View {
                 }
             }
             .alert(
-                "归档这个频道？",
-                isPresented: Binding(get: { confirmArchive != nil }, set: { if !$0 { confirmArchive = nil } }),
-                presenting: confirmArchive
-            ) { item in
-                Button("取消", role: .cancel) {}
-                Button("归档", role: .destructive) {
-                    archive(item, true)
-                }
-            } message: { item in
-                Text("「\(channels.displayName(for: item))」会在 Hermes 服务器上归档，可随时在「已归档」里一键恢复，不会被永久删除。")
-            }
-            .alert(
                 "删除这个频道？",
                 isPresented: Binding(get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } }),
                 presenting: confirmDelete
@@ -410,6 +402,13 @@ struct HistoryPicker: View {
             : EdgeInsets(top: 8.5, leading: 16, bottom: 8.5, trailing: 16)
     }
 
+    private var shouldShowArchivedSection: Bool {
+        if !trashItems.isEmpty || trashLoading || !trashError.isEmpty || showArchived {
+            return true
+        }
+        return !hasLoadedTrash
+    }
+
     // MARK: - Channel Drawer List
 
     private func channelList(_ model: DrawerModel) -> some View {
@@ -419,7 +418,7 @@ struct HistoryPicker: View {
             }
 
             if isSearching {
-                searchSection(searchResults(in: model))
+                searchSection(searchResults(in: model), primaryID: model.primaryItem?.id)
             } else {
                 let visibleLegacyCount = (showAllLegacy || model.legacy.count <= collapsedLegacyLimit)
                     ? model.legacy.count
@@ -429,7 +428,9 @@ struct HistoryPicker: View {
                 let showLoadingRow = loading && items.isEmpty
                 let archivedStartIndex = 1 + model.projects.count + visibleLegacyCount + (hasLegacyToggle ? 1 : 0) + (showLoadingRow ? 1 : 0) + 1
                 channelsSection(model)
-                archivedSection(startRowIndex: archivedStartIndex)
+                if shouldShowArchivedSection {
+                    archivedSection(startRowIndex: archivedStartIndex)
+                }
             }
         }
         .modifier(HistoryListStyleModifier(isDrawer: isDrawer))
@@ -452,6 +453,13 @@ struct HistoryPicker: View {
             UltronMotion.resolve(UltronMotion.chrome, reduceMotion: reduceMotion),
             value: trashItems.count
         )
+        .onChange(of: trashItems.count) { oldCount, newCount in
+            if newCount == 0 && oldCount > 0 && hasLoadedTrash && showArchived && !trashLoading && trashError.isEmpty {
+                UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
+                    showArchived = false
+                }
+            }
+        }
         .refreshable {
             reload()
             if showArchived {
@@ -654,7 +662,7 @@ struct HistoryPicker: View {
     }
 
     @ViewBuilder
-    private func searchSection(_ results: [ChannelEntry]) -> some View {
+    private func searchSection(_ results: [ChannelEntry], primaryID: String?) -> some View {
         Section {
             if results.isEmpty {
                 VStack(spacing: 10) {
@@ -672,6 +680,7 @@ struct HistoryPicker: View {
             } else {
                 ForEach(results) { entry in
                     let isCurrent = entry.item.id == current
+                    let isPrimaryEntry = entry.profile?.isPrimary == true || (primaryID != nil && entry.item.id == primaryID)
                     ConversationRow(
                         item: entry.item,
                         profile: entry.profile,
@@ -692,7 +701,11 @@ struct HistoryPicker: View {
                             : EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)
                     )
                     .contextMenu {
-                        conversationContextMenu(for: entry.item, profile: entry.profile)
+                        if isPrimaryEntry {
+                            primaryContextMenu(for: entry.item)
+                        } else {
+                            conversationContextMenu(for: entry.item, profile: entry.profile)
+                        }
                     }
                 }
             }
@@ -723,7 +736,7 @@ struct HistoryPicker: View {
                         .font(.system(size: 13.5, weight: .regular))
                         .foregroundStyle(palette.tertiaryInk)
                         .frame(width: 22)
-                    Text(trashItems.isEmpty ? "已归档" : "已归档 (\(trashItems.count))")
+                    Text(trashItems.isEmpty ? "已归档" : "已归档 \(trashItems.count)")
                         .font(.footnote.weight(.medium).monospacedDigit())
                         .foregroundStyle(palette.secondaryInk)
                         .contentTransition(.numericText(value: Double(trashItems.count)))
@@ -789,12 +802,7 @@ struct HistoryPicker: View {
                     .listRowInsets(channelRowInsets)
                     .transition(.opacity.combined(with: .move(edge: .top)))
                     .contextMenu {
-                        Button {
-                            restore(item)
-                        } label: {
-                            Label("恢复频道", systemImage: "arrow.uturn.backward")
-                        }
-                        deleteMenuButton(for: item)
+                        archivedContextMenu(for: item)
                     }
                 }
             }
@@ -803,65 +811,110 @@ struct HistoryPicker: View {
 
     // MARK: - Shared Row Actions
 
+    private func menuDisplayName(for item: Conversation, profile: ChannelProfile?) -> String {
+        let rawName: String
+        if let profileName = profile?.trimmedName, !profileName.isEmpty {
+            rawName = profileName
+        } else {
+            rawName = channels.displayName(for: item).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let resolved = rawName.isEmpty ? "频道" : rawName
+        if resolved.count > 14 {
+            return String(resolved.prefix(14)) + "…"
+        }
+        return resolved
+    }
+
     @ViewBuilder
     private func primaryContextMenu(for item: Conversation) -> some View {
-        Button {
-            Haptics.tap()
-            if let onEditInstructions {
-                onEditInstructions(item)
-            } else {
-                editChannel(item)
+        Section {
+            Button {
+                Haptics.tap()
+                if let onEditInstructions {
+                    onEditInstructions(item)
+                } else {
+                    editChannel(item)
+                }
+            } label: {
+                Label("指令", systemImage: "doc.text")
             }
-        } label: {
-            Label("频道说明与指令", systemImage: "doc.text")
-        }
 
-        Button {
-            Haptics.tap()
-            if let onCustomizeChannel {
-                onCustomizeChannel(item)
-            } else {
-                editChannel(item)
+            Button {
+                Haptics.tap()
+                if let onCustomizeChannel {
+                    onCustomizeChannel(item)
+                } else {
+                    editChannel(item)
+                }
+            } label: {
+                Label("自定义 #\(ChannelStore.primaryChannelName)", systemImage: "square.and.pencil")
             }
-        } label: {
-            Label("自定义频道", systemImage: "paintbrush")
         }
     }
 
     @ViewBuilder
     private func conversationContextMenu(for item: Conversation, profile: ChannelProfile?) -> some View {
-        primaryContextMenu(for: item)
+        if profile?.isPrimary == true {
+            primaryContextMenu(for: item)
+        } else {
+            Section {
+                Button {
+                    Haptics.tap()
+                    if let onEditInstructions {
+                        onEditInstructions(item)
+                    } else {
+                        editChannel(item)
+                    }
+                } label: {
+                    Label("指令", systemImage: "doc.text")
+                }
 
-        if profile?.isPrimary != true {
-            Button {
-                Haptics.soft()
-                setPrimary(item)
-            } label: {
-                Label("设为主频道", systemImage: "star")
+                Button {
+                    Haptics.tap()
+                    if let onCustomizeChannel {
+                        onCustomizeChannel(item)
+                    } else {
+                        editChannel(item)
+                    }
+                } label: {
+                    Label("自定义 #\(menuDisplayName(for: item, profile: profile))", systemImage: "square.and.pencil")
+                }
+
+                Button {
+                    Haptics.soft()
+                    archive(item, true)
+                } label: {
+                    Label("归档", systemImage: "archivebox")
+                }
             }
+
+            deleteMenuSection(for: item)
         }
-
-        Divider()
-
-        Button {
-            Haptics.warning()
-            confirmArchive = item
-        } label: {
-            Label("归档", systemImage: "archivebox")
-        }
-
-        deleteMenuButton(for: item)
     }
 
     @ViewBuilder
-    private func deleteMenuButton(for item: Conversation) -> some View {
-        if delete != nil {
-            Divider()
-            Button(role: .destructive) {
-                Haptics.warning()
-                confirmDelete = item
+    private func archivedContextMenu(for item: Conversation) -> some View {
+        Section {
+            Button {
+                restore(item)
             } label: {
-                Label("删除", systemImage: "trash")
+                Label("取消归档", systemImage: "arrow.uturn.backward")
+            }
+        }
+
+        deleteMenuSection(for: item)
+    }
+
+    @ViewBuilder
+    private func deleteMenuSection(for item: Conversation) -> some View {
+        if delete != nil {
+            Section {
+                Button(role: .destructive) {
+                    Haptics.warning()
+                    confirmDelete = item
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
             }
         }
     }
@@ -1022,17 +1075,19 @@ private struct ArchivedChannelRow: View {
         return item.label
     }
 
+    private var iconSymbol: String {
+        let trimmed = profile?.icon.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "bubble.left" : trimmed
+    }
+
     var body: some View {
         HStack(spacing: 10) {
-            ChannelIconBadge(
-                icon: profile?.icon ?? "bubble.left",
-                tint: profile?.tint ?? .stone,
-                size: 22,
-                isCircular: true,
-                symbolWeight: .regular
-            )
-            .opacity(0.72)
-            .padding(.leading, 10)
+            Image(systemName: iconSymbol)
+                .font(.system(size: 16, weight: .regular))
+                .foregroundStyle(palette.tertiaryInk)
+                .frame(width: 24, height: 24)
+                .padding(.leading, 10)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(verbatim: titleText)
@@ -1049,17 +1104,17 @@ private struct ArchivedChannelRow: View {
             Spacer(minLength: 8)
 
             Button(action: restore) {
-                Text("↺")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color.jade)
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(palette.tertiaryInk)
                     .frame(width: 30, height: 30)
-                    .background(Color.jade.opacity(palette.isDark ? 0.18 : 0.10), in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(PressScaleStyle(scale: 0.9))
-            .accessibilityLabel("恢复「\(titleText)」")
+            .accessibilityLabel("取消归档「\(titleText)」")
         }
         .padding(.vertical, 1)
+        .contentShape(Rectangle())
     }
 }
 
