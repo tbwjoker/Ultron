@@ -303,7 +303,7 @@ private enum MainTab: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .chat: return "bubble.left"
         case .today: return "checklist"
-        case .memory: return "brain.head.profile"
+        case .memory: return "book.closed"
         }
     }
 
@@ -311,7 +311,7 @@ private enum MainTab: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .chat: return "bubble.left.fill"
         case .today: return "checklist"
-        case .memory: return "brain.head.profile.fill"
+        case .memory: return "book.closed.fill"
         }
     }
 }

@@ -817,7 +817,7 @@ struct SettingsView: View {
             let prefCount = memoryStore.enabledPreferenceEntries.count
             NavigationLink(value: Destination.memoryPrivacy) {
                 SettingsNavRowContent(
-                    icon: "brain.head.profile",
+                    icon: "book.closed",
                     title: "记忆",
                     subtitle: "跨设备同步至私网 VPS · 写入 Hermes USER.md",
                     trailing: prefCount > 0 ? "\(prefCount) 条" : nil,
