@@ -177,7 +177,7 @@ private final class DrawerMotionModel {
         dragAnchorX = 0
         dragRejected = false
         if animated {
-            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+            UltronMotion.perform(UltronMotion.drawer, reduceMotion: reduceMotion) {
                 dragOffset = 0
             }
         } else {
@@ -951,6 +951,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         selectedTab == .today || (selectedTab == .chat && !lines.isEmpty)
     }
 
+    private var shouldSkipDrawerRowEntrance: Bool {
+        #if DEBUG
+        return PreviewScene.current == .history || PreviewScene.current == .v200DuetDrawer
+        #else
+        return false
+        #endif
+    }
+
     private var cloudSyncDrawerSummary: String {
         if case .synced = cloudSync.status, cloudSync.hasPendingChanges {
             return "等待同步"
@@ -1477,6 +1485,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         editChannel: openEditChannelFromDrawer,
                         setPrimary: setPrimaryFromDrawer,
                         isDrawer: true,
+                        animateRowEntrance: !shouldSkipDrawerRowEntrance,
                         onClose: closeDrawer,
                         onEditInstructions: openEditChannelInstructionsFromDrawer,
                         onCustomizeChannel: openCustomizeChannelFromDrawer,
@@ -1508,6 +1517,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         showHistory: showHistory,
                         drawerWidth: drawerWidth,
                         palette: palette,
+                        reduceMotion: reduceMotion,
                         onTap: closeDrawer,
                         legacyCloseGesture: closeDrawerGesture(width: drawerWidth)
                     )
@@ -1746,7 +1756,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             let shouldOpen = translationX > width * 0.28 || projected > width * 0.40
             if shouldOpen {
                 Haptics.soft()
-                UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                UltronMotion.perform(UltronMotion.drawer, reduceMotion: reduceMotion) {
                     showHistory = true
                     drawerMotion.dragOffset = 0
                 }
@@ -1754,7 +1764,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     loadHistory(silent: !history.isEmpty)
                 }
             } else {
-                UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                UltronMotion.perform(UltronMotion.drawer, reduceMotion: reduceMotion) {
                     drawerMotion.dragOffset = 0
                 }
             }
@@ -1762,12 +1772,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             let shouldClose = -translationX > width * 0.24 || -projected > width * 0.36
             if shouldClose {
                 Haptics.soft()
-                UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                UltronMotion.perform(UltronMotion.drawer, reduceMotion: reduceMotion) {
                     showHistory = false
                     drawerMotion.dragOffset = 0
                 }
             } else {
-                UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                UltronMotion.perform(UltronMotion.drawer, reduceMotion: reduceMotion) {
                     drawerMotion.dragOffset = 0
                 }
             }
@@ -1822,7 +1832,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 let shouldOpen = dx > width * 0.26 || predicted > width * 0.38
                 if shouldOpen {
                     Haptics.soft()
-                    UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                    UltronMotion.perform(UltronMotion.drawer, reduceMotion: reduceMotion) {
                         showHistory = true
                         drawerMotion.dragOffset = 0
                     }
@@ -1830,7 +1840,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         loadHistory(silent: !history.isEmpty)
                     }
                 } else {
-                    UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+                    UltronMotion.perform(UltronMotion.drawer, reduceMotion: reduceMotion) {
                         drawerMotion.dragOffset = 0
                     }
                 }
@@ -1902,12 +1912,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let shouldClose = -dx > width * 0.24 || -predicted > width * 0.36
         if shouldClose {
             Haptics.soft()
-            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+            UltronMotion.perform(UltronMotion.drawer, reduceMotion: reduceMotion) {
                 showHistory = false
                 drawerMotion.dragOffset = 0
             }
         } else {
-            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+            UltronMotion.perform(UltronMotion.drawer, reduceMotion: reduceMotion) {
                 drawerMotion.dragOffset = 0
             }
         }
@@ -9197,7 +9207,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             }
             drawerMotion.reset()
-            UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+            UltronMotion.perform(UltronMotion.drawer, reduceMotion: reduceMotion) {
                 showHistory = true
             }
             if !isPreviewMode {
@@ -9214,7 +9224,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         drawerMotion.isDragging = false
         drawerMotion.dragAnchorX = 0
         drawerMotion.dragRejected = false
-        UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
+        UltronMotion.perform(UltronMotion.drawer, reduceMotion: reduceMotion) {
             showHistory = false
             drawerMotion.dragOffset = 0
         }
@@ -12288,6 +12298,7 @@ private struct DrawerDimScrimOverlayView<CloseGesture: Gesture>: View {
     let showHistory: Bool
     let drawerWidth: CGFloat
     let palette: UltronPalette
+    let reduceMotion: Bool
     let onTap: () -> Void
     let legacyCloseGesture: CloseGesture
 
@@ -12295,9 +12306,10 @@ private struct DrawerDimScrimOverlayView<CloseGesture: Gesture>: View {
         let rawOffset = (showHistory ? drawerWidth : 0) + drawerMotion.dragOffset
         let drawerOffset = min(drawerWidth, max(0, rawOffset))
         let progress = drawerWidth > 0 ? drawerOffset / drawerWidth : 0
+        let stageRadius: CGFloat = (reduceMotion || progress <= 0.001) ? 0 : (28 * progress)
 
-        Color.black
-            .opacity((palette.isDark ? 0.28 : 0.10) * progress)
+        RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
+            .fill(Color.black.opacity((palette.isDark ? 0.28 : 0.10) * progress))
             .ignoresSafeArea()
             .contentShape(Rectangle())
             .allowsHitTesting(showHistory)
@@ -12356,7 +12368,7 @@ private struct DrawerMainStageTransformModifier: ViewModifier {
             .animation(
                 drawerMotion.isDragging
                     ? nil
-                    : UltronMotion.resolve(UltronMotion.morph, reduceMotion: reduceMotion),
+                    : UltronMotion.resolve(UltronMotion.drawer, reduceMotion: reduceMotion),
                 value: showHistory
             )
     }

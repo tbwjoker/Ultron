@@ -22,6 +22,8 @@ struct HistoryPicker: View {
     var editChannel: (Conversation) -> Void
     var setPrimary: (Conversation) -> Void
     var isDrawer: Bool = false
+    /// Enables top-to-bottom staggered channel row fade-in when the drawer opens.
+    var animateRowEntrance: Bool = false
     var onClose: (() -> Void)? = nil
     var onEditInstructions: ((Conversation) -> Void)? = nil
     var onCustomizeChannel: ((Conversation) -> Void)? = nil
@@ -40,6 +42,7 @@ struct HistoryPicker: View {
     @State private var confirmArchive: Conversation?
     @State private var showArchived = false
     @State private var showAllLegacy = false
+    @State private var rowsRevealed = false
 
     private let collapsedLegacyLimit = 6
 
@@ -61,6 +64,7 @@ struct HistoryPicker: View {
         editChannel: @escaping (Conversation) -> Void = { _ in },
         setPrimary: @escaping (Conversation) -> Void = { _ in },
         isDrawer: Bool = false,
+        animateRowEntrance: Bool = false,
         onClose: (() -> Void)? = nil,
         onEditInstructions: ((Conversation) -> Void)? = nil,
         onCustomizeChannel: ((Conversation) -> Void)? = nil,
@@ -86,6 +90,7 @@ struct HistoryPicker: View {
         self.editChannel = editChannel
         self.setPrimary = setPrimary
         self.isDrawer = isDrawer
+        self.animateRowEntrance = animateRowEntrance
         self.onClose = onClose
         self.onEditInstructions = onEditInstructions
         self.onCustomizeChannel = onCustomizeChannel
@@ -103,6 +108,14 @@ struct HistoryPicker: View {
 
     private var isSearching: Bool {
         !trimmedQuery.isEmpty
+    }
+
+    private var shouldStaggerRows: Bool {
+        isDrawer && animateRowEntrance && !reduceMotion
+    }
+
+    private var areRowsRevealed: Bool {
+        !shouldStaggerRows || rowsRevealed
     }
 
     private func closePicker() {
@@ -213,6 +226,12 @@ struct HistoryPicker: View {
                         channelList(model)
                     }
                     .background(palette.paper.ignoresSafeArea())
+                    .task {
+                        guard shouldStaggerRows, !rowsRevealed else { return }
+                        try? await Task.sleep(for: .milliseconds(16))
+                        guard !Task.isCancelled else { return }
+                        rowsRevealed = true
+                    }
                     #if os(iOS)
                     .toolbar(.hidden, for: .navigationBar)
                     #endif
@@ -397,8 +416,15 @@ struct HistoryPicker: View {
             if isSearching {
                 searchSection(searchResults(in: model))
             } else {
+                let visibleLegacyCount = (showAllLegacy || model.legacy.count <= collapsedLegacyLimit)
+                    ? model.legacy.count
+                    : min(model.legacy.count, collapsedLegacyLimit)
+                let hasLegacyToggle = (model.legacy.count - visibleLegacyCount) > 0
+                    || (showAllLegacy && model.legacy.count > collapsedLegacyLimit)
+                let showLoadingRow = loading && items.isEmpty
+                let archivedStartIndex = 1 + model.projects.count + visibleLegacyCount + (hasLegacyToggle ? 1 : 0) + (showLoadingRow ? 1 : 0) + 1
                 channelsSection(model)
-                archivedSection
+                archivedSection(startRowIndex: archivedStartIndex)
             }
         }
         .modifier(HistoryListStyleModifier(isDrawer: isDrawer))
@@ -468,6 +494,11 @@ struct HistoryPicker: View {
             : Array(model.legacy.prefix(collapsedLegacyLimit))
         let hiddenLegacyCount = model.legacy.count - visibleLegacy.count
         let treeEntries = model.projects + visibleLegacy
+        let hasLegacyToggle = hiddenLegacyCount > 0 || (showAllLegacy && model.legacy.count > collapsedLegacyLimit)
+        let showLoadingRow = loading && items.isEmpty
+        let legacyToggleIndex = 1 + treeEntries.count
+        let loadingRowIndex = legacyToggleIndex + (hasLegacyToggle ? 1 : 0)
+        let createChannelIndex = loadingRowIndex + (showLoadingRow ? 1 : 0)
 
         return Section {
             // 1. 全部 · 您的主频道 — always the first row, even before the first message.
@@ -479,6 +510,7 @@ struct HistoryPicker: View {
                 palette: palette,
                 action: { openPrimary(model) }
             )
+            .modifier(DrawerRowStaggerModifier(revealed: areRowsRevealed, index: 0, reduceMotion: reduceMotion))
             .listRowBackground(
                 rowBackground(
                     isCurrent: primaryIsCurrent,
@@ -486,6 +518,7 @@ struct HistoryPicker: View {
                     cornerRadius: 14,
                     elevatedCard: true
                 )
+                .modifier(DrawerRowStaggerModifier(revealed: areRowsRevealed, index: 0, reduceMotion: reduceMotion))
             )
             .listRowSeparator(.hidden)
             .listRowInsets(
@@ -500,7 +533,8 @@ struct HistoryPicker: View {
             }
 
             // 2. Project channels + legacy conversations folded in as channels (tree guide).
-            ForEach(treeEntries) { entry in
+            ForEach(Array(treeEntries.enumerated()), id: \.element.id) { idx, entry in
+                let rowIndex = 1 + idx
                 let isCurrent = entry.item.id == current
                 ProjectChannelRow(
                     item: entry.item,
@@ -514,8 +548,10 @@ struct HistoryPicker: View {
                         select(entry.item)
                     }
                 )
+                .modifier(DrawerRowStaggerModifier(revealed: areRowsRevealed, index: rowIndex, reduceMotion: reduceMotion))
                 .listRowBackground(
                     rowBackground(isCurrent: isCurrent, tint: entry.profile?.tint ?? .stone, cornerRadius: 12)
+                        .modifier(DrawerRowStaggerModifier(revealed: areRowsRevealed, index: rowIndex, reduceMotion: reduceMotion))
                 )
                 .listRowSeparator(.hidden)
                 .listRowInsets(channelRowInsets)
@@ -527,7 +563,7 @@ struct HistoryPicker: View {
                 }
             }
 
-            if hiddenLegacyCount > 0 || (showAllLegacy && model.legacy.count > collapsedLegacyLimit) {
+            if hasLegacyToggle {
                 Button {
                     Haptics.soft()
                     UltronMotion.perform(UltronMotion.gentle, reduceMotion: reduceMotion) {
@@ -548,12 +584,13 @@ struct HistoryPicker: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .modifier(DrawerRowStaggerModifier(revealed: areRowsRevealed, index: legacyToggleIndex, reduceMotion: reduceMotion))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .listRowInsets(channelRowInsets)
             }
 
-            if loading && items.isEmpty {
+            if showLoadingRow {
                 HStack(spacing: 8) {
                     ChannelTreeBranch(isLast: false, color: treeLineColor)
                         .frame(width: 24, height: 24)
@@ -563,6 +600,7 @@ struct HistoryPicker: View {
                         .foregroundStyle(palette.tertiaryInk)
                     Spacer(minLength: 4)
                 }
+                .modifier(DrawerRowStaggerModifier(revealed: areRowsRevealed, index: loadingRowIndex, reduceMotion: reduceMotion))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .listRowInsets(channelRowInsets)
@@ -595,6 +633,7 @@ struct HistoryPicker: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .modifier(DrawerRowStaggerModifier(revealed: areRowsRevealed, index: createChannelIndex, reduceMotion: reduceMotion))
             .listRowBackground(isDrawer ? Color.clear : palette.surface)
             .listRowSeparator(.hidden)
             .listRowInsets(
@@ -608,6 +647,7 @@ struct HistoryPicker: View {
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(palette.secondaryInk)
                 .textCase(nil)
+                .modifier(DrawerRowStaggerModifier(revealed: areRowsRevealed, index: 0, reduceMotion: reduceMotion))
         }
     }
 
@@ -667,7 +707,7 @@ struct HistoryPicker: View {
 
     // MARK: - Archived (collapsible, restore with ↺)
 
-    private var archivedSection: some View {
+    private func archivedSection(startRowIndex: Int) -> some View {
         Section {
             Button {
                 Haptics.soft()
@@ -702,6 +742,7 @@ struct HistoryPicker: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .modifier(DrawerRowStaggerModifier(revealed: areRowsRevealed, index: startRowIndex, reduceMotion: reduceMotion))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
             .listRowInsets(channelRowInsets)
@@ -826,6 +867,27 @@ struct HistoryPicker: View {
         } label: {
             Label("归档", systemImage: "archivebox")
         }
+    }
+}
+
+// MARK: - Drawer Row Staggered Fade-In
+
+private struct DrawerRowStaggerModifier: ViewModifier {
+    let revealed: Bool
+    let index: Int
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(revealed ? 1 : 0)
+            .animation(
+                reduceMotion
+                    ? UltronMotion.reduced
+                    : UltronMotion.drawerRowFade.delay(
+                        UltronMotion.drawerRowDelay(index: index, reduceMotion: false)
+                    ),
+                value: revealed
+            )
     }
 }
 

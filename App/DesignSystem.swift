@@ -282,6 +282,12 @@ enum UltronMotion {
     /// Liquid Glass Dock active tab indicator & horizontal tab pager slide (critically damped, Claude Duet timing)
     static let dockTab = Animation.spring(response: 0.28, dampingFraction: 1.0)
 
+    /// Side channel drawer open/close slide (critically damped ~0.3s, no bounce, Claude Duet timing)
+    static let drawer = Animation.spring(response: 0.30, dampingFraction: 1.0)
+
+    /// Drawer channel row staggered fade-in (smooth non-bouncy dissolve)
+    static let drawerRowFade = Animation.easeOut(duration: 0.10)
+
     /// Message row float-in spring
     static let messageIn = Animation.spring(response: 0.38, dampingFraction: 0.82)
 
@@ -329,6 +335,12 @@ enum UltronMotion {
     /// Stagger delay helper (collapses to 0 under Reduce Motion).
     static func staggerDelay(step: Int, base: Double = 0.045, reduceMotion: Bool) -> Double {
         reduceMotion ? 0 : Double(max(0, step)) * base
+    }
+
+    /// Top-to-bottom stagger delay for drawer channel rows (~0.15s start, 50ms interval, finishes within 0.40s).
+    static func drawerRowDelay(index: Int, reduceMotion: Bool) -> Double {
+        guard !reduceMotion else { return 0 }
+        return min(0.285, 0.135 + Double(max(0, index)) * 0.05)
     }
 }
 
