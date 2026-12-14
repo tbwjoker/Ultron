@@ -453,20 +453,46 @@ struct UpcomingBirthdayDigest: Identifiable, Equatable, Sendable {
     }
 }
 
-// MARK: - Coarse City-Level Ambient Context (Zero Coordinates Stored)
+// MARK: - Ambient Context (Street-Level Place + ~100 m Coordinate, In Memory Only)
+
+/// One location fix. `street` and `coordinate` stay nil when the user turned precise location off.
+struct ResolvedPlace: Equatable, Sendable {
+    let city: String?
+    let street: String?
+    let coordinate: String?
+
+    /// Three decimals is roughly 100 m.
+    static func coordinateLabel(latitude: Double, longitude: Double) -> String {
+        String(format: "%.3f, %.3f", latitude, longitude)
+    }
+
+    /// "中国江苏省苏州市姑苏区平家巷11号" → "江苏省苏州市姑苏区平家巷"
+    static func streetLevel(_ address: String) -> String? {
+        var text = address.replacingOccurrences(of: #"[0-9０-９][0-9０-９\-]*(号|弄|幢|栋|室).*$"#, with: "", options: .regularExpression)
+        if text.hasPrefix("中国") { text.removeFirst(2) }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+}
 
 struct AmbientDigest: Equatable, Sendable {
     let cityName: String?
+    let street: String?
+    let coordinate: String?
     let timeZoneLabel: String
     let isLowPowerMode: Bool
 
     init(
         cityName: String? = nil,
+        street: String? = nil,
+        coordinate: String? = nil,
         timeZoneLabel: String = AmbientDigest.currentTimeZoneLabel(),
         isLowPowerMode: Bool = false
     ) {
         let trimmed = cityName?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.cityName = (trimmed?.isEmpty == false) ? trimmed : nil
+        self.street = street
+        self.coordinate = coordinate
         self.timeZoneLabel = timeZoneLabel
         self.isLowPowerMode = isLowPowerMode
     }
@@ -965,12 +991,17 @@ struct TodayBriefSnapshot: Equatable, Sendable {
         return lines.joined(separator: "\n")
     }
 
-    /// Desensitized coarse city & device ambient line (never contains coordinates).
+    /// Place & device ambient line; street and ~100 m coordinate only when precise location is on.
     func formattedAmbientSummary(activeFocusName: String? = nil) -> String {
         var parts: [String] = []
         if let ambient {
-            if let city = ambient.cityName {
+            if let street = ambient.street {
+                parts.append("所在位置：\(street)（\(ambient.timeZoneLabel)）")
+            } else if let city = ambient.cityName {
                 parts.append("所在城市：\(city)（\(ambient.timeZoneLabel)）")
+            }
+            if let coordinate = ambient.coordinate {
+                parts.append("坐标约 \(coordinate)")
             }
             if ambient.isLowPowerMode {
                 parts.append("设备处于低电量模式")
@@ -1529,7 +1560,7 @@ final class LocalContextBridge: ObservableObject {
         var pendingReminders: [ReminderDigest] = []
         var healthDigest: HealthDigest? = nil
         var upcomingBirthdays: [UpcomingBirthdayDigest] = []
-        var coarseCityName: String? = nil
+        var place: ResolvedPlace? = nil
 
         if includeCalendar || includeReminders {
             let ekWorker = resolveWorker()
@@ -1562,7 +1593,7 @@ final class LocalContextBridge: ObservableObject {
 
         if includeLocation {
             let locWorker = resolveLocationWorker()
-            coarseCityName = await locWorker.fetchCoarseCityName()
+            place = await locWorker.fetchPlace()
         }
 
         let scheduleLoad: ScheduleLoadDigest? = (includeCalendar || includeReminders)
@@ -1574,9 +1605,11 @@ final class LocalContextBridge: ObservableObject {
             : nil
 
         let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        let ambientDigest: AmbientDigest? = (coarseCityName != nil || isLowPower || includeLocation)
+        let ambientDigest: AmbientDigest? = (place != nil || isLowPower || includeLocation)
             ? AmbientDigest(
-                cityName: coarseCityName,
+                cityName: place?.city,
+                street: place?.street,
+                coordinate: place?.coordinate,
                 timeZoneLabel: AmbientDigest.currentTimeZoneLabel(),
                 isLowPowerMode: isLowPower
             )
@@ -2259,7 +2292,7 @@ private actor ContactsBridgeWorker {
     }
 }
 
-// MARK: - Coarse City-Level Location Worker (Reduced Accuracy Only; Coordinates Discarded Immediately)
+// MARK: - When-In-Use Location Worker (One-Shot Fix, Rounded Before Leaving the Worker)
 
 @MainActor
 private final class LocationBridgeWorker: NSObject, CLLocationManagerDelegate {
@@ -2268,11 +2301,11 @@ private final class LocationBridgeWorker: NSObject, CLLocationManagerDelegate {
     private var locationContinuation: CheckedContinuation<CLLocation?, Never>?
     private var authTimeoutTask: Task<Void, Never>?
     private var locationTimeoutTask: Task<Void, Never>?
-    private var lastResolvedCityName: String?
+    private var lastResolvedCity: String?
 
     override init() {
         let locManager = CLLocationManager()
-        locManager.desiredAccuracy = kCLLocationAccuracyReduced
+        locManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
         self.manager = locManager
         super.init()
         self.manager.delegate = self
@@ -2302,25 +2335,31 @@ private final class LocationBridgeWorker: NSObject, CLLocationManagerDelegate {
         }
     }
 
-    func fetchCoarseCityName() async -> String? {
+    func fetchPlace() async -> ResolvedPlace? {
         guard authorizationState == .authorized else { return nil }
-        manager.desiredAccuracy = kCLLocationAccuracyReduced
+        // With precise location off the fix is only good to a few km, so report the city alone.
+        let isPrecise = manager.accuracyAuthorization == .fullAccuracy
 
-        // Obtain a transient coarse CLLocation, immediately reverse-geocode to city name, and discard coordinates.
-        let transientLocation = await requestSingleCoarseLocation()
-        guard let transientLocation else {
-            return lastResolvedCityName
-        }
+        // A failed fix falls back to the last city only, never to a stale street or coordinate.
+        let fallback = lastResolvedCity.map { ResolvedPlace(city: $0, street: nil, coordinate: nil) }
+        guard let location = await requestSingleLocation() else { return fallback }
 
-        let resolvedCity = await Self.reverseGeocodeCityOnly(from: transientLocation)
-        if let resolvedCity, !resolvedCity.isEmpty {
-            lastResolvedCityName = resolvedCity
-            return resolvedCity
+        let resolved = await Self.reverseGeocode(location)
+        if let city = resolved.city { lastResolvedCity = city }
+        guard isPrecise else {
+            return resolved.city.map { ResolvedPlace(city: $0, street: nil, coordinate: nil) } ?? fallback
         }
-        return lastResolvedCityName
+        return ResolvedPlace(
+            city: resolved.city ?? lastResolvedCity,
+            street: resolved.street,
+            coordinate: ResolvedPlace.coordinateLabel(
+                latitude: location.coordinate.latitude,
+                longitude: location.coordinate.longitude
+            )
+        )
     }
 
-    private func requestSingleCoarseLocation() async -> CLLocation? {
+    private func requestSingleLocation() async -> CLLocation? {
         finishLocationWait(with: nil)
 
         return await withCheckedContinuation { continuation in
@@ -2395,56 +2434,48 @@ private final class LocationBridgeWorker: NSObject, CLLocationManagerDelegate {
         }
     }
 
-    private static func reverseGeocodeCityOnly(from location: CLLocation) async -> String? {
+    private static func reverseGeocode(_ location: CLLocation) async -> (city: String?, street: String?) {
         let locale = Locale(identifier: "zh_Hans_CN")
         #if canImport(MapKit)
         if #available(iOS 26.0, macOS 26.0, *) {
             guard let request = MKReverseGeocodingRequest(location: location) else {
-                return nil
+                return (nil, nil)
             }
             request.preferredLocale = locale
-            do {
-                let items = try await request.mapItems
-                if let rep = items.first?.addressRepresentations {
-                    if let city = rep.cityName?.trimmingCharacters(in: .whitespacesAndNewlines), !city.isEmpty {
-                        return city
-                    }
-                    if let region = rep.regionName?.trimmingCharacters(in: .whitespacesAndNewlines), !region.isEmpty {
-                        return region
-                    }
-                }
-            } catch {
-                return nil
-            }
-            return nil
+            guard let item = try? await request.mapItems.first else { return (nil, nil) }
+            let city = trimmed(item.addressRepresentations?.cityName)
+                ?? trimmed(item.addressRepresentations?.regionName)
+            return (city, item.address.flatMap { ResolvedPlace.streetLevel($0.fullAddress) })
         } else {
-            return await legacyReverseGeocodeCityOnly(from: location, locale: locale)
+            return await legacyReverseGeocode(location, locale: locale)
         }
         #else
-        return await legacyReverseGeocodeCityOnly(from: location, locale: locale)
+        return await legacyReverseGeocode(location, locale: locale)
         #endif
     }
 
-    private static func legacyReverseGeocodeCityOnly(
-        from location: CLLocation,
+    private static func legacyReverseGeocode(
+        _ location: CLLocation,
         locale: Locale
-    ) async -> String? {
+    ) async -> (city: String?, street: String?) {
         if #available(iOS 26.0, macOS 26.0, *) {
-            return nil
+            return (nil, nil)
         } else {
             let geocoder = CLGeocoder()
-            do {
-                let placemarks = try await geocoder.reverseGeocodeLocation(location, preferredLocale: locale)
-                guard let placemark = placemarks.first else { return nil }
-                let raw = placemark.locality
-                    ?? placemark.administrativeArea
-                    ?? placemark.subAdministrativeArea
-                let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
-                return (trimmed?.isEmpty == false) ? trimmed : nil
-            } catch {
-                return nil
+            guard let placemark = try? await geocoder.reverseGeocodeLocation(location, preferredLocale: locale).first else {
+                return (nil, nil)
             }
+            let city = trimmed(placemark.locality ?? placemark.administrativeArea ?? placemark.subAdministrativeArea)
+            let street = [placemark.locality, placemark.subLocality, placemark.thoroughfare]
+                .compactMap { trimmed($0) }
+                .joined()
+            return (city, street.isEmpty ? nil : street)
         }
+    }
+
+    private static func trimmed(_ text: String?) -> String? {
+        let value = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (value?.isEmpty == false) ? value : nil
     }
 }
 

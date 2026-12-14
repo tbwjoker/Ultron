@@ -86,7 +86,7 @@ struct SettingsView: View {
             case .memory:
                 return ["记忆", "时间线", "chronicle", "来源", "从对话生成记忆", "偏好", "账本", "memory", "同步", "云端同步", "VPS", "备份", "Google Drive", "USER.md", "跨设备", "隐私"]
             case .shareLocation:
-                return ["共享位置", "位置", "城市", "大致区域", "时区", "location", "隐私"]
+                return ["共享位置", "位置", "城市", "大致区域", "精确位置", "时区", "location", "隐私"]
             case .snapshotCache:
                 return ["本机秒开缓存", "缓存", "清空缓存", "秒开", "快照", "cache", "隐私"]
             case .networkProtection:
@@ -872,7 +872,7 @@ struct SettingsView: View {
                 Text("共享位置")
                     .font(.subheadline)
                     .foregroundStyle(palette.ink)
-                Text("仅共享大致区域（例如您所在的城市），绝不共享精确位置。")
+                Text("街道级地址与约 100 米坐标，仅随你生成或附带的内容发送。")
                     .font(.caption)
                     .foregroundStyle(palette.secondaryInk)
                     .lineSpacing(2)

@@ -1648,7 +1648,7 @@ struct LocalDataBridgeView: View {
                     .background(slateWash, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("粗略城市位置")
+                    Text("当前位置")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(palette.ink)
                     statusBadge(for: bridge.locationAccess)
@@ -1681,22 +1681,22 @@ struct LocalDataBridgeView: View {
             if bridge.locationAccess == .authorized {
                 let ambientSummary = bridge.snapshot?.formattedAmbientSummary(activeFocusName: rhythm.activeFocusName) ?? ""
                 desensitizedPreviewBox(
-                    header: "城市与时区情境 · 零坐标留存",
+                    header: "位置与时区情境 · 所见即所得",
                     timestamp: updatedTimeLabel,
                     bodyText: ambientSummary.isEmpty
-                        ? (bridge.isRefreshing && bridge.snapshot == nil ? "正在获取城市级位置与时区…" : "暂未定位到城市名，可轻点刷新重试。")
+                        ? (bridge.isRefreshing && bridge.snapshot == nil ? "正在获取位置与时区…" : "暂未定位到位置，可轻点刷新重试。")
                         : ambientSummary,
                     isEmpty: ambientSummary.isEmpty,
-                    privacyNote: "仅请求城市级低精度位置，本地换算为城市名后立即丢弃经纬度坐标，绝不记录或上传轨迹。"
+                    privacyNote: "街道级地址与约 100 米精度坐标，仅在你生成晨报、晚间卸载或主动附带时发给 Hermes，发出后随对话保存；不做后台定位。系统里关闭「精确位置」后只给城市。"
                 )
                 .transition(.opacity.combined(with: .move(edge: .top)))
             } else if bridge.locationAccess == .denied || bridge.locationAccess == .restricted {
-                Text("当前未允许使用期间访问粗略位置，可在系统设置中随时重新开启。")
+                Text("当前未允许使用期间访问位置，可在系统设置中随时重新开启。")
                     .font(.caption)
                     .foregroundStyle(palette.tertiaryInk)
                     .lineSpacing(2)
             } else {
-                Text("仅用于识别当下所在城市与时区，差旅跨时区时帮晨报与日程判断更贴合本地时间。")
+                Text("用于识别当下所在位置与时区，帮晨报、日程和附近相关的问题更贴合实际。")
                     .font(.caption)
                     .foregroundStyle(palette.tertiaryInk)
                     .lineSpacing(2)

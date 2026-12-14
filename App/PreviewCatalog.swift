@@ -558,6 +558,8 @@ enum PreviewScene: String {
     static var sampleAmbientCity: AmbientDigest {
         AmbientDigest(
             cityName: "上海",
+            street: "上海市黄浦区南京东路",
+            coordinate: "31.235, 121.475",
             timeZoneLabel: "GMT+8",
             isLowPowerMode: false
         )
