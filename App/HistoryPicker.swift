@@ -230,7 +230,7 @@ struct HistoryPicker: View {
                         drawerSearchBar
                         channelList(model)
                     }
-                    .background(palette.paper.ignoresSafeArea())
+                    .background(palette.drawerPlane.ignoresSafeArea())
                     .task {
                         guard shouldStaggerRows, !rowsRevealed else { return }
                         try? await Task.sleep(for: .milliseconds(16))
@@ -392,23 +392,11 @@ struct HistoryPicker: View {
         elevatedCard: Bool = false
     ) -> some View {
         let wash = tint?.wash(for: scheme) ?? palette.vermilionWash
-        let border = tint?.stroke(for: scheme, emphasized: isCurrent) ?? palette.hairline
 
         if isDrawer {
-            let idleFill = elevatedCard
-                ? palette.surfaceSoft.opacity(palette.isDark ? 0.48 : 0.68)
-                : Color.clear
+            // Only the current channel carries a fill; everything else sits directly on the plane.
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(isCurrent ? wash : idleFill)
-                .overlay {
-                    if isCurrent && tint != nil {
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(border, lineWidth: 0.7)
-                    } else if elevatedCard {
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(palette.hairline.opacity(0.75), lineWidth: 0.6)
-                    }
-                }
+                .fill(isCurrent ? palette.drawerSelection : Color.clear)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 1.5)
         } else {
@@ -447,7 +435,7 @@ struct HistoryPicker: View {
         .modifier(HistoryListStyleModifier(isDrawer: isDrawer))
         .scrollContentBackground(.hidden)
         .ultronScrollEdgeSoft(.vertical)
-        .background(palette.paper.ignoresSafeArea())
+        .background((isDrawer ? palette.drawerPlane : palette.paper).ignoresSafeArea())
         .animation(
             UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion),
             value: channels.profiles

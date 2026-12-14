@@ -25,6 +25,20 @@ struct UltronPalette: Equatable, Sendable {
             : Color(red: 0.980, green: 0.976, blue: 0.965)
     }
 
+    /// The plane behind the conversation card when the channel drawer is open
+    var drawerPlane: Color {
+        isDark
+            ? Color(red: 0.047, green: 0.045, blue: 0.043)
+            : Color(red: 0.894, green: 0.882, blue: 0.871)
+    }
+
+    /// Current row on the drawer plane
+    var drawerSelection: Color {
+        isDark
+            ? Color(red: 0.150, green: 0.144, blue: 0.137)
+            : Color(red: 0.800, green: 0.788, blue: 0.776)
+    }
+
     /// Elevated card, matte list rows, sheets
     var surface: Color {
         isDark

@@ -1495,10 +1495,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private var drawerStageContainer: some View {
         GeometryReader { geo in
-            let drawerWidth = max(260, min(330, floor(geo.size.width * 0.82)))
+            let drawerWidth = max(260, min(380, floor(geo.size.width * 0.83)))
+            // Matches the screen's own corner radius closely enough on every Face ID iPhone.
+            let cardRadius: CGFloat = geo.safeAreaInsets.top > 24 ? geo.safeAreaInsets.top : 24
 
             ZStack(alignment: .leading) {
-                palette.paper.ignoresSafeArea()
+                palette.drawerPlane.ignoresSafeArea()
 
                 // Left slide-out Channel Drawer (only this leaf observes `drawerMotion` during drag)
                 DrawerSidebarContainerView(
@@ -1561,6 +1563,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         drawerMotion: drawerMotion,
                         showHistory: showHistory,
                         drawerWidth: drawerWidth,
+                        cardRadius: cardRadius,
                         palette: palette,
                         reduceMotion: reduceMotion,
                         onTap: closeDrawer,
@@ -1587,6 +1590,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     drawerMotion: drawerMotion,
                     showHistory: showHistory,
                     drawerWidth: drawerWidth,
+                    cardRadius: cardRadius,
                     palette: palette,
                     reduceMotion: reduceMotion
                 ))
@@ -13237,6 +13241,7 @@ private struct DrawerDimScrimOverlayView<CloseGesture: Gesture>: View {
     let drawerMotion: DrawerMotionModel
     let showHistory: Bool
     let drawerWidth: CGFloat
+    let cardRadius: CGFloat
     let palette: UltronPalette
     let reduceMotion: Bool
     let onTap: () -> Void
@@ -13246,16 +13251,36 @@ private struct DrawerDimScrimOverlayView<CloseGesture: Gesture>: View {
         let rawOffset = (showHistory ? drawerWidth : 0) + drawerMotion.dragOffset
         let drawerOffset = min(drawerWidth, max(0, rawOffset))
         let progress = drawerWidth > 0 ? drawerOffset / drawerWidth : 0
-        let stageRadius: CGFloat = (reduceMotion || progress <= 0.001) ? 0 : (28 * progress)
 
-        RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
-            .fill(Color.black.opacity((palette.isDark ? 0.28 : 0.10) * progress))
+        RoundedRectangle(cornerRadius: progress > 0.001 ? cardRadius : 0, style: .continuous)
+            .fill(Color.black.opacity((palette.isDark ? 0.45 : 0.60) * progress))
             .ignoresSafeArea()
             .contentShape(Rectangle())
             .allowsHitTesting(showHistory)
             .accessibilityHidden(!showHistory)
+            .accessibilityLabel("关闭频道列表")
+            .accessibilityAddTraits(.isButton)
             .onTapGesture(perform: onTap)
             .modifier(LegacyCloseDrawerScrimModifier(closeGesture: legacyCloseGesture))
+    }
+}
+
+/// Everything outside the card's rounded corners. Painting the plane colour over the
+/// corners rounds the whole conversation without an offscreen mask on the scroll view.
+private struct CardCornerCutout: Shape {
+    var radius: CGFloat
+    /// Margin around the card that also counts as "outside", so a mask can keep its shadow.
+    var outset: CGFloat = 0
+
+    var animatableData: CGFloat {
+        get { radius }
+        set { radius = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path(rect)
+        path.addPath(Path(roundedRect: rect.insetBy(dx: outset, dy: outset), cornerRadius: radius, style: .continuous))
+        return path
     }
 }
 
@@ -13263,6 +13288,7 @@ private struct DrawerMainStageTransformModifier: ViewModifier {
     let drawerMotion: DrawerMotionModel
     let showHistory: Bool
     let drawerWidth: CGFloat
+    let cardRadius: CGFloat
     let palette: UltronPalette
     let reduceMotion: Bool
 
@@ -13271,39 +13297,45 @@ private struct DrawerMainStageTransformModifier: ViewModifier {
         let drawerOffset = min(drawerWidth, max(0, rawOffset))
         let progress = drawerWidth > 0 ? drawerOffset / drawerWidth : 0
         let isTransformed = progress > 0.001
-        let stageRadius: CGFloat = (reduceMotion || !isTransformed) ? 0 : (28 * progress)
-        let shadowColor: Color = isTransformed
-            ? (palette.isDark
-                ? Color.black.opacity(0.45 * progress)
-                : Color(red: 0.18, green: 0.13, blue: 0.10).opacity(0.14 * progress))
-            : .clear
+        // The card keeps the screen's radius for the whole travel, so it reads as a
+        // separate front layer from the first point of movement.
+        let radius: CGFloat = isTransformed ? cardRadius : 0
 
-        // Single structural branch preserves `mainStage` identity across drawer open/close
-        // while avoiding offscreen `.mask` and keeping shadow radius 0 in steady state (`progress == 0`).
+        // Single structural branch preserves `mainStage` identity across drawer open/close.
         content
             .background {
-                if isTransformed {
-                    RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
-                        .fill(palette.paper)
-                        .ignoresSafeArea()
-                } else {
-                    palette.paper.ignoresSafeArea()
-                }
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(palette.paper)
+                    .ignoresSafeArea()
             }
             .overlay {
                 if isTransformed {
-                    RoundedRectangle(cornerRadius: stageRadius, style: .continuous)
-                        .stroke(palette.hairline.opacity(0.75 * progress), lineWidth: 0.7)
+                    CardCornerCutout(radius: radius)
+                        .fill(palette.drawerPlane, style: FillStyle(eoFill: true))
+                        .overlay {
+                            if palette.isDark {
+                                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                    .stroke(Color.white.opacity(0.10 * progress), lineWidth: 0.7)
+                            }
+                        }
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+
+                    // Drawn after the cutout so the shadow stays unbroken around the corners.
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(Color.black)
+                        .shadow(color: Color.black.opacity((palette.isDark ? 0.60 : 0.22) * progress), radius: 24, x: -6)
+                        .mask {
+                            CardCornerCutout(radius: radius, outset: 80)
+                                .fill(style: FillStyle(eoFill: true))
+                                .padding(-80)
+                        }
                         .ignoresSafeArea()
                         .allowsHitTesting(false)
                 }
             }
-            .shadow(
-                color: shadowColor,
-                radius: isTransformed ? (22 * progress) : 0,
-                x: isTransformed ? -4 : 0,
-                y: 0
-            )
+            // The card also recedes slightly, leaving the plane visible above and below it.
+            .scaleEffect(reduceMotion ? 1 : 1 - 0.04 * progress, anchor: .leading)
             .offset(x: drawerOffset)
             .animation(
                 drawerMotion.isDragging
