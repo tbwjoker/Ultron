@@ -3693,6 +3693,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
                 }
                 .padding(.trailing, 12)
+            } else if streamingThis {
+                TypingIndicatorBubble(palette: palette)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .offset(y: 4))
+                    )
             }
 
             if !assistantActions.isEmpty {
@@ -4063,20 +4070,24 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             switch receipt {
             case .sending:
                 HStack(spacing: 4) {
-                    PulseDot(color: palette.tertiaryInk, size: 3.5, active: true)
+                    PulseDot(color: .vermilion, size: 5, active: true)
                     Text("发送中…")
                 }
                 .foregroundStyle(palette.tertiaryInk)
             case .read:
-                HStack(spacing: 3) {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 8.5, weight: .semibold))
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(palette.tertiaryInk)
+                        .frame(width: 6, height: 6)
                     Text("已读")
                 }
                 .foregroundStyle(palette.tertiaryInk)
             case .deliveredThinking:
-                Text("已送达 · 思考中")
-                    .foregroundStyle(palette.tertiaryInk)
+                HStack(spacing: 4) {
+                    PulseDot(color: .vermilion, size: 5, active: true)
+                    Text("已送达 · 思考中")
+                }
+                .foregroundStyle(palette.tertiaryInk)
             case .needsVerification:
                 HStack(spacing: 3.5) {
                     Image(systemName: "exclamationmark.circle")
@@ -4091,25 +4102,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private func conversationDateDivider(_ label: String) -> some View {
-        HStack(spacing: 10) {
-            Rectangle()
-                .fill(palette.hairline.opacity(0.8))
-                .frame(height: 0.5)
-                .frame(maxWidth: 44)
-            Text(label)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(palette.tertiaryInk)
-                .tracking(0.4)
-            Rectangle()
-                .fill(palette.hairline.opacity(0.8))
-                .frame(height: 0.5)
-                .frame(maxWidth: 44)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 2)
-        .padding(.bottom, 2)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("对话日期：\(label)")
+        Text(label)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(palette.tertiaryInk)
+            .tracking(0.4)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 2)
+            .padding(.bottom, 2)
+            .accessibilityLabel("对话日期：\(label)")
     }
 
     private var newReplyWavyDivider: some View {
@@ -4140,31 +4140,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var thinkingIndicator: some View {
-        HStack(spacing: 7) {
-            PulseDot(color: .vermilion, size: 5, active: true)
-                .frame(width: 11, height: 11)
-            ShimmerText("正在仔细思考", font: .footnote.weight(.medium))
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(
-            palette.surface.opacity(palette.isDark ? 0.80 : 0.92),
-            in: Capsule()
-        )
-        .overlay(
-            Capsule()
-                .stroke(palette.hairline.opacity(0.9), lineWidth: 0.7)
-        )
-        .padding(.top, 2)
+        ThinkingCapsuleView(palette: palette)
     }
 
     private var serverRunningIndicator: some View {
-        HStack(spacing: 7) {
-            PulseDot(color: .vermilion, size: 4.5, active: true)
-                .frame(width: 11, height: 11)
-            ShimmerText("正在续写，稍后自动更新…", font: .footnote)
-        }
-        .padding(.top, 2)
+        TypingIndicatorBubble(palette: palette)
+            .padding(.top, 2)
     }
 
     // MARK: - Distinct Empty / Skeleton Syncing / Disconnected / Confirmed-Empty Canvas
@@ -7907,6 +7888,28 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 )
                 lines = []
                 currentTitle = nil
+                syncState = .idle
+            case .v201Thinking:
+                let firstUser = Line(
+                    mine: true,
+                    text: "帮我把下周东京出差的交通和会议串成一页轻装清单。"
+                )
+                let firstReply = Line(
+                    mine: false,
+                    text: "已按羽田落地到入住的通勤节奏整理好周二与周三的安排，需要的话我可以继续补上周四的步行路线。"
+                )
+                let latestPrompt = Line(
+                    mine: true,
+                    text: "把周四上午的青山书店和午饭也一起排进去。"
+                )
+                selectedTab = .chat
+                dockCollapsedByScroll = false
+                previewSessionID = PreviewScene.primarySessionID
+                lines = [firstUser, firstReply, latestPrompt]
+                pendingUserLineID = latestPrompt.id
+                currentTitle = "全部"
+                currentSessionDate = Date()
+                isSending = true
                 syncState = .idle
             case .v210DocChat:
                 let chatLines = PreviewScene.sampleV210DocChatLines
