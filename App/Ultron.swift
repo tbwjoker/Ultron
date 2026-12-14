@@ -5845,7 +5845,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             sessionIdentity: "tasks-quick",
             hasLeading: false,
             leadingReserveWidth: 0,
-            trailingTypingReserveWidth: UltronDockMetrics.composerActionSize,
+            trailingTypingReserveWidth: UltronDockMetrics.composerActionSize + 40,
             cornerRadiusSingle: UltronDockMetrics.composerCornerRadius,
             cornerRadiusStacked: UltronDockMetrics.composerExpandedCornerRadius,
             minHeight: UltronDockMetrics.composerMinHeight,
@@ -7412,8 +7412,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             },
             trailing: {
-                if holdingChatMic || composerActionState == .voice {
                     HStack(spacing: 6) {
+                        if !holdingChatMic && composerActionState != .sending {
                         Button {
                             startVoiceCapture(eveningUnload: false, target: .chat)
                         } label: {
@@ -7427,7 +7427,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         .opacity(holdingChatMic ? 0 : 1)
                         .allowsHitTesting(!holdingChatMic)
                         .accessibilityLabel("语音听写")
+                        }
 
+                if holdingChatMic || composerActionState == .voice {
                         let micFill: Color = holdingChatMic
                             ? (holdToTalkCancelTriggered ? palette.surfaceSoft : Color.vermilion)
                             : palette.composerActionFill
@@ -7450,7 +7452,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             .accessibilityElement(children: .ignore)
                             .accessibilityAddTraits(.isButton)
                             .accessibilityLabel(holdingChatMic ? "端侧语音速记（按住说话）" : "端侧语音速记（轻点或按住说话）")
-                    }
                 } else {
                     Button(action: handlePrimaryComposerAction) {
                         ZStack {
@@ -7491,6 +7492,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         }
                     }
                 }
+                    }
             }
         )
     }
