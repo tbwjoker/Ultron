@@ -958,24 +958,31 @@ struct ThinkingCapsuleView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var framed = false
     @State private var label = "正在准备"
+    /// Duet 的时间线：先是小点加文字，几秒后文字淡出，胶囊收窄成三点起伏。
+    @State private var waiting = false
 
     var body: some View {
         HStack(spacing: 5) {
-            PulseDot(color: .clay, size: 8)
-                .matchedGeometryEffect(id: "thinking-dot", in: dotNamespace)
+            if waiting {
+                ThinkingWaveDots(palette: palette, reduceMotion: reduceMotion)
+                    .transition(.opacity)
+            } else {
+                PulseDot(color: .clay, size: 8)
+                    .matchedGeometryEffect(id: "thinking-dot", in: dotNamespace)
 
-            Text(label)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(palette.secondaryInk)
-                .id(label)
-                .transition(reduceMotion ? .opacity : .push(from: .bottom))
-                .opacity(framed ? 1 : 0)
-                // Duet 的文字是从点那一侧横着滑出来的，不是从下面冒出来。
-                .offset(x: framed || reduceMotion ? 0 : -10)
+                Text(label)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(palette.secondaryInk)
+                    .id(label)
+                    .transition(reduceMotion ? .opacity : .push(from: .bottom))
+                    .opacity(framed ? 1 : 0)
+                    // Duet 的文字是从点那一侧横着滑出来的，不是从下面冒出来。
+                    .offset(x: framed || reduceMotion ? 0 : -10)
+            }
         }
-        .padding(.leading, 6)
-        .padding(.trailing, 13)
-        .padding(.vertical, 4)
+        .padding(.leading, waiting ? 15 : 6)
+        .padding(.trailing, waiting ? 15 : 13)
+        .padding(.vertical, 9)
         .background {
             // Duet 的胶囊是纯色 5% 灰底，没有描边；出现时略微过冲再回弹。
             Capsule()
@@ -986,13 +993,41 @@ struct ThinkingCapsuleView: View {
         .clipShape(Capsule())
         .padding(.top, 2)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(label)
+        .accessibilityLabel(waiting ? "正在仔细思考" : label)
         .task {
             try? await Task.sleep(for: .seconds(0.3))
             withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.42, bounce: 0.3)) { framed = true }
             try? await Task.sleep(for: .seconds(1.8))
             guard !Task.isCancelled else { return }
             withAnimation(.snappy(duration: 0.3)) { label = "正在仔细思考" }
+            try? await Task.sleep(for: .seconds(2.4))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .snappy(duration: 0.45)) { waiting = true }
+        }
+    }
+}
+
+/// 三个 7pt 灰点依次起伏（Duet：缩放 .777、60% 黑、错相上抬）。
+private struct ThinkingWaveDots: View {
+    let palette: UltronPalette
+    let reduceMotion: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            let now = context.date.timeIntervalSinceReferenceDate
+            HStack(spacing: 4.5) {
+                ForEach(0..<3, id: \.self) { idx in
+                    let raw = 0.5 + 0.5 * sin(2 * Double.pi / 1.2 * now - Double(idx) * 0.9)
+                    let wave = reduceMotion ? 0.5 : raw * raw
+                    Circle()
+                        .fill(palette.ink.opacity(0.6))
+                        .frame(width: 7, height: 7)
+                        .scaleEffect(0.777)
+                        .opacity(0.45 + 0.55 * wave)
+                        .offset(y: -3.5 * wave)
+                }
+            }
+            .frame(height: 17.6)
         }
     }
 }
