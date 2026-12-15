@@ -418,7 +418,7 @@ struct ChannelEditorView: View {
                 }
 
                 LazyVGrid(columns: swatchColumns, spacing: 10) {
-                    ForEach(ChannelTint.allCases) { option in
+                    ForEach(ChannelTint.duetPalette10 + (tint == .stone ? [.stone] : [])) { option in
                         let isSelected = option == tint
                         let swatchColor = option.foreground(for: scheme)
                         Button {
@@ -444,7 +444,7 @@ struct ChannelEditorView: View {
                                     .opacity(isSelected ? 1 : 0)
 
                                 Circle()
-                                    .fill(option.userBubbleBackground(for: .light))
+                                    .fill(option.swatch)
                                     .frame(width: 23, height: 23)
                                     .overlay(
                                         Circle()

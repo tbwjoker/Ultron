@@ -533,12 +533,12 @@ struct ChannelCustomizeSheetView: View {
         return Array(ChannelIconCatalog.duet24.prefix(23)) + [resolvedInitialIcon]
     }
 
-    /// Single-row 9-color Duet palette, preserving `.stone` if the profile currently uses it.
+    /// Duet 10-color Duet palette, preserving `.stone` if the profile currently uses it.
     private var displayedTints: [ChannelTint] {
-        if ChannelTint.duetPalette9.contains(initialTint) {
-            return ChannelTint.duetPalette9
+        if ChannelTint.duetPalette10.contains(initialTint) {
+            return ChannelTint.duetPalette10
         }
-        return ChannelTint.duetPalette9 + [initialTint]
+        return ChannelTint.duetPalette10 + [initialTint]
     }
 
     var body: some View {
@@ -717,7 +717,7 @@ struct ChannelCustomizeSheetView: View {
                             .frame(width: 31, height: 31)
 
                         Circle()
-                            .fill(option.userBubbleBackground(for: .light))
+                            .fill(option.swatch)
                             .frame(width: 24, height: 24)
                     }
                     .frame(maxWidth: .infinity)

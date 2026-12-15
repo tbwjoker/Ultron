@@ -4,16 +4,17 @@ import Combine
 // MARK: - Channel Tint Palette (Claude Duet Morandi Warm Spectrum)
 
 enum ChannelTint: String, CaseIterable, Codable, Sendable, Identifiable {
-    case vermilion
-    case coral
-    case amber
-    case jade
-    case slate
-    case indigo
-    case plum
-    case stone
-    case blush
-    case lavender
+    case vermilion   // 陶土色（Duet 默认）
+    case coral       // 蜜桃色
+    case amber       // 铅笔黄
+    case jade        // 矿物绿
+    case slate       // 云灰
+    case indigo      // 天蓝
+    case plum        // 珊瑚色
+    case stone       // 旧版中性灰，只在已有数据里保留，不再出现在选色里
+    case blush       // 无花果色
+    case lavender    // 石楠紫
+    case matcha      // 抹茶绿
 
     var id: String { rawValue }
 
@@ -25,82 +26,62 @@ enum ChannelTint: String, CaseIterable, Codable, Sendable, Identifiable {
 
     var label: String {
         switch self {
-        case .vermilion: return "赤陶"
-        case .coral: return "暖杏"
-        case .amber: return "琥珀"
-        case .jade: return "鼠尾草"
-        case .slate: return "雾蓝"
-        case .indigo: return "烟靛"
-        case .plum: return "梅雾"
+        case .blush: return "无花果色"
+        case .plum: return "珊瑚色"
+        case .coral: return "蜜桃色"
+        case .vermilion: return "陶土色"
+        case .amber: return "铅笔黄"
+        case .matcha: return "抹茶绿"
+        case .jade: return "矿物绿"
+        case .slate: return "云灰"
+        case .indigo: return "天蓝"
+        case .lavender: return "石楠紫"
         case .stone: return "暖石"
-        case .blush: return "绯桃"
-        case .lavender: return "浅薰"
         }
     }
 
-    /// Refined Morandi mineral foreground for icons, accents, and swatches.
-    func foreground(for scheme: ColorScheme) -> Color {
-        let dark = scheme == .dark
+    /// Duet 建频道弹窗里 10 个色块的实测色值（claude.ai/duet，2026-12-15）。
+    private var duetRGB: (r: Double, g: Double, b: Double) {
+        func c(_ r: Double, _ g: Double, _ b: Double) -> (r: Double, g: Double, b: Double) { (r / 255, g / 255, b / 255) }
         switch self {
-        case .vermilion:
-            return dark
-                ? Color(red: 0.88, green: 0.49, blue: 0.38)
-                : Color(red: 0.76, green: 0.34, blue: 0.24)
-        case .coral:
-            return dark
-                ? Color(red: 0.90, green: 0.59, blue: 0.49)
-                : Color(red: 0.79, green: 0.46, blue: 0.36)
-        case .amber:
-            return dark
-                ? Color(red: 0.86, green: 0.67, blue: 0.38)
-                : Color(red: 0.72, green: 0.52, blue: 0.24)
-        case .jade:
-            return dark
-                ? Color(red: 0.48, green: 0.70, blue: 0.62)
-                : Color(red: 0.30, green: 0.50, blue: 0.44)
-        case .slate:
-            return dark
-                ? Color(red: 0.52, green: 0.69, blue: 0.81)
-                : Color(red: 0.32, green: 0.47, blue: 0.59)
-        case .indigo:
-            return dark
-                ? Color(red: 0.60, green: 0.64, blue: 0.86)
-                : Color(red: 0.39, green: 0.43, blue: 0.64)
-        case .plum:
-            return dark
-                ? Color(red: 0.76, green: 0.58, blue: 0.74)
-                : Color(red: 0.56, green: 0.39, blue: 0.54)
-        case .stone:
-            return dark
-                ? Color(red: 0.69, green: 0.65, blue: 0.60)
-                : Color(red: 0.47, green: 0.43, blue: 0.39)
-        case .blush:
-            return dark
-                ? Color(red: 0.88, green: 0.57, blue: 0.62)
-                : Color(red: 0.74, green: 0.42, blue: 0.47)
-        case .lavender:
-            return dark
-                ? Color(red: 0.70, green: 0.65, blue: 0.88)
-                : Color(red: 0.50, green: 0.45, blue: 0.68)
+        case .blush: return c(238, 127, 172)
+        case .plum: return c(235, 204, 204)
+        case .coral: return c(235, 201, 183)
+        case .vermilion: return c(241, 138, 89)
+        case .amber: return c(228, 156, 6)
+        case .matcha: return c(83, 197, 86)
+        case .jade: return c(43, 198, 165)
+        case .slate: return c(197, 211, 224)
+        case .indigo: return c(106, 171, 241)
+        case .lavender: return c(168, 154, 240)
+        case .stone: return c(184, 176, 164)
         }
+    }
+
+    /// 选色面板里色块本身的颜色，与 Duet 完全一致。
+    var swatch: Color { Color(red: duetRGB.r, green: duetRGB.g, blue: duetRGB.b) }
+
+    /// 浅色色块太淡，用作图标或描边时要压深一些才看得清。
+    private var isPastel: Bool {
+        switch self {
+        case .plum, .coral, .slate, .stone: return true
+        default: return false
+        }
+    }
+
+    private static func mix(_ a: (r: Double, g: Double, b: Double), _ b: (r: Double, g: Double, b: Double), _ t: Double) -> Color {
+        Color(red: a.r * (1 - t) + b.r * t, green: a.g * (1 - t) + b.g * t, blue: a.b * (1 - t) + b.b * t)
+    }
+
+    /// 图标、强调色与色块：饱和色直接用 Duet 色值；浅色块混入深色保证可读。
+    func foreground(for scheme: ColorScheme) -> Color {
+        let base = duetRGB
+        if scheme == .dark { return Self.mix(base, (1, 1, 1), 0.10) }
+        return isPastel ? Self.mix(base, (0.25, 0.20, 0.18), 0.45) : Self.mix(base, (0, 0, 0), 0.06)
     }
 
     func wash(for scheme: ColorScheme) -> Color {
-        let dark = scheme == .dark
-        let opacity: Double
-        switch self {
-        case .vermilion: opacity = dark ? 0.20 : 0.11
-        case .coral: opacity = dark ? 0.21 : 0.12
-        case .amber: opacity = dark ? 0.20 : 0.12
-        case .jade: opacity = dark ? 0.22 : 0.12
-        case .slate: opacity = dark ? 0.22 : 0.12
-        case .indigo: opacity = dark ? 0.23 : 0.12
-        case .plum: opacity = dark ? 0.22 : 0.12
-        case .stone: opacity = dark ? 0.22 : 0.11
-        case .blush: opacity = dark ? 0.22 : 0.12
-        case .lavender: opacity = dark ? 0.23 : 0.12
-        }
-        return foreground(for: scheme).opacity(opacity)
+        foreground(for: scheme).opacity(scheme == .dark ? 0.22 : 0.12)
     }
 
     func stroke(for scheme: ColorScheme, emphasized: Bool = false) -> Color {
@@ -111,58 +92,21 @@ enum ChannelTint: String, CaseIterable, Codable, Sendable, Identifiable {
         return foreground(for: scheme).opacity(opacity)
     }
 
-    /// Restrained Duet-style channel-tinted fill for user chat bubbles.
-    /// Tuned for WCAG AAA contrast against `UltronPalette.ink` in both light and dark modes.
+    /// 自己发的消息气泡底色：陶土保持已调好的桃色，其余由色块混白（浅色）或混深底（深色）得到。
     func userBubbleBackground(for scheme: ColorScheme) -> Color {
-        let dark = scheme == .dark
-        switch self {
-        case .vermilion:
-            return dark
+        if self == .vermilion {
+            return scheme == .dark
                 ? Color(red: 0.258, green: 0.180, blue: 0.152)
                 : Color(red: 0.996, green: 0.808, blue: 0.729)
-        case .coral:
-            return dark
-                ? Color(red: 0.262, green: 0.194, blue: 0.164)
-                : Color(red: 0.945, green: 0.882, blue: 0.839)
-        case .amber:
-            return dark
-                ? Color(red: 0.248, green: 0.208, blue: 0.146)
-                : Color(red: 0.914, green: 0.773, blue: 0.482)
-        case .jade:
-            return dark
-                ? Color(red: 0.156, green: 0.228, blue: 0.204)
-                : Color(red: 0.600, green: 0.855, blue: 0.753)
-        case .slate:
-            return dark
-                ? Color(red: 0.158, green: 0.208, blue: 0.252)
-                : Color(red: 0.867, green: 0.902, blue: 0.914)
-        case .indigo:
-            return dark
-                ? Color(red: 0.178, green: 0.188, blue: 0.260)
-                : Color(red: 0.714, green: 0.827, blue: 0.969)
-        case .plum:
-            return dark
-                ? Color(red: 0.232, green: 0.182, blue: 0.226)
-                : Color(red: 0.945, green: 0.882, blue: 0.882)
-        case .stone:
-            return dark
-                ? Color(red: 0.214, green: 0.204, blue: 0.192)
-                : Color(red: 0.916, green: 0.906, blue: 0.888)
-        case .blush:
-            return dark
-                ? Color(red: 0.264, green: 0.182, blue: 0.198)
-                : Color(red: 0.953, green: 0.749, blue: 0.824)
-        case .lavender:
-            return dark
-                ? Color(red: 0.204, green: 0.190, blue: 0.266)
-                : Color(red: 0.796, green: 0.776, blue: 0.949)
         }
+        let base = duetRGB
+        if scheme == .dark { return Self.mix((0.12, 0.115, 0.11), base, 0.20) }
+        return Self.mix(base, (1, 1, 1), isPastel ? 0.30 : 0.55)
     }
 
-    /// Claude Duet 9-swatch customization spectrum (ordered per Duet customize sheet;
-    /// `.stone` remains supported for default/legacy profiles).
-    static let duetPalette9: [ChannelTint] = [
-        .vermilion, .blush, .amber, .coral, .jade, .slate, .indigo, .lavender, .plum
+    /// 选色面板里按 Duet 顺序排列的 10 个色块（`.stone` 只在当前频道正在用时补在最后）。
+    static let duetPalette10: [ChannelTint] = [
+        .blush, .plum, .coral, .vermilion, .amber, .matcha, .jade, .slate, .indigo, .lavender
     ]
 
     /// Whisper-thin tinted hairline border paired with `userBubbleBackground(for:)`.

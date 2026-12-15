@@ -3717,10 +3717,10 @@ print("PASS reply bubbles")
     }
 
     @MainActor static func channelArchiveProbes() throws {
-        // ChannelTint.duetPalette9, ChannelIconCatalog.duet24, soft-archive, instructions & sync dedupe
+        // ChannelTint.duetPalette10, ChannelIconCatalog.duet24, soft-archive, instructions & sync dedupe
         do {
-            precondition(ChannelTint.duetPalette9 == [.vermilion, .blush, .amber, .coral, .jade, .slate, .indigo, .lavender, .plum])
-            precondition(ChannelTint.allCases.count == 10 && ChannelTint.allCases.contains(.stone))
+            precondition(ChannelTint.duetPalette10 == [.blush, .plum, .coral, .vermilion, .amber, .matcha, .jade, .slate, .indigo, .lavender])
+            precondition(ChannelTint.allCases.count == 11 && ChannelTint.allCases.contains(.stone) && !ChannelTint.duetPalette10.contains(.stone))
             precondition(ChannelIconCatalog.duet24.count == 24 && ChannelIconCatalog.all.count == 30)
             precondition(ChannelIconCatalog.duet24 == Array(ChannelIconCatalog.all.prefix(24)))
 
