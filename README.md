@@ -1,50 +1,85 @@
 # Ultron
 
-一个 100% 纯 SwiftUI 编写的个人 AI 私人助理客户端，经由原生 **HTTPS + mTLS** 直连自己托管的 Hermes，并通过私网 VPS 实现跨设备状态与协作文档同步及每日加密备份。支持 iPhone 和 Apple Silicon Mac，以 Claude Duet 1:1 极简温润纸感、原生 Liquid Glass、无框排版与零焦虑伴侣交互为核心。当前版本 **2.2.1 (build 21)**。
+用 SwiftUI 写的个人 AI 助理客户端，连接**自己托管的 [Hermes Agent](https://hermes-agent.nousresearch.com/)**。支持 iPhone、iPad 和 Apple Silicon Mac。
 
-<img src="Preview.png" width="290" alt="Ultron 对话示例"> <img src="History.png" width="290" alt="最近对话">
+> **状态：已结案（2026-12-15），不再维护。** 代码按现状公开，供参考或自行修改，不保证能直接用，也不接受功能请求。
 
-*(上方仓库附带图为早期模拟器演示示意，实际界面以当前 2.2.0 源码为准。)*
+<img src="Preview.png" width="260" alt="对话（示例数据）"> <img src="History.png" width="260" alt="最近对话（示例数据）">
 
-## 2.2.0 核心特性
+*截图是早期模拟器里的示例数据，界面与当前源码有出入。*
 
-- **1:1 Claude Duet 极简纸感视觉与无框排版**：
-  - **底栏与输入框 1:1 还原**：底部 `58pt` 全圆三 Tab 液态玻璃胶囊（`💬 bubble` / `☑ checklist` / `📝 square.and.pencil`）+ 右侧独立 `58×58pt` 笔记本电脑圆钮 **`💻 laptopcomputer`**（点开 100% 真实的 **`VPS 工作台`**，实时显示私网直连延迟、VPS 云端同步与 Google Drive 每日加密备份及快捷动作）；聊天悬浮输入栏采用裸 `+`、`消息` 占位词与右侧 `🎙️ + ●声波` 组合，任务页采用极简 `添加任务... + ●🎙️`。
-  - **顶栏与无框任务/笔记页**：聊天页居中紧凑频道方章胶囊，任务页与 Tab 3 改为纯粗体无胶囊居中标题，三页右侧统一 `[⊞ | U]` 液态双钮胶囊；任务页彻底去卡片框、去彩色标签、去顶部大框，直接在暖白纸面平铺 `重要任务`（琥珀进度环 + 单行副文 + 右侧相对时间）与 `已解决 · N >`；Tab 3 极简无框轻切 **`文档 | 记忆与规则`** + 单行同步状态。
-  - **对话流去噪与句子级内联链接**：暖石无框 AI 气泡 + 粉杏用户气泡 + 纯白 `↳` 跟进胶囊 + 纤细暖淡 `新回复` 波浪分隔线；任务与协作文档以 Duet 招牌的**句子级下划线纯文本链接**（`✓ 整理搬家时间清单` / `○ 任务名 •` / `📄 文档标题`）自然嵌在气泡里，零冗余大卡片与彩色徽章。
-- **Claude Duet 级沉浸式协作文档（Living Documents）与打勾确认**：
-  - **无闪烁流式提取 + 全屏暖白协作文档 Sheet（原生 `.zoom` 缩放转场）**：干净大标题 + 单行灰字元信息 + 顶栏液态玻璃 `[💬 | 📤 | •••]`，支持可折叠 `##` 章节、直接点击打勾的双向 Markdown 复选框、编辑态撤销/重做与 64 KB 保护，以及底部纯净 **`+ 向 Ultron 提出修改请求`** 原地改稿闭环（不清空聊天草稿、保留 6 版历史快照与一键撤销）。
-  - **打勾任务确认 & 频道中枢 2-up 文档墙**：任务圆圈点击/右滑均带暖翠绿打勾确认与 **`✓ 已完成 | 撤销`** 内联提示条，关联文档通过纤细 `╰` 分支线轻盈挂接。
-- **跨设备私网 VPS 云端同步（频道 / 文档 / 任务 / 记忆 / 规则）与每日加密备份**：
-  - `CloudSyncEngine` 通过 `GET / PUT /api/ultron-sync/state`（Cloudflare Edge mTLS + Authentik 鉴权）三方合并同步，按端点 + 账户 JWT 哈希双因子隔离，自动镜像 `.md` 文档副本与 Hermes `USER.md`，由 VPS 每日加密备份至 Google Drive。
-- **零卡死旗舰流畅度（iOS 26 深度性能与手势架构）**：
-  - 固定全部输入框结构身份、非交互式输入框玻璃、120Hz 隔离手势叶子视图（拖动期间 `Home.body` 零重算）、`< 0.2 ms` 缓存追问与 Markdown 渲染、全异步 Keychain / 缓存 / 文档 I/O。
-- **纯原生 Swift · HTTPS + mTLS 极速直连（零内置 Tailscale / Go 依赖）**：
-  - 原生 `URLSession`（`.ephemeral`）+ `URLSessionWebSocketTask`，支持系统文件选择器与 Base64 剪贴板导入 `.p12 / .pfx / .ultroncert` 客户端证书，单飞令牌刷新 + 401 静默续期 + 6 维端侧桥接（提醒事项可在确认卡上点按后勾掉/新建，其余只读；日历、提醒、健康 7 日趋势、通讯录生日、粗略城市、安静时段与原生 `AppIntents`）。
+## 它做什么
 
-## 使用方式
+一个想做成 Claude Duet / ChatGPT Dots 那样“会主动找你”的私人助理，但数据和模型都在自己的服务器上：
 
-1. 打开 **设置 → 连接与账户**：
-   - 填写你的 HTTPS 端点（如 `https://hermes.yourdomain.com`，若含 `App/Local.json` 支持一键填入默认 `root`）；
-   - **推荐（默认开启「强制客户端证书 mTLS」）**：从「文件」App 导入 `.p12 / .pfx` 客户端证书并输入一次导出密码；若使用正规 CA 证书（Let's Encrypt 等），服务端 SHA-256 指纹留空即可；
-   - 如暂未启用 mTLS、走系统代理/系统 VPN + Authentik 登录，可关闭「强制客户端证书」开关；
-   - 点「检测连接」验证延迟，再通过 Authentik（OIDC Authorization Code + PKCE S256）登录（凭据加密存于 `app.zhaoxi.personal.hermes` / `owner`）。
+- **对话**：经 HTTPS（可选 mTLS 客户端证书）直连 Hermes 网关，Authentik OIDC（PKCE）登录；频道、历史会话、记忆、协作文档。
+- **审批与追问**：网关发出的 `approval.request`、`clarify.request` 在对话里显示为卡片，点一下回复。
+- **定时任务**：通过网关的 `cron.manage` 新建、暂停、删除；结果进收件箱，任务页显示已计划任务和最近的结果。定时任务产生的会话不当作频道列出。
+- **推送**：没有 APNs。个人重签拿不到推送权限，所以服务端用 [Bark](https://github.com/Finb/Bark) 发通知，点通知用 `ultron://inbox` 打开 App 并进入最新结果。服务端脚本不在本仓库。
+- **手机数据（按需、本地整理）**：日历、提醒事项、健康近 7 日趋势、通讯录生日、粗略位置，由你决定是否随消息发给自己的 Hermes；提醒事项可在确认卡上点按后勾掉或新建。
+- **语音速记**：本地语音识别转文字，不上传录音。
+- **跨设备同步（可选）**：`CloudSyncEngine` 通过 `/api/ultron-sync/state` 同步频道、文档、任务、记忆。**这个服务端接口不在本仓库**，没有它就是纯本地存储。
 
-## 本地构建与验证
+## 需要什么
 
-开发环境采用 Apple Silicon、Xcode 27.2，最低系统目标为 iOS 17 和 macOS 15（iOS 26+ / macOS 26+ 启用原生 Liquid Glass API）。纯 Swift 工程无需 Go 或外部构建依赖：
+- 一个能从公网（或你的 VPN）访问的 Hermes 网关，作者用的是 **v1.0.3**，其他版本没试过。本仓库**没有服务端代码**。
+- iOS 17 / macOS 15 以上；iOS 26 / macOS 26 以上用原生 Liquid Glass。
+- Xcode（作者用 27.2）。纯 Swift，没有第三方依赖，不需要 Go 或其他构建工具。
+
+## 构建
 
 ```sh
 open PersonalAssistant.xcodeproj
-# 运行纯 Swift 回归测试（macOS & iOS 模拟器）
-./Scripts/check-sessions.sh
-SIM_DEVICE=UDID ./Scripts/check-sessions.sh
 ```
 
-可选 `App/Local.json`（被 Git 忽略，严禁提交或放入密钥）只需 `{"root": "https://assistant.example.org"}`（自动向后兼容旧版多余字段）。
+1. 在 Signing 里换成**你自己的 Team 和 Bundle ID**。工程里的 `app.zhaoxi.personal` 是作者的，别人签不了。
+2. 钥匙串服务名是 `app.zhaoxi.personal.hermes` 和 `app.zhaoxi.personal.mtls`，换 Bundle ID 后保留或一起改都可以，但同一台设备上要前后一致。
+3. 可选：新建 `App/Local.json`（已被 `.gitignore` 忽略，不要提交）：
+   ```json
+   {"root": "https://assistant.example.org"}
+   ```
+   用来预填 Hermes 地址。不建也行，在设置里手填。
+4. 运行测试：
+   ```sh
+   ./Scripts/check-sessions.sh                       # macOS 与 iOS 模拟器
+   SIM_DEVICE=<模拟器 UDID> ./Scripts/check-sessions.sh
+   ```
 
-## 当前限制
+工程刻意保持**单 Target、无 `.entitlements`、无 Extension**，这样可以用 AltStore、LiveContainer、SideStore 之类的工具个人重签安装。代价是没有 APNs、小组件、实时活动。`Scripts/check-push.py <ipa>` 可以检查重签包里有没有带 `aps-environment`。
 
-- 服务端原生 APNs 推送、远程审批回调与云端后台持续任务尚未接入，保持单 Target 无 `.entitlements` 以兼容个人重签。
-- 消息单帧上限为 4 MiB；不展示模型内部推理原文。
-- 可使用 `python3 Scripts/check-push.py /path/to/signed.ipa` 离线检查重签包是否包含 `aps-environment`。
+`App/SafeAreaRepair.swift` 是针对个别重签方式下窗口安全区错误的补丁，用正常签名安装时不会触发。
+
+## 连接
+
+设置 → 连接与账户：
+
+1. 填 HTTPS 端点。
+2. 用 mTLS 的话，从「文件」导入 `.p12` / `.pfx` 并输入一次导出密码；证书由正规 CA 签发时，服务端指纹留空。
+3. 点「检测连接」，再走 Authentik 登录。凭据存在钥匙串。
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `App/` | 全部源码，约 7 万行，单 Target |
+| `Tests/SessionProbe.swift` | 纯 Swift 回归探针，由 `Scripts/check-sessions.sh` 编译运行 |
+| `Scripts/collect-chats.py` | 作者个人用：把本机 AI 对话脱敏后同步到服务器，供 Hermes 检索，与 App 本身无关 |
+| `docs/roadmap.md` | 当时的规划和对 Duet 的实机观察 |
+| `AGENTS.md` | 开发约定（提交粒度、不得提交的内容） |
+
+## 已知限制
+
+- **真机验证不完整**：审批卡、提醒事项写入等在模拟器里跑通，没有全部在真机对真实后端验证过。
+- 消息单帧上限 4 MiB；不展示模型内部推理原文。
+- 云端桌面接管、浏览器查看器、手机数据由服务端主动请求这几项没做。
+- 界面大量参照 Claude Duet 的观感，是靠截图和实机观察还原，细节不会完全一致。
+
+## 为什么结案
+
+Hermes 已有官方桌面版，手机版也在测试；Hermes 本身还能直接接 Telegram 等消息平台，推送比个人重签的 App 可靠得多。界面这一层做不过官方，值得留的是后端和数据，不是这个客户端，所以停在这里。
+
+## 声明与许可
+
+- 个人项目，**与 Anthropic、OpenAI、Nous Research、Apple 均无关联**。Claude、Duet、ChatGPT、Dots、Hermes 等名称属于各自权利人，此处仅用于说明参照对象和兼容对象。
+- 源码以 [MIT 许可证](LICENSE) 发布。
+- 对话内容、日历、健康等数据只会发往你自己配置的 Hermes 端点，再由你的 Hermes 决定发给哪家模型服务商。
