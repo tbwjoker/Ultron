@@ -857,6 +857,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var queuedPrompts: [String] = []
     @State private var queueDrainTask: Task<Void, Never>?
     @State private var timestampReveal = TimestampRevealModel()
+    /// 已读旁的小点飞到思考胶囊后，记下是哪条消息。
+    @State private var thinkingHandedOffLineID: UUID?
+    @Namespace private var thinkingDotNS
     @State private var rowFrameRegistry = MessageRowFrameRegistry()
     @State private var cachedFollowUpLineID: UUID?
     @State private var cachedFollowUpChips: [FollowUpChip] = []
@@ -3011,13 +3014,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 .id("inline-clarify-\(clarify.id)")
                         }
 
-                        if isSending && (lines.last?.mine == true) {
-                            thinkingIndicator
-                                .transition(
-                                    reduceMotion
-                                        ? .opacity
-                                        : .opacity.combined(with: .offset(y: 6))
-                                )
+                        if let pending = pendingThinkingLineID {
+                            if pending == thinkingHandedOffLineID {
+                                thinkingIndicator
+                                    .transition(.asymmetric(insertion: .identity, removal: .opacity))
+                            }
                         } else if case .serverRunning = syncState {
                             serverRunningIndicator
                                 .transition(
@@ -3037,6 +3038,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 .frame(maxWidth: 740, alignment: .leading)
                 .padding(.horizontal, 16)
                 .modifier(SwipeRevealOffset(reveal: timestampReveal))
+                .task(id: acknowledgedThinkingLineID) {
+                    guard let id = acknowledgedThinkingLineID else { return }
+                    try? await Task.sleep(for: .seconds(1.2))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.45, bounce: 0.12)) {
+                        thinkingHandedOffLineID = id
+                    }
+                }
                 .padding(.top, 12)
                 .frame(maxWidth: .infinity)
             }
@@ -3624,7 +3633,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
 
             if let receipt {
-                deliveryReceiptLabel(receipt)
+                deliveryReceiptLabel(
+                    receipt,
+                    holdsDot: line.id == pendingThinkingLineID && line.id != thinkingHandedOffLineID
+                )
                     .padding(.trailing, 8)
                     .transition(.opacity)
             }
@@ -4563,18 +4575,18 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     @ViewBuilder
-    private func deliveryReceiptLabel(_ receipt: DeliveryReceipt) -> some View {
+    private func deliveryReceiptLabel(_ receipt: DeliveryReceipt, holdsDot: Bool) -> some View {
         Group {
             switch receipt {
-            case .sending:
-                HStack(spacing: 4) {
-                    PulseDot(color: .vermilion, size: 5, active: true)
-                    Text("发送中…")
+            case .sending, .read:
+                HStack(spacing: 2) {
+                    if holdsDot {
+                        PulseDot(color: .vermilion, size: 5)
+                            .matchedGeometryEffect(id: "thinking-dot", in: thinkingDotNS)
+                    }
+                    Text(receipt == .read ? "已读" : "发送中…")
                 }
                 .foregroundStyle(palette.tertiaryInk)
-            case .read:
-                Text("已读")
-                    .foregroundStyle(palette.tertiaryInk)
             case .deliveredThinking:
                 HStack(spacing: 4) {
                     PulseDot(color: .vermilion, size: 5, active: true)
@@ -4633,7 +4645,16 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     }
 
     private var thinkingIndicator: some View {
-        ThinkingCapsuleView(palette: palette)
+        ThinkingCapsuleView(palette: palette, dotNamespace: thinkingDotNS)
+    }
+
+    /// 发出后还没有任何回复的那条消息。
+    private var pendingThinkingLineID: UUID? {
+        isSending && lines.last?.mine == true ? lines.last?.id : nil
+    }
+
+    private var acknowledgedThinkingLineID: UUID? {
+        pendingThinkingLineID == acknowledgedUserLineID ? pendingThinkingLineID : nil
     }
 
     private var serverRunningIndicator: some View {
