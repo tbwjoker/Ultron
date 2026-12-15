@@ -957,8 +957,7 @@ struct ThinkingCapsuleView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var framed = false
-    @State private var label = "正在准备"
-    /// Duet 的时间线：先是小点加文字，几秒后文字淡出，胶囊收窄成三点起伏。
+    /// Duet 实测时间线：先是小点加「正在准备」，弹出后 2.2s 文字淡出，胶囊 0.3s 收窄成三点起伏。
     @State private var waiting = false
 
     var body: some View {
@@ -970,11 +969,10 @@ struct ThinkingCapsuleView: View {
                 PulseDot(color: .clay, size: 8)
                     .matchedGeometryEffect(id: "thinking-dot", in: dotNamespace)
 
-                Text(label)
+                Text("正在准备")
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(palette.secondaryInk)
-                    .id(label)
-                    .transition(reduceMotion ? .opacity : .push(from: .bottom))
+                    .transition(.opacity)
                     .opacity(framed ? 1 : 0)
                     // Duet 的文字是从点那一侧横着滑出来的，不是从下面冒出来。
                     .offset(x: framed || reduceMotion ? 0 : -10)
@@ -982,7 +980,7 @@ struct ThinkingCapsuleView: View {
         }
         .padding(.leading, waiting ? 15 : 6)
         .padding(.trailing, waiting ? 15 : 13)
-        .padding(.vertical, 9)
+        .padding(.vertical, 14.2) // 总高 46pt，与 Duet 实测一致
         .background {
             // Duet 的胶囊是纯色 5% 灰底，没有描边；出现时略微过冲再回弹。
             Capsule()
@@ -993,16 +991,14 @@ struct ThinkingCapsuleView: View {
         .clipShape(Capsule())
         .padding(.top, 2)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(waiting ? "正在仔细思考" : label)
+        .accessibilityLabel(waiting ? "正在仔细思考" : "正在准备")
         .task {
             try? await Task.sleep(for: .seconds(0.3))
+            guard !Task.isCancelled else { return }
             withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.42, bounce: 0.3)) { framed = true }
-            try? await Task.sleep(for: .seconds(1.8))
+            try? await Task.sleep(for: .seconds(2.2))
             guard !Task.isCancelled else { return }
-            withAnimation(.snappy(duration: 0.3)) { label = "正在仔细思考" }
-            try? await Task.sleep(for: .seconds(2.4))
-            guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .snappy(duration: 0.45)) { waiting = true }
+            withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .snappy(duration: 0.3)) { waiting = true }
         }
     }
 }

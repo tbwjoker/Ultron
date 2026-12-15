@@ -1565,8 +1565,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 identity: RowGrowModifier(progress: 1, anchor: .bottomTrailing, startWidth: nil, startHeight: 0)
             )
             : .modifier(
-                active: RowGrowModifier(progress: 0, anchor: .bottomLeading, startWidth: 61, startHeight: 36),
-                identity: RowGrowModifier(progress: 1, anchor: .bottomLeading, startWidth: 61, startHeight: 36)
+                active: RowGrowModifier(progress: 0, anchor: .bottomLeading, startWidth: 61, startHeight: 46),
+                identity: RowGrowModifier(progress: 1, anchor: .bottomLeading, startWidth: 61, startHeight: 46)
             )
         return .asymmetric(insertion: insertion, removal: .opacity)
     }
