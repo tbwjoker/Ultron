@@ -1153,9 +1153,10 @@ struct RowGrowModifier: ViewModifier, Animatable {
 
     func body(content: Content) -> some View {
         let p = max(0, progress)
-        let wp = 1 - pow(1 - min(1, p * 2.2), 3)
+        // Duet 实测（846ms 动画）：高度进度 .31/.64/.86 时宽度约 .57/.91/.99，即 1-(1-p)^2.2；内容在高度走到约 60%、宽度已基本到位时才淡入，更早会露出被遮罩裁掉一半的文字。
+        let wp = 1 - pow(1 - min(1, p), 2.2)
         content
-            .opacity(min(1, max(0, (p - 0.4) / 0.4)))
+            .opacity(min(1, max(0, (p - 0.6) / 0.37)))
             .mask(alignment: anchor) {
                 GeometryReader { g in
                     let w = (startWidth ?? g.size.width) + (g.size.width - (startWidth ?? g.size.width)) * wp
