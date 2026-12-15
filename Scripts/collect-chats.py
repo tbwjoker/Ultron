@@ -173,11 +173,11 @@ def conversations(since):
             yield name, project, cid, turns
 
 
-def render(turns, seen):
+def render(turns, seen, since=""):
     out, asked, previous = [], False, None
     for who, text, when in turns:
         # 续接、分叉的会话会整段复制历史，按时间戳加正文去重
-        if not text or (who, text) == previous or (who, when, text) in seen:
+        if not text or (when and when < since) or (who, text) == previous or (who, when, text) in seen:
             continue
         previous = (who, text)
         if when:
@@ -204,6 +204,7 @@ def selftest():
     seen = set()
     assert render([("我", "", None)], seen) == []
     assert len(render([("我", "好", "t1")], seen)) == 1 and render([("我", "好", "t1")], seen) == []
+    assert render([("我", "旧", "2026-01-01")], set(), "2026-02-01") == []
     assert "token" in redact("这个 token 过期逻辑在 auth.py")
     assert "abcdef123456" not in redact("token=abcdef123456")
     print("selftest ok")
@@ -220,6 +221,7 @@ def main():
         return selftest()
 
     since = (dt.datetime.now() - dt.timedelta(days=args.days)).timestamp()
+    cutoff = dt.datetime.fromtimestamp(since, dt.timezone.utc).isoformat()
     stats = collections.defaultdict(lambda: collections.Counter())
     if os.path.isdir(args.out):  # 整个重建，新排除的项目不会残留
         shutil.rmtree(args.out)
@@ -230,10 +232,10 @@ def main():
         project = project.replace(HOME, "~") or "（无项目）"
         if any(word.lower() in project.lower() for word in args.exclude):
             continue
-        body = render(turns, seen)
+        body = render(turns, seen, cutoff)
         if not any(block.startswith("## 我") for block in body):
             continue
-        day = (next((t for _, _, t in turns if t), "") or "")[:10]
+        day = next((t for _, _, t in turns if t and t >= cutoff), "")[:10]
         slug = re.sub(r"[^\w-]+", "-", os.path.basename(project)) or "none"
         text = f"---\n工具: {tool}\n项目: {project}\n开始: {day}\n---\n\n" + "\n".join(body)
         with open(f"{args.out}/{day}-{tool}-{slug}-{cid[:8]}.md", "w") as f:
