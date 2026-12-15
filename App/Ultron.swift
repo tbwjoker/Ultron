@@ -694,6 +694,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 }
 
 @main struct UltronApp: App {
+    #if os(iOS)
+    @UIApplicationDelegateAdaptor(PushAppDelegate.self) private var pushDelegate
+    #endif
     @AppStorage(UltronSettingsKeys.appearance) private var appearanceMode = "system"
 
     init() {

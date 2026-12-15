@@ -41,12 +41,21 @@ struct SettingsView: View {
         case scratchpad
     }
 
+    private static var pushItems: [RootItem] {
+        #if os(iOS)
+        [.remotePush]
+        #else
+        []
+        #endif
+    }
+
     private enum RootItem: String, Hashable, CaseIterable {
         case accountAndNetwork
         case rules
         case communicationTone
         case capabilities
         case quietHours
+        case remotePush
         case speakReplies
         case quickLaunch
         case appearance
@@ -71,6 +80,8 @@ struct SettingsView: View {
                 return ["端侧数据", "能力", "日历", "提醒", "任务", "待办", "健康", "通讯录", "生日", "通知", "语音", "capabilities"]
             case .quietHours:
                 return ["安静时段", "作息", "就寝", "起床", "睡眠", "晚间", "提醒", "quiet", "sleep"]
+            case .remotePush:
+                return ["远程推送", "推送", "通知", "令牌", "token", "apns", "push"]
             case .speakReplies:
                 return ["朗读回复", "朗读", "语音", "播报", "voice", "speak"]
             case .quickLaunch:
@@ -378,7 +389,7 @@ struct SettingsView: View {
                             accountAndNetworkCard
                         }
 
-                        let assistantItems = visibleItems(in: [.rules, .communicationTone, .capabilities, .quietHours])
+                        let assistantItems = visibleItems(in: [.rules, .communicationTone, .capabilities, .quietHours] + Self.pushItems)
                         if !assistantItems.isEmpty {
                             settingsGroup(title: "个人助理") {
                                 renderRows(assistantItems)
@@ -739,6 +750,11 @@ struct SettingsView: View {
                 )
             }
             .buttonStyle(SettingsRowButtonStyle(palette: palette))
+
+        case .remotePush:
+            #if os(iOS)
+            RemotePushRow(palette: palette)
+            #endif
 
         case .speakReplies:
             SettingsToggleRow(
