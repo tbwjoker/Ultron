@@ -3496,7 +3496,9 @@ struct TodayHubView: View {
     private var filteredRoutineInbox: [RoutineInboxItem] {
         let runningItems = observedRoutines.inbox.filter(\.running)
         let unreadOnlyItems = observedRoutines.inbox.filter { $0.unread && !$0.running }
-        let activeItems = runningItems + unreadOnlyItems
+        // 定时任务的会话不再列在侧栏，读过的结果仍要能从这里找回：保留最近 5 条。
+        let readItems = observedRoutines.inbox.filter { !$0.unread && !$0.running }.prefix(5)
+        let activeItems = runningItems + unreadOnlyItems + readItems
         guard !trimmedSearchQuery.isEmpty else { return activeItems }
         return activeItems.filter {
             $0.jobName.localizedCaseInsensitiveContains(trimmedSearchQuery)
@@ -3518,7 +3520,7 @@ struct TodayHubView: View {
         unreadInbox: [RoutineInboxItem],
         jobs: [RoutineJob]
     ) -> some View {
-        let totalCount = jobs.count + unreadInbox.count
+        let totalCount = jobs.count + unreadInbox.filter { $0.unread || $0.running }.count
         let hasUnreadInbox = unreadInbox.contains(where: \.unread)
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -3667,7 +3669,7 @@ struct TodayHubView: View {
                 } else {
                     ZStack {
                         Circle()
-                            .fill(Color.vermilion)
+                            .fill(item.unread ? Color.vermilion : palette.tertiaryInk.opacity(0.35))
                             .frame(width: 8, height: 8)
                     }
                     .frame(width: 22, height: 22)
