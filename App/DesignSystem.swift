@@ -271,9 +271,9 @@ enum UltronDockMetrics {
     /// Refined terracotta semantic notification dot diameter
     static let badgeDotSize: CGFloat = 6
     /// Floating Chat & Tasks composer capsule minimum height (34pt action + 7pt top/bottom padding)
-    static let composerMinHeight: CGFloat = 48
+    static let composerMinHeight: CGFloat = 52
     /// Full-round corner radius for the 48pt single-line composer capsule
-    static let composerCornerRadius: CGFloat = 24
+    static let composerCornerRadius: CGFloat = 26
     /// Softened continuous corner radius when the composer expands into two-row stacked layout
     static let composerExpandedCornerRadius: CGFloat = 20
     /// Solid circular mic/waveform/send action button diameter inside the floating composer

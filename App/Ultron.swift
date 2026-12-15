@@ -628,7 +628,7 @@ private enum MainTab: String, CaseIterable, Identifiable, Hashable {
 
     var icon: String {
         switch self {
-        case .chat: return "bubble"
+        case .chat: return "message"
         case .today: return "checklist"
         case .memory: return "square.and.pencil"
         }
@@ -636,7 +636,7 @@ private enum MainTab: String, CaseIterable, Identifiable, Hashable {
 
     var activeIcon: String {
         switch self {
-        case .chat: return "bubble.fill"
+        case .chat: return "message.fill"
         case .today: return "checklist"
         case .memory: return "square.and.pencil"
         }
@@ -2498,8 +2498,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @ViewBuilder
     private var centerEmblemVisual: some View {
         AssistantMark(mode: centerMarkMode)
-            .frame(width: 22, height: 22)
-            .frame(width: 44, height: 44)
+            .frame(width: 32, height: 32)
+            .frame(width: 60, height: 60)
             .ultronGlass(.regular, in: Circle(), interactive: true, palette: palette)
             .contentShape(Circle())
     }
@@ -2966,7 +2966,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
         return ScrollViewReader { scroll in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     if lines.isEmpty {
                         emptyOrStateCanvas
                             .transition(homeExitTransition)
@@ -3000,6 +3000,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             }
+                            // 同一方连续消息贴近（约 6pt），换人时留 16pt
+                            .padding(.top, previousLineByID[line.id]?.mine == line.mine ? -10 : 0)
                             .id(line.id)
                             .transition(messageRowTransition(mine: line.mine))
                         }
@@ -3039,7 +3041,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         .onDisappear { handleLegacyBottomDisappear() }
                 }
                 .frame(maxWidth: 740, alignment: .leading)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .frame(maxWidth: .infinity)
             }
@@ -3534,15 +3536,15 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             HStack {
                 Spacer(minLength: 48)
                 Text(verbatim: displayBody)
-                    .font(.body)
-                    .lineSpacing(5)
+                    .font(.callout)
+                    .lineSpacing(1.5)
                     .foregroundStyle(palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
                     #if os(macOS)
                     .textSelection(.enabled)
                     #endif
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10.5)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
                     .modifier(SendFlightStretch(active: line.id == sendFlightLineID && !reduceMotion) {
                         sendFlightLineID = nil
                     })
@@ -3900,8 +3902,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
                 }
                 .foregroundStyle(palette.ink)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
                 .background(
                     palette.aiBubbleSurface,
                     in: RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -4080,12 +4082,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             let memo = UltronMessageMemo.userPayload(for: line.text, splitQuote: Self.splitQuotedReply)
             let bubbleBorder = palette.isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.02)
             Text(verbatim: memo.displayBody)
-                .font(.body)
-                .lineSpacing(5)
+                .font(.callout)
+                .lineSpacing(1.5)
                 .foregroundStyle(palette.ink)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10.5)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
                 .background(
                     activeUserBubbleBackground,
                     in: RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -4118,14 +4120,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         .foregroundStyle(palette.secondaryInk)
                 } else {
                     Text(verbatim: assistantMemo.displayText)
-                        .font(.body)
-                        .lineSpacing(5)
+                        .font(.callout)
+                        .lineSpacing(1.5)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .foregroundStyle(palette.ink)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
             .background(
                 palette.aiBubbleSurface,
                 in: RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -5994,6 +5996,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             openWorkspaceSheet(zoomSourceID: "dock-workspace")
         } label: {
             Image(systemName: "laptopcomputer")
+                .symbolRenderingMode(.monochrome)
                 .font(.system(size: UltronDockMetrics.trailingIconSize, weight: .regular))
                 .foregroundStyle(palette.ink)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -16537,8 +16540,8 @@ private struct AssistantBubbleContent: View, Equatable {
         VStack(alignment: .leading, spacing: 10) {
             if plain {
                 Text(verbatim: text)
-                    .font(.body)
-                    .lineSpacing(5)
+                    .font(.callout)
+                    .lineSpacing(1.5)
                     .fixedSize(horizontal: false, vertical: true)
                     .transition(.opacity)
             } else {
@@ -16587,9 +16590,9 @@ private struct AssistantBubbleContent: View, Equatable {
                             .fill(Color.vermilion.opacity(0.50))
                             .frame(width: 2.5)
                         inline(content)
-                            .font(.body)
+                            .font(.callout)
                             .foregroundStyle(palette.secondaryInk)
-                            .lineSpacing(4.5)
+                            .lineSpacing(1.5)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.vertical, 3)
@@ -16601,8 +16604,8 @@ private struct AssistantBubbleContent: View, Equatable {
                             .frame(width: 4.8, height: 4.8)
                             .offset(y: -2)
                         inline(content)
-                            .font(.body)
-                            .lineSpacing(5)
+                            .font(.callout)
+                            .lineSpacing(1.5)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.leading, 2)
@@ -16613,8 +16616,8 @@ private struct AssistantBubbleContent: View, Equatable {
                             .foregroundStyle(palette.secondaryInk)
                             .frame(minWidth: 18, alignment: .trailing)
                         inline(content)
-                            .font(.body)
-                            .lineSpacing(5)
+                            .font(.callout)
+                            .lineSpacing(1.5)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 case .rule:
@@ -16624,8 +16627,8 @@ private struct AssistantBubbleContent: View, Equatable {
                         .padding(.vertical, 3)
                 case .text(let content):
                     inline(content)
-                        .font(.body)
-                        .lineSpacing(5)
+                        .font(.callout)
+                        .lineSpacing(1.5)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
