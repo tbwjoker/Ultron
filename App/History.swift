@@ -900,7 +900,9 @@ struct Transcript {
                 return kind.contains("image") ? "[图片]" : nil
             }.joined(separator:"\n")
             guard let txt,!txt.isEmpty else {return nil}
-            return Line(mine:role=="user",text:role=="user" ? Conversation.withoutCronPreamble(txt) : txt,
+            // 定时任务的提示词是系统发起的指令，不是用户说的话，不当作“我的消息”显示。
+            if role=="user",txt.hasPrefix("[IMPORTANT: You are running as a scheduled cron job.") {return nil}
+            return Line(mine:role=="user",text:txt,
                         at:(row["timestamp"] as? Double).map(Date.init(timeIntervalSince1970:)))
         }
     }
