@@ -693,11 +693,25 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     var id: String { rawValue }
 }
 
+enum UltronDeepLink: Equatable, Sendable {
+    case inbox
+
+    init?(url: URL) {
+        guard url.scheme?.lowercased() == "ultron",
+              url.host?.lowercased() == "inbox",
+              url.path.isEmpty || url.path == "/" else {
+            return nil
+        }
+        self = .inbox
+    }
+}
+
 @main struct UltronApp: App {
     #if os(iOS)
     @UIApplicationDelegateAdaptor(PushAppDelegate.self) private var pushDelegate
     #endif
     @AppStorage(UltronSettingsKeys.appearance) private var appearanceMode = "system"
+    @State private var pendingDeepLink: UltronDeepLink?
 
     init() {
         #if os(iOS)
@@ -721,9 +735,14 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     var body: some Scene {
         WindowGroup {
-            Home()
+            Home(pendingDeepLink: $pendingDeepLink)
                 .preferredColorScheme(preferredColorSchemeOverride)
                 .frame(minWidth: 320, minHeight: 460)
+                .onOpenURL { url in
+                    if let link = UltronDeepLink(url: url) {
+                        pendingDeepLink = link
+                    }
+                }
         }
         #if os(macOS)
         .defaultSize(width: 560, height: 820)
@@ -931,6 +950,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var homeRevealed = false
     @State private var sendPopScale: CGFloat = 1.0
     @State private var hasAppeared = false
+    @Binding private var pendingDeepLink: UltronDeepLink?
+    @State private var pendingDeepLinkNeedsRoutineRefresh = false
 
     // Subordinate local-only prototype memory (explicitly separated from Hermes)
     @State private var tasks: [Item] = []
@@ -941,7 +962,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private var voiceEngine: VoiceCaptureEngine { voiceEngineBox.engine }
 
-    init() {
+    init(pendingDeepLink: Binding<UltronDeepLink?> = .constant(nil)) {
+        _pendingDeepLink = pendingDeepLink
         #if DEBUG
         let scene = PreviewScene.current
         let inMemory = scene != nil
@@ -1616,6 +1638,21 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .onChange(of: phase) { _, state in
                 handleScenePhaseChange(state)
             }
+            .onChange(of: pendingDeepLink) { _, link in
+                if let link {
+                    receiveDeepLink(link)
+                }
+            }
+            .onChange(of: gatewayBusy) { _, busy in
+                if !busy {
+                    processPendingDeepLink()
+                }
+            }
+            .onChange(of: pendingServerRequests.isEmpty) { _, isEmpty in
+                if isEmpty {
+                    processPendingDeepLink()
+                }
+            }
             .onChange(of: paths.revision) { _, _ in
                 handlePathRevisionChange()
             }
@@ -2050,6 +2087,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
             if live {
                 refreshRoutines()
+            }
+            if pendingDeepLink != nil {
+                processPendingDeepLink()
             }
             Task(priority: .utility) {
                 await contextBridge.refreshAllStatuses()
@@ -8090,6 +8130,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         #if DEBUG
         if let scene = PreviewScene.current {
             applyPreviewScene(scene)
+            if let link = pendingDeepLink {
+                receiveDeepLink(link)
+            }
             return
         }
         #endif
@@ -8139,6 +8182,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         recordNightActiveAnchorIfNeeded(label: "夜间打开 Ultron")
         DispatchQueue.main.async {
             handlePendingIntentAction()
+        }
+        if let link = pendingDeepLink {
+            receiveDeepLink(link)
         }
         Task(priority: .utility) {
             await contextBridge.refreshAllStatuses()
@@ -12600,6 +12646,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         } else if pendingTrashReload && phase == .active && !gatewayBusy {
             pendingTrashReload = false
             loadTrash()
+        } else if pendingDeepLink != nil && phase == .active && !gatewayBusy {
+            processPendingDeepLink()
         } else if !isPreviewMode && live && phase == .active && selectedTab == .today && !gatewayBusy {
             refreshRoutines()
         }
@@ -12623,6 +12671,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
             guard !Task.isCancelled, !gatewayBusy, pendingServerRequests.isEmpty else { return }
             await routineStore.refresh(using: gateway)
+            if !Task.isCancelled {
+                pendingDeepLinkNeedsRoutineRefresh = false
+            }
         }
     }
 
@@ -12635,6 +12686,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         } else if pendingTrashReload && phase == .active && !gatewayBusy {
             pendingTrashReload = false
             loadTrash()
+        } else if pendingDeepLink != nil {
+            processPendingDeepLink()
         }
     }
 
@@ -12752,6 +12805,69 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             await routineStore.markInboxRead(sessionID: item.sessionID, using: gateway)
             finishRoutineOperation()
             jumpToSessionFromTasks(item.sessionID)
+        }
+    }
+
+    private func receiveDeepLink(_ link: UltronDeepLink) {
+        guard hasAppeared else { return }
+        switch link {
+        case .inbox:
+            // Cold launch and background wake both need a fresh inbox fetch so the new Bark item is visible.
+            pendingDeepLinkNeedsRoutineRefresh = !isPreviewMode && live
+            processPendingDeepLink()
+        }
+    }
+
+    private func processPendingDeepLink() {
+        guard hasAppeared, let link = pendingDeepLink else { return }
+        guard isPreviewMode || phase == .active else { return }
+
+        switch link {
+        case .inbox:
+            if !isPreviewMode && live {
+                if pendingDeepLinkNeedsRoutineRefresh {
+                    if routineTask != nil || routineStore.isLoading {
+                        return
+                    }
+                    guard !gatewayBusy, pendingServerRequests.isEmpty, cleanupHistoryTask == nil else {
+                        return
+                    }
+                    refreshRoutines()
+                    return
+                }
+                guard !gatewayBusy, pendingServerRequests.isEmpty, cleanupHistoryTask == nil else {
+                    return
+                }
+            }
+
+            pendingDeepLink = nil
+            pendingDeepLinkNeedsRoutineRefresh = false
+            executeInboxDeepLink()
+        }
+    }
+
+    private func executeInboxDeepLink() {
+        closeDrawer()
+        isShowingChannelHome = false
+        settings = false
+        capabilitiesSheet = nil
+        contextPreviewTarget = nil
+        channelEditorTarget = nil
+        channelInstructionsTarget = nil
+        channelCustomizeTarget = nil
+        presentedDocument = nil
+        presentedWorkspace = nil
+        presentedTaskThread = nil
+        presentedTaskThreadDocument = nil
+        pendingSheetHandoff = nil
+        selectableTextItem = nil
+        inAppBrowserItem = nil
+        longPressTarget = nil
+
+        if let latestUnread = routineStore.unreadInboxItems.first {
+            openRoutineInboxItemFromTasks(latestUnread)
+        } else if selectedTab != .chat {
+            selectTab(.chat)
         }
     }
 
@@ -14850,6 +14966,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             routineTask?.cancel()
             routineTask = nil
             routineStore.reset()
+            pendingDeepLink = nil
+            pendingDeepLinkNeedsRoutineRefresh = false
             needsSync = false
             pendingSync = false
             silentRetryPending = false
