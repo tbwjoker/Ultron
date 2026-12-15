@@ -3467,7 +3467,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
         if isLastLine {
             if isSending && pendingUserLineID == line.id {
-                return .sending
+                return acknowledgedUserLineID == line.id ? .read : .sending
             }
             if case .failed = syncState {
                 return .needsVerification
@@ -12060,6 +12060,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             Haptics.selection()
                         }
                         scheduleThrottledStreamText(text)
+                    },
+                    onAccepted: {
+                        guard turnGen == activeTurnGeneration else { return }
+                        UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
+                            acknowledgedUserLineID = userLine.id
+                        }
                     },
                     onActivity: { step in
                         guard turnGen == activeTurnGeneration else { return }

@@ -1299,6 +1299,7 @@ import CryptoKit
     func turn(
         _ text: String,
         update: (String) -> Void,
+        onAccepted: (() -> Void)? = nil,
         onActivity: ((ActivityStep) -> Void)? = nil,
         onApproval: ((ApprovalNotice) -> Void)? = nil,
         onServerRequest: ((ServerRequest) -> Void)? = nil,
@@ -1329,6 +1330,7 @@ import CryptoKit
                     sid: sid,
                     submitRPCID: id,
                     update: update,
+                    onAccepted: onAccepted,
                     onActivity: onActivity,
                     onApproval: onApproval,
                     onServerRequest: onServerRequest,
@@ -1399,6 +1401,7 @@ import CryptoKit
         sid: String,
         submitRPCID: Int?,
         update: (String) -> Void,
+        onAccepted: (() -> Void)? = nil,
         onActivity: ((ActivityStep) -> Void)?,
         onApproval: ((ApprovalNotice) -> Void)?,
         onServerRequest: ((ServerRequest) -> Void)?,
@@ -1411,6 +1414,11 @@ import CryptoKit
             let f = try await read(ws)
             if let submitRPCID, f["id"] as? Int == submitRPCID && f["error"] != nil {
                 throw GateError.invalid
+            }
+            if let submitRPCID, f["id"] as? Int == submitRPCID, f["method"] == nil {
+                onAccepted?()
+                await Task.yield()
+                continue
             }
             if let replyID = f["id"] as? Int, promptReplyIDs.remove(replyID) != nil, f["error"] != nil {
                 recordDiagnostic("prompt.reply.refused")
