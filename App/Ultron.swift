@@ -1557,12 +1557,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func messageRowTransition(mine: Bool) -> AnyTransition {
         if reduceMotion { return .opacity }
-        return .asymmetric(
-            insertion: .move(edge: .bottom)
-                .combined(with: .opacity)
-                .combined(with: .scale(scale: 0.96, anchor: mine ? .bottomTrailing : .bottomLeading)),
-            removal: .opacity
-        )
+        // 对齐 Duet：回复从下方 10pt 淡入并回弹，从胶囊所在的左下角长出；
+        // 自己发的消息只是高度展开加淡入，不带位移回弹。
+        let insertion: AnyTransition = mine
+            ? .opacity.combined(with: .offset(y: 8)).combined(with: .scale(scale: 0.97, anchor: .bottomTrailing))
+            : .opacity.combined(with: .offset(y: 10)).combined(with: .scale(scale: 0.9, anchor: .bottomLeading))
+        return .asymmetric(insertion: insertion, removal: .opacity)
     }
 
     private var scrollButtonTransition: AnyTransition {
@@ -3020,7 +3020,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         if let pending = pendingThinkingLineID {
                             if pending == thinkingHandedOffLineID {
                                 thinkingIndicator
-                                    .transition(.asymmetric(insertion: .identity, removal: .opacity))
+                                    .transition(.asymmetric(insertion: .identity, removal: .opacity.combined(with: .scale(scale: 0.92, anchor: .leading))))
                             }
                         } else if case .serverRunning = syncState {
                             serverRunningIndicator
