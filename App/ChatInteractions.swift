@@ -1100,3 +1100,35 @@ struct ReadBylineText: View {
             }
     }
 }
+
+// MARK: - Row Grow-In (Duet wait-bubble morph / expand-rows)
+
+/// 用一块遮罩从起始尺寸长到整行：回复从思考胶囊的大小（约 61×36）长成气泡，
+/// 自己发的消息从高度 0 展开（宽度不变）。遮罩锚在气泡所属的一侧，内容稍晚淡入。
+struct RowGrowModifier: ViewModifier, Animatable {
+    var progress: Double
+    var anchor: Alignment
+    /// nil 表示起始宽度就是整行宽度（只展开高度）。
+    var startWidth: CGFloat?
+    var startHeight: CGFloat
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let p = max(0, progress)
+        content
+            .opacity(min(1, max(0, (p - 0.4) / 0.4)))
+            .mask(alignment: anchor) {
+                GeometryReader { g in
+                    let w = (startWidth ?? g.size.width) + (g.size.width - (startWidth ?? g.size.width)) * p
+                    let h = startHeight + (g.size.height - startHeight) * p
+                    RoundedRectangle(cornerRadius: 19, style: .continuous)
+                        .frame(width: max(0, w), height: max(0, h))
+                        .frame(width: g.size.width, height: g.size.height, alignment: anchor)
+                }
+            }
+    }
+}

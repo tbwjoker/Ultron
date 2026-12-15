@@ -1557,11 +1557,17 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private func messageRowTransition(mine: Bool) -> AnyTransition {
         if reduceMotion { return .opacity }
-        // 对齐 Duet：回复从下方 10pt 淡入并回弹，从胶囊所在的左下角长出；
-        // 自己发的消息只是高度展开加淡入，不带位移回弹。
+        // 对齐 Duet：回复从思考胶囊的大小（61×36）在原位长成气泡；
+        // 自己发的消息只展开高度并淡入，不带位移回弹。
         let insertion: AnyTransition = mine
-            ? .opacity.combined(with: .offset(y: 8)).combined(with: .scale(scale: 0.97, anchor: .bottomTrailing))
-            : .opacity.combined(with: .offset(y: 10)).combined(with: .scale(scale: 0.9, anchor: .bottomLeading))
+            ? .modifier(
+                active: RowGrowModifier(progress: 0, anchor: .bottomTrailing, startWidth: nil, startHeight: 0),
+                identity: RowGrowModifier(progress: 1, anchor: .bottomTrailing, startWidth: nil, startHeight: 0)
+            )
+            : .modifier(
+                active: RowGrowModifier(progress: 0, anchor: .bottomLeading, startWidth: 61, startHeight: 36),
+                identity: RowGrowModifier(progress: 1, anchor: .bottomLeading, startWidth: 61, startHeight: 36)
+            )
         return .asymmetric(insertion: insertion, removal: .opacity)
     }
 
