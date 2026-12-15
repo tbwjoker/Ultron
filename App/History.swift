@@ -219,6 +219,8 @@ struct Line: Identifiable, Equatable, Sendable {
     let mine: Bool
     var text: String
     var steps: [ActivityStep] = []
+    /// 消息时间：本机新建的取当下，服务器历史取它给的值，拿不到就是 nil（不编造）。
+    var at: Date? = Date()
 }
 
 struct StructuredUserMessage: Equatable, Sendable {
@@ -898,7 +900,8 @@ struct Transcript {
                 return kind.contains("image") ? "[图片]" : nil
             }.joined(separator:"\n")
             guard let txt,!txt.isEmpty else {return nil}
-            return Line(mine:role=="user",text:role=="user" ? Conversation.withoutCronPreamble(txt) : txt)
+            return Line(mine:role=="user",text:role=="user" ? Conversation.withoutCronPreamble(txt) : txt,
+                        at:(row["timestamp"] as? Double).map(Date.init(timeIntervalSince1970:)))
         }
     }
 }

@@ -178,6 +178,8 @@ private struct ScrollBottomMetrics: Equatable {
 private final class TimestampRevealModel {
     var offset: CGFloat = 0
     var isDragging = false
+    /// 时间标签是否在场；只在手势开始和收回时变，逐帧只有 offset 在变。
+    var isRevealing = false
 
     // Unified single-pan per-row quote swipe state (mutates only the active hit row)
     var quoteLineID: UUID? = nil
@@ -190,10 +192,12 @@ private final class TimestampRevealModel {
         if animated {
             UltronMotion.perform(UltronMotion.morph, reduceMotion: reduceMotion) {
                 offset = 0
+                isRevealing = false
                 quoteOffset = 0
                 quoteLineID = nil
             }
         } else {
+            isRevealing = false
             offset = 0
             quoteOffset = 0
             quoteLineID = nil
@@ -752,7 +756,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var draft = ""
     @State private var draftsBySession: [String: String] = [:]
     @State private var lines: [Line] = []
-    @State private var lineTimestamps: [UUID: Date] = [:]
     @State private var currentTitle: String?
     @State private var currentSessionDate: Date?
     @State private var switchingToSessionID: String?
@@ -3038,6 +3041,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
                 .frame(maxWidth: 740, alignment: .leading)
                 .padding(.horizontal, 16)
+                .modifier(SwipeRevealOffset(reveal: timestampReveal))
                 .padding(.top, 12)
                 .frame(maxWidth: .infinity)
             }
@@ -3499,26 +3503,25 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         lastLineID: UUID?,
         lastUserLineID: UUID?
     ) -> some View {
-        let timestampText = Self.shortTimeFormatter.string(from: timestampForLine(line))
         let isLatestLine = (line.id == lastLineID)
+        let swipe = QuoteSwipeRow(lineID: line.id, reveal: timestampReveal, palette: palette)
 
         if line.mine {
-            TimestampAndQuoteRowLeaf(
-                lineID: line.id,
-                timestampText: timestampText,
-                reveal: timestampReveal,
-                palette: palette,
-                content: userMessageRow(line, lastUserLineID: lastUserLineID, isLastLine: isLatestLine)
-            )
+            userMessageRow(line, lastUserLineID: lastUserLineID, isLastLine: isLatestLine)
+                .modifier(swipe)
         } else {
-            TimestampAndQuoteRowLeaf(
-                lineID: line.id,
-                timestampText: timestampText,
-                reveal: timestampReveal,
-                palette: palette,
-                content: assistantMessageRow(line, previousLine: previousLine, isLatestLine: isLatestLine)
-            )
+            assistantMessageRow(line, previousLine: previousLine, isLatestLine: isLatestLine)
+                .modifier(swipe)
         }
+    }
+
+    private func swipeTime(_ line: Line, shift: CGFloat) -> SwipeTimeLabel {
+        SwipeTimeLabel(
+            text: line.at.map(Self.shortTimeFormatter.string(from:)),
+            shift: shift,
+            reveal: timestampReveal,
+            palette: palette
+        )
     }
 
     private func userMessageRow(_ line: Line, lastUserLineID: UUID?, isLastLine: Bool) -> some View {
@@ -3614,6 +3617,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     #endif
             }
             .padding(.bottom, reaction != nil ? 12 : 0)
+            .modifier(swipeTime(line, shift: 52))
 
             if hasAttachments {
                 userContextAttachmentDisclosure(
@@ -3915,6 +3919,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     }
                 }
                 .modifier(AssistantBubbleSurface(palette: palette))
+                .modifier(swipeTime(line, shift: 64))
                 }
                 }
                 .background(RowFrameObserver(lineID: line.id, registry: rowFrameRegistry))
@@ -6664,7 +6669,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         guard turnGen == activeTurnGeneration else { return }
                         if lines.count == replyIndex {
                             let replyLine = Line(mine: false, text: text)
-                            lineTimestamps[replyLine.id] = Date()
                             UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
                                 lines.append(replyLine)
                             }
@@ -6676,7 +6680,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         guard turnGen == activeTurnGeneration else { return }
                         if lines.count == replyIndex {
                             let replyLine = Line(mine: false, text: "", steps: [step])
-                            lineTimestamps[replyLine.id] = Date()
                             UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
                                 lines.append(replyLine)
                             }
@@ -6757,7 +6760,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
                 needsSync = false
                 syncState = .idle
-                backfillLineTimestamps()
                 refreshCachedFollowUpSuggestions(allowWhileSending: true)
                 if !queuedPrompts.isEmpty && phase == .active {
                     queueDrainTask?.cancel()
@@ -7805,23 +7807,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         return formatter
     }()
 
-    private func timestampForLine(_ line: Line) -> Date {
-        if let exact = lineTimestamps[line.id] {
-            return exact
-        }
-        return resolvedConversationDate ?? Date()
-    }
-
-    private func backfillLineTimestamps(anchor: Date? = nil) {
-        guard !lines.isEmpty else { return }
-        let base = anchor ?? resolvedConversationDate ?? Date()
-        let total = lines.count
-        for (idx, line) in lines.enumerated() where lineTimestamps[line.id] == nil {
-            let stepsFromEnd = max(0, total - 1 - idx)
-            lineTimestamps[line.id] = base.addingTimeInterval(Double(-stepsFromEnd) * 75)
-        }
-    }
-
     private func refreshCachedFollowUpSuggestions(allowWhileSending: Bool = false) {
         guard (allowWhileSending || !isSending),
               let last = lines.last,
@@ -8285,7 +8270,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if let match = historySource.first(where: { $0.id == sessionID }) {
             currentSessionDate = match.date
         }
-        backfillLineTimestamps()
         refreshCachedFollowUpSuggestions()
         scheduleDocumentIngestion(for: cachedLines, sessionID: sessionID, channelName: currentTitle)
     }
@@ -9294,7 +9278,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 currentTitle = nil
                 syncState = .idle
             }
-            backfillLineTimestamps()
             if cachedFollowUpChips.isEmpty {
                 refreshCachedFollowUpSuggestions()
             }
@@ -9668,7 +9651,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } else {
                     lines = PreviewScene.sampleLongLines
                 }
-                backfillLineTimestamps()
             }
             return send(
                 overrideText: prompt,
@@ -9797,7 +9779,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 cachedFollowUpLineID = nil
                 cachedFollowUpChips = []
             }
-            backfillLineTimestamps()
             channels.clearUnread(targetID)
             resetScrollIndicators()
         } else if lines.isEmpty {
@@ -9861,7 +9842,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
                 if let asyncCached, !asyncCached.isEmpty {
                     lines = asyncCached
-                    backfillLineTimestamps()
                     syncState = .syncing(silent: true)
                 }
             }
@@ -9896,7 +9876,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } else {
                     confirmedEmpty = merged.isEmpty && !resumed.running
                 }
-                backfillLineTimestamps()
                 refreshCachedFollowUpSuggestions()
                 scheduleDocumentIngestion(for: merged, sessionID: resumed.stored, channelName: currentTitle)
                 needsSync = resumed.running || !resumed.openRequests.isEmpty
@@ -11029,7 +11008,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 newReplyDividerBeforeLineID = wasUnread ? lines.last(where: { !$0.mine })?.id : nil
                 restoreDraft(for: "session:\(item.id)")
             }
-            backfillLineTimestamps()
             refreshCachedFollowUpSuggestions()
             resetScrollIndicators()
             return
@@ -11592,7 +11570,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         let userLine = Line(mine: true, text: s)
         sendFlightLineID = userLine.id
         let sendNow = Date()
-        lineTimestamps[userLine.id] = sendNow
         if let dispatchedTaskID {
             taskThreadIDByLineID[userLine.id] = dispatchedTaskID
         }
@@ -11701,7 +11678,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     </ultron_doc>
                     """
                     let demoReply = Line(mine: false, text: wrapped)
-                    lineTimestamps[demoReply.id] = Date()
                     UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
                         acknowledgedUserLineID = userLine.id
                         pendingUserLineID = nil
@@ -11717,7 +11693,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 return true
             }
             let demoReply = Line(mine: false, text: "已收到（预览模式演示回复）。实际使用时将经原生 HTTPS 发往你的 Hermes。")
-            lineTimestamps[demoReply.id] = Date()
             if let dispatchedTaskID {
                 taskThreadIDByLineID[demoReply.id] = dispatchedTaskID
             }
@@ -11735,14 +11710,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         if !live {
             if let rev = revisionContext {
                 lines.removeAll { $0.id == userLine.id }
-                lineTimestamps.removeValue(forKey: userLine.id)
                 clearRevisionIfMatching(token: rev.token)
                 showToast("请先连接 Hermes 后再请 Ultron 修订文档", icon: "wifi.slash", iconColor: .amberWarm)
                 return false
             }
             if dispatchedTaskID != nil {
                 lines.removeAll { $0.id == userLine.id }
-                lineTimestamps.removeValue(forKey: userLine.id)
                 taskThreadIDByLineID.removeValue(forKey: userLine.id)
                 showToast("请先连接 Hermes 后再发送回复", icon: "wifi.slash", iconColor: .amberWarm)
                 return false
@@ -11759,7 +11732,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     ? "当前是本机预览模式。连接你的 Hermes 后即可开始真实对话。"
                     : (remember ? "已暂存到本机演示记忆（退出即清空）。" : "已暂存到本机演示待办（退出即清空）。")
             )
-            lineTimestamps[demoReply.id] = Date()
             reactionStore.markSent(keys: pendingReactionKeys, composedAt: sendNow)
             UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
                 lines.append(demoReply)
@@ -11815,7 +11787,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
             @MainActor func rollbackUnsentUserLine() {
                 lines.removeAll { $0.id == userLine.id }
-                lineTimestamps.removeValue(forKey: userLine.id)
                 taskThreadIDByLineID.removeValue(forKey: userLine.id)
                 clearActiveDispatchedTask(matchingGeneration: turnGen)
                 pendingUserLineID = nil
@@ -11870,7 +11841,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             @MainActor func publishStreamText(_ text: String) {
                 if lines.count == replyIndex {
                     let replyLine = Line(mine: false, text: text)
-                    lineTimestamps[replyLine.id] = Date()
                     if let dispatchedTaskID {
                         taskThreadIDByLineID[replyLine.id] = dispatchedTaskID
                     }
@@ -11974,8 +11944,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             let merged = mergeSyncedLines(existing: existingWithoutPending, incoming: resumed.lines)
                             lines = merged
                             confirmedEmpty = false
-                            backfillLineTimestamps()
-                            lineTimestamps.removeValue(forKey: userLine.id)
                             taskThreadIDByLineID.removeValue(forKey: userLine.id)
                             clearActiveDispatchedTask(matchingGeneration: turnGen)
                             pendingUserLineID = nil
@@ -12009,7 +11977,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             merged.append(userLine)
                             lines = merged
                             confirmedEmpty = false
-                            backfillLineTimestamps()
                             scheduleDocumentIngestion(
                                 for: merged,
                                 sessionID: resumed.stored,
@@ -12054,7 +12021,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         }
                         if lines.count == replyIndex {
                             let replyLine = Line(mine: false, text: "", steps: [step])
-                            lineTimestamps[replyLine.id] = Date()
                             if let dispatchedTaskID {
                                 taskThreadIDByLineID[replyLine.id] = dispatchedTaskID
                             }
@@ -12182,7 +12148,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 silentRetryPending = false
                 silentRetrySessionID = nil
                 syncState = .idle
-                backfillLineTimestamps()
                 refreshCachedFollowUpSuggestions(allowWhileSending: true)
                 Haptics.soft()
 
@@ -12373,7 +12338,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     newReplyDividerBeforeLineID = nil
                 }
             }
-            backfillLineTimestamps()
             refreshCachedFollowUpSuggestions()
             resetScrollIndicators()
         } else if lines.isEmpty, let hotCachedLines, !hotCachedLines.isEmpty {
@@ -12385,7 +12349,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 currentTitle = channels.displayName(for: matched)
                 currentSessionDate = matched.date
             }
-            backfillLineTimestamps()
             refreshCachedFollowUpSuggestions()
         }
 
@@ -12418,7 +12381,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     if pendingNewReplyDividerForSessionID == id {
                         newReplyDividerBeforeLineID = asyncCached.last(where: { !$0.mine })?.id
                     }
-                    backfillLineTimestamps()
                     refreshCachedFollowUpSuggestions()
                     isSilentSync = true
                     syncState = .syncing(silent: true)
@@ -12492,7 +12454,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } else {
                     syncState = .idle
                 }
-                backfillLineTimestamps()
                 refreshCachedFollowUpSuggestions()
                 scheduleDocumentIngestion(
                     for: merged,
@@ -13552,7 +13513,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 hasPendingClarify: !pendingServerRequests.isEmpty || isTaskPendingInput,
                 isSyncingSession: isSyncing,
                 candidateDocuments: documentStore.documents,
-                timestampsByLineID: lineTimestamps,
                 pendingUserLineID: pendingUserLineID,
                 acknowledgedUserLineID: acknowledgedUserLineID
             )
@@ -13574,7 +13534,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 hasPendingClarify: false,
                 isSyncingSession: isSyncingTarget,
                 candidateDocuments: documentStore.documents,
-                timestampsByLineID: [:],
                 pendingUserLineID: nil,
                 acknowledgedUserLineID: nil
             )
@@ -13758,7 +13717,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 } else {
                     lines = PreviewScene.sampleLongLines
                 }
-                backfillLineTimestamps()
             }
             return
         }
@@ -14715,7 +14673,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 queueDrainTask?.cancel()
                 queuedPrompts.removeAll()
                 lines = []
-                lineTimestamps.removeAll()
                 currentTitle = ChannelStore.primaryChannelName
                 currentSessionDate = nil
                 pendingRestoreSessionID = nil
@@ -14860,7 +14817,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             pendingChoice = nil
             live = false
             lines = []
-            lineTimestamps.removeAll()
             currentTitle = nil
             currentSessionDate = nil
             pendingRestoreSessionID = nil
@@ -15743,22 +15699,19 @@ private struct RowFrameObserver: View {
     }
 }
 
-private struct TimestampAndQuoteRowLeaf<Content: View>: View {
+/// 右滑引用：只有被划的那一行会动。
+private struct QuoteSwipeRow: ViewModifier {
     let lineID: UUID
-    let timestampText: String
     let reveal: TimestampRevealModel
     let palette: UltronPalette
-    let content: Content
 
     private var quoteTriggerThreshold: CGFloat { 46 }
 
-    var body: some View {
-        let tsOffset = reveal.offset
+    func body(content: Content) -> some View {
         let isQuoteTarget = (reveal.quoteLineID == lineID)
         let quoteOffset = isQuoteTarget ? reveal.quoteOffset : 0
         let quoteProgress = min(1.0, max(0.0, quoteOffset / quoteTriggerThreshold))
         let crossed = isQuoteTarget && reveal.quoteDidCrossThreshold
-        let revealProgress = min(1.0, max(0.0, tsOffset / 28.0))
 
         ZStack(alignment: .leading) {
             // Pre-mounted quote reply indicator (zero tree insertion/removal during swipe)
@@ -15783,21 +15736,44 @@ private struct TimestampAndQuoteRowLeaf<Content: View>: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
 
-            ZStack(alignment: .trailing) {
-                content
-                    .offset(x: quoteOffset - tsOffset)
-
-                // Pre-mounted timestamp label (changes only offset & opacity; zero tree churn)
-                Text(verbatim: timestampText)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(palette.tertiaryInk)
-                    .frame(width: 44, alignment: .trailing)
-                    .offset(x: 48 - min(48, tsOffset))
-                    .opacity(tsOffset > 1 ? Double(revealProgress) : 0)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
+            content
+                .offset(x: quoteOffset)
         }
+    }
+}
+
+/// 左滑看时间：整列消息一起左移，逐帧只有这一层刷新。
+private struct SwipeRevealOffset: ViewModifier {
+    let reveal: TimestampRevealModel
+
+    func body(content: Content) -> some View {
+        content.offset(x: -reveal.offset)
+    }
+}
+
+/// 左滑时在气泡右侧露出发送时间。
+private struct SwipeTimeLabel: ViewModifier {
+    let text: String?
+    let shift: CGFloat
+    let reveal: TimestampRevealModel
+    let palette: UltronPalette
+
+    func body(content: Content) -> some View {
+        let showing = reveal.isRevealing
+        content
+            .frame(maxWidth: showing ? .infinity : nil, alignment: .leading)
+            .overlay(alignment: .trailing) {
+                if let text {
+                    Text(verbatim: text)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(palette.tertiaryInk)
+                        .frame(width: 44, alignment: .trailing)
+                        .offset(x: shift)
+                        .opacity(showing ? 1 : 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
     }
 }
 
@@ -15858,6 +15834,7 @@ private struct ConversationHorizontalPanModifier: ViewModifier {
                     if dx < -12 && abs(dx) > abs(dy) * 1.6 {
                         fallbackMode = .timestampReveal
                         reveal.isDragging = true
+                        reveal.isRevealing = true
                     } else if dx > 12 && abs(dx) > abs(dy) * 1.6 {
                         guard value.startLocation.x > 36,
                               let hitID = frameRegistry.hitTestLineID(atGlobalPoint: value.startLocation) else {
@@ -15944,6 +15921,10 @@ private struct ConversationHorizontalPanGesture: UIGestureRecognizerRepresentabl
 
     func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
         let referenceView = recognizer.view?.window ?? recognizer.view?.superview ?? recognizer.view
+        // 从识别成功处起算，否则一开始会跳一下。
+        if recognizer.state == .began {
+            recognizer.setTranslation(.zero, in: referenceView)
+        }
         let dx = recognizer.translation(in: referenceView).x
         let mode = context.coordinator.activeMode
 
@@ -15953,8 +15934,9 @@ private struct ConversationHorizontalPanGesture: UIGestureRecognizerRepresentabl
             case .none:
                 break
             case .timestampReveal:
-                if !reveal.isDragging {
+                if !reveal.isRevealing {
                     reveal.isDragging = true
+                    reveal.isRevealing = true
                 }
                 let raw = max(0, -dx) * 0.75
                 let clamped = raw <= 52 ? raw : 52 + (raw - 52) * 0.18

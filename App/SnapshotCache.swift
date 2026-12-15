@@ -851,8 +851,10 @@ private struct CachedLine: Codable, Sendable {
     let mine: Bool
     let text: String
     let steps: [CachedActivityStep]
+    let at: Date?
 
     init(line: Line) {
+        self.at = line.at
         self.mine = line.mine
         self.text = line.text
         self.steps = line.steps.map(CachedActivityStep.init(step:))
@@ -862,7 +864,8 @@ private struct CachedLine: Codable, Sendable {
         Line(
             mine: mine,
             text: text,
-            steps: steps.map { $0.toActivityStep() }
+            steps: steps.map { $0.toActivityStep() },
+            at: at
         )
     }
 }

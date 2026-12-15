@@ -245,7 +245,6 @@ enum TaskThreadSlicer {
         isSyncingSession: Bool = false,
         documentsByLineID: [UUID: [UltronDocument]] = [:],
         candidateDocuments: [UltronDocument] = [],
-        timestampsByLineID: [UUID: Date] = [:],
         pendingUserLineID: UUID? = nil,
         acknowledgedUserLineID: UUID? = nil
     ) -> TaskThreadSlice {
@@ -354,7 +353,7 @@ enum TaskThreadSlicer {
 
         for idx in matchedIndices {
             let line = lines[idx]
-            let timestamp = timestampsByLineID[line.id]
+            let timestamp = line.at
             if let timestamp {
                 latestActivityAt = maxDate(latestActivityAt, timestamp)
             }
