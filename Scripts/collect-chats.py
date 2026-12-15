@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""把本机 Claude Code / Codex / Antigravity 对话整理成脱敏后的 Markdown，供 Hermes 检索。
+
+只取用户说的话和每轮最终回答，不取工具输出。只写本机目录，不联网。
+用法：uv run Scripts/collect-chats.py [--days 30] [--exclude 关键词]... [--out 目录] [--selftest]
+"""
+import argparse
+import collections
+import datetime as dt
+import glob
+import json
+import os
+import re
+import shutil
+import urllib.parse
+
+HOME = os.path.expanduser("~")
+MARK = "[已隐藏]"
+MAX_CHARS = 4000  # 单条上限，长粘贴只留开头
+
+SECRETS = [re.compile(p, f) for p, f in [
+    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S),
+    (r"\b(vless|vmess|trojan|ss|ssr|hysteria2?|hy2|anytls|tuic|snell)://\S+", re.I),
+    (r"\b[a-z][a-z0-9+.-]*://[^\s/@]+:[^\s/@]+@\S+", re.I),
+    (r"\b(sk|rk|pk)-[A-Za-z0-9_-]{16,}", 0),
+    (r"\b(gh[pousr]_|github_pat_|xox[abpr]-|AKIA|AIza|ya29\.)[A-Za-z0-9_-]{12,}", 0),
+    (r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+", 0),
+    (r"(?<=Bearer )[A-Za-z0-9._~+/=-]{12,}", 0),
+    (r"[?&](token|key|secret|password|ticket|code)=[^&\s]+", re.I),
+    (r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", 0),
+    (r"(?<!\d)(1[3-9]\d{9}|\d{17}[\dXx]|\d{15,19})(?!\d)", 0),
+    (r"\b(?!(?:127|10|0)\.)(?!192\.168\.)(?:\d{1,3}\.){3}\d{1,3}\b", 0),
+    (r"\b(token|secret|api[_-]?key|密钥)\s*(=|:|：|是|为)\s*['\"]?[A-Za-z0-9._~+/=-]{8,}", re.I),
+    # 长且混合大小写数字的串，多半是密钥
+    (r"\b(?=[A-Za-z0-9+_=-]*[a-z])(?=[A-Za-z0-9+_=-]*[A-Z])(?=[A-Za-z0-9+_=-]*\d)[A-Za-z0-9+_=-]{28,}", 0),
+]]
+PASSWORD_WORD = re.compile(r"密码|口令|password|passwd|passphrase", re.I)
+ASCII_VALUE = re.compile(r"(?<![A-Za-z])(?!(?:password|passwd|passphrase)\b)[!-~]{3,}", re.I)
+
+
+def redact(text, asked_password=False):
+    for pattern in SECRETS:
+        text = pattern.sub(MARK, text)
+    lines = [ASCII_VALUE.sub(MARK, l) if PASSWORD_WORD.search(l) else l for l in text.split("\n")]
+    text = "\n".join(lines)
+    # 助手刚问过密码时，单独回一串字符多半就是密码
+    if asked_password and len(text) < 60 and "\n" not in text.strip():
+        text = ASCII_VALUE.sub(MARK, text)
+    return text
+
+
+def clean_user(text):
+    """去掉系统包装；整条都是系统内容时返回空串。"""
+    text = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S)
+    text = re.sub(r"</?pasted_content[^>]*>", "", text).strip()
+    if text.startswith("# Files mentioned"):  # Codex 附件包装，只留正文
+        text = text.partition("## My request for Codex:")[2].strip()
+    if text.startswith(("<", "[SYSTEM", "[Request interrupted", "Caveat:", "# AGENTS.md", "Base directory for this skill")):
+        return ""
+    return text
+
+
+def blocks(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") in ("text", "input_text", "output_text"))
+
+
+def records(path):
+    with open(path, errors="ignore") as f:
+        for line in f:
+            try:
+                yield json.loads(line)
+            except ValueError:
+                continue
+
+
+def claude_turns(path):
+    project, turns = "", []
+    for d in records(path):
+        project = project or d.get("cwd", "")
+        if d.get("isSidechain") or d.get("isMeta") or d.get("isCompactSummary"):
+            continue
+        kind, message = d.get("type"), d.get("message") or {}
+        if (d.get("origin") or {}).get("kind") not in (None, "human"):
+            continue
+        if kind == "user":
+            turns.append(("我", clean_user(blocks(message.get("content"))), d.get("timestamp")))
+        elif kind == "attachment":
+            a = d.get("attachment") or {}
+            if a.get("type") == "queued_command" and a.get("commandMode") == "prompt" and (a.get("origin") or {}).get("kind") == "human":
+                turns.append(("我", clean_user(blocks(a.get("prompt"))), d.get("timestamp")))
+        elif kind == "assistant" and message.get("stop_reason") == "end_turn":
+            turns.append(("回答", blocks(message.get("content")).strip(), d.get("timestamp")))
+    return project, turns
+
+
+def codex_turns(path):
+    project, turns = "", []
+    for d in records(path):
+        p = d.get("payload") or {}
+        if d.get("type") == "session_meta":
+            # codex_exec 是别的工具派过来的任务，提示词不是用户说的
+            if p.get("originator") == "codex_exec" or "subagent" in json.dumps(p.get("source")):
+                return "", []
+            project = p.get("cwd", "")
+        elif p.get("type") == "message" and p.get("role") == "user":
+            turns.append(("我", clean_user(blocks(p.get("content"))), d.get("timestamp")))
+        elif p.get("type") == "message" and p.get("phase") == "final_answer":
+            turns.append(("回答", blocks(p.get("content")).strip(), d.get("timestamp")))
+    return project, turns
+
+
+def antigravity_turns(path):
+    turns, answer = [], None
+    for d in records(path):
+        if d.get("type") == "USER_INPUT" and d.get("source") == "USER_EXPLICIT":
+            if answer:
+                turns.append(answer)
+                answer = None
+            content = d.get("content", "")
+            wrapped = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", content, re.S)
+            turns.append(("我", clean_user(wrapped.group(1) if wrapped else content), d.get("created_at")))
+        elif d.get("type") == "PLANNER_RESPONSE" and d.get("content") and not d.get("tool_calls"):
+            answer = ("回答", d["content"].strip(), d.get("created_at"))
+    if answer:
+        turns.append(answer)
+    return turns
+
+
+def antigravity_index(root):
+    """对话 id -> (项目目录, 是否子代理)。"""
+    import sqlite3
+    db = f"{root}/conversation_summaries.db"
+    if not os.path.exists(db):
+        return {}
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    rows = con.execute("select conversation_id, workspace_uris, parent_conversation_id from conversation_summaries")
+    index = {}
+    for cid, uris, parent in rows:
+        found = re.search(r"file://([^\"\],\s]+)", uris or "")
+        index[cid] = (urllib.parse.unquote(found.group(1)) if found else "", bool(parent))
+    con.close()
+    return index
+
+
+def conversations(since):
+    """产出 (工具, 项目, 对话 id, turns)。"""
+    def recent(pattern):
+        return [p for p in glob.glob(pattern, recursive=True) if os.path.getmtime(p) >= since]
+
+    for path in recent(f"{HOME}/.claude/projects/*/*.jsonl"):
+        project, turns = claude_turns(path)
+        yield "claude", project, os.path.basename(path)[:-6], turns
+    for path in recent(f"{HOME}/.codex/*sessions/**/*.jsonl"):
+        project, turns = codex_turns(path)
+        yield "codex", project, path[-42:-6], turns
+    for name in ("antigravity", "antigravity-cli"):
+        root = f"{HOME}/.gemini/{name}"
+        index = antigravity_index(root)
+        for path in recent(f"{root}/brain/*/.system_generated/logs/transcript.jsonl"):
+            cid = path.split("/brain/")[1].split("/")[0]
+            project, is_child = index.get(cid, ("", False))
+            if is_child:
+                continue
+            turns = antigravity_turns(path)
+            # shortcut: CLI 里只有一轮的基本是 agy -p 派活，按此跳过；真人单轮提问会一起丢掉
+            if name == "antigravity-cli" and sum(who == "我" for who, _, _ in turns) < 2:
+                continue
+            yield name, project, cid, turns
+
+
+def render(turns, seen):
+    out, asked, previous = [], False, None
+    for who, text, when in turns:
+        # 续接、分叉的会话会整段复制历史，按时间戳加正文去重
+        if not text or (who, text) == previous or (who, when, text) in seen:
+            continue
+        previous = (who, text)
+        if when:
+            seen.add((who, when, text))
+        safe = redact(text, asked_password=who == "我" and asked)
+        if who == "回答":
+            asked = bool(PASSWORD_WORD.search(text))
+        if len(safe) > MAX_CHARS:
+            safe = safe[:MAX_CHARS] + "\n…（已截断）"
+        out.append(f"## {who}\n\n{safe}\n")
+    return out
+
+
+def selftest():
+    hidden = redact("key sk-abcdefghijklmnopqrstu 邮箱 a.b@x.com 机器 8.8.8.8 手机 13812345678\nvless://id@host:443")
+    for leaked in ("sk-abc", "a.b@x.com", "8.8.8.8", "13812345678", "vless://"):
+        assert leaked not in hidden, leaked
+    assert "Hunter2x" not in redact("密码是Hunter2x")
+    assert "hunter2" not in redact("password: hunter2")
+    assert "abc123" not in redact("abc123", asked_password=True)
+    assert redact("帮我修一下 127.0.0.1:8080 的报错") == "帮我修一下 127.0.0.1:8080 的报错"
+    assert clean_user("<system-reminder>x</system-reminder>\n修一下") == "修一下"
+    assert clean_user("<task-notification>done</task-notification>") == ""
+    seen = set()
+    assert render([("我", "", None)], seen) == []
+    assert len(render([("我", "好", "t1")], seen)) == 1 and render([("我", "好", "t1")], seen) == []
+    assert "token" in redact("这个 token 过期逻辑在 auth.py")
+    assert "abcdef123456" not in redact("token=abcdef123456")
+    print("selftest ok")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--days", type=int, default=30)
+    ap.add_argument("--exclude", action="append", default=[], help="项目路径里包含它就整个跳过，可重复")
+    ap.add_argument("--out", default=f"{HOME}/.local/share/ultron-chats")
+    ap.add_argument("--selftest", action="store_true")
+    args = ap.parse_args()
+    if args.selftest:
+        return selftest()
+
+    since = (dt.datetime.now() - dt.timedelta(days=args.days)).timestamp()
+    stats = collections.defaultdict(lambda: collections.Counter())
+    if os.path.isdir(args.out):  # 整个重建，新排除的项目不会残留
+        shutil.rmtree(args.out)
+    os.makedirs(args.out, mode=0o700)
+    seen = set()
+    everything = sorted(conversations(since), key=lambda c: next((t for _, _, t in c[3] if t), "") or "")
+    for tool, project, cid, turns in everything:
+        project = project.replace(HOME, "~") or "（无项目）"
+        if any(word.lower() in project.lower() for word in args.exclude):
+            continue
+        body = render(turns, seen)
+        if not any(block.startswith("## 我") for block in body):
+            continue
+        day = (next((t for _, _, t in turns if t), "") or "")[:10]
+        slug = re.sub(r"[^\w-]+", "-", os.path.basename(project)) or "none"
+        text = f"---\n工具: {tool}\n项目: {project}\n开始: {day}\n---\n\n" + "\n".join(body)
+        with open(f"{args.out}/{day}-{tool}-{slug}-{cid[:8]}.md", "w") as f:
+            f.write(text)
+        stats[project].update({"对话": 1, "条": len(body), "KB": len(text.encode()) // 1024, tool: 1})
+
+    for project, c in sorted(stats.items(), key=lambda kv: -kv[1]["条"]):
+        tools = " ".join(f"{k}:{v}" for k, v in c.items() if k not in ("对话", "条", "KB"))
+        print(f"{c['对话']:4} 对话 {c['条']:6} 条 {c['KB']:6} KB  {project}  [{tools}]")
+    total = sum(stats.values(), collections.Counter())
+    print(f"合计 {total['对话']} 对话 {total['条']} 条 {total['KB']} KB -> {args.out}")
+
+
+if __name__ == "__main__":
+    main()
