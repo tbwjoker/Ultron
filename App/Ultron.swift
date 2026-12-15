@@ -238,6 +238,9 @@ private final class ScrollMetricsBox {
         isFarFromBottom: false,
         canScroll: false
     )
+    /// 对话内容与滚动视图的高度（pt），0 表示还没量到。用来判断内容是否超过一屏。
+    var contentHeight: CGFloat = 0
+    var viewportHeight: CGFloat = 0
     var pinnedToBottom = true
     var userDragging = false
     var scrollPhaseActive = false
@@ -3097,7 +3100,18 @@ enum UltronDeepLink: Equatable, Sendable {
                 }
                 .padding(.top, 12)
                 .frame(maxWidth: .infinity)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                    // 切到长对话时第一次滚动用的还是上一个对话的旧高度，量到真实高度超过一屏后补一次贴底。
+                    let overflowed = newHeight > scrollBox.viewportHeight - 206
+                    let wasOverflowing = scrollBox.contentHeight > scrollBox.viewportHeight - 206
+                    scrollBox.contentHeight = newHeight
+                    if overflowed && !wasOverflowing && scrollBox.viewportHeight > 0
+                        && scrollBox.pinnedToBottom && !scrollBox.userDragging {
+                        scrollToBottomTrigger += 1
+                    }
+                }
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { scrollBox.viewportHeight = $0 }
             .contentMargins(.bottom, 146, for: .scrollContent)
             .ultronScrollEdgeSoft(.top)
             .modifier(BottomScrollAnchorModifier())
@@ -3226,7 +3240,11 @@ enum UltronDeepLink: Equatable, Sendable {
                 proxy.scrollTo("bottom-anchor", anchor: .bottom)
             }
         } else {
-            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+            // 内容不满一屏时 .bottom 会把短对话推到下半屏，冷启动要滑一下才回到顶部；此时不指定 anchor，已在可视区内就不滚动。
+            // 还没量到高度时按旧行为贴底。206 = 底部留白 146 + 顶栏约 60。
+            let unmeasured = scrollBox.contentHeight == 0 || scrollBox.viewportHeight == 0
+            let overflows = scrollBox.contentHeight > scrollBox.viewportHeight - 206
+            proxy.scrollTo("bottom-anchor", anchor: unmeasured || overflows ? .bottom : nil)
         }
     }
 
