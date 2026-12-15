@@ -3049,7 +3049,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
             .contentMargins(.bottom, 146, for: .scrollContent)
             .ultronScrollEdgeSoft(.top)
-            .modifier(BottomSizeChangeScrollAnchorModifier())
+            .modifier(BottomScrollAnchorModifier(bottomAligned: !lines.isEmpty))
             .modifier(ConversationHorizontalPanModifier(
                 enabled: selectedTab == .chat && !showHistory && !isShowingChannelHome && !lines.isEmpty && !isReplyFocusActive && longPressTarget == nil,
                 reveal: timestampReveal,
@@ -3095,17 +3095,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                     .transition(scrollButtonTransition)
                 }
             }
-            .onAppear {
-                if !lines.isEmpty {
-                    DispatchQueue.main.async {
-                        scrollToBottom(scroll, animated: false)
-                    }
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(80))
-                        guard !lines.isEmpty, scrollBox.pinnedToBottom, !scrollBox.userDragging else { return }
-                        scrollToBottom(scroll, animated: false)
-                    }
-                }
+            .onAppear { jumpToBottom(scroll) }
+            // 换了会话（内容整个换掉）：和第一次出现一样落到最新一条。
+            .onChange(of: lines.first?.id) { _, _ in
+                scrollBox.pinnedToBottom = true
+                jumpToBottom(scroll)
             }
             .onChange(of: lines.isEmpty) { _, empty in
                 if empty {
@@ -3158,6 +3152,19 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: hasVisibleServerRequestCard)
             .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: hasVisibleSnoozedClarifyBar)
             .animation(UltronMotion.resolve(UltronMotion.gentle, reduceMotion: reduceMotion), value: isSending)
+        }
+    }
+
+    /// LazyVStack 的高度是估出来的，第一次跳不一定到底，80ms 后补一次。
+    private func jumpToBottom(_ proxy: ScrollViewProxy) {
+        guard !lines.isEmpty else { return }
+        DispatchQueue.main.async {
+            scrollToBottom(proxy, animated: false)
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !lines.isEmpty, scrollBox.pinnedToBottom, !scrollBox.userDragging else { return }
+            scrollToBottom(proxy, animated: false)
         }
     }
 
@@ -15381,10 +15388,15 @@ private struct ScrollBottomTracker: ViewModifier {
 
 // MARK: - Bottom Size-Change Scroll Anchor (iOS 18+ / macOS 15+)
 
-private struct BottomSizeChangeScrollAnchorModifier: ViewModifier {
+private struct BottomScrollAnchorModifier: ViewModifier {
+    /// 消息不满一屏时也贴着输入框（空状态页仍在顶部）。
+    let bottomAligned: Bool
+
     func body(content: Content) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
-            content.defaultScrollAnchor(.bottom, for: .sizeChanges)
+            content
+                .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                .defaultScrollAnchor(bottomAligned ? .bottom : .top, for: .alignment)
         } else {
             content
         }
