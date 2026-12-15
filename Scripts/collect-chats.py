@@ -30,8 +30,10 @@ SECRETS = [re.compile(p, f) for p, f in [
     (r"\b(gh[pousr]_|github_pat_|xox[abpr]-|AKIA|AIza|ya29\.)[A-Za-z0-9_-]{12,}", 0),
     (r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+", 0),
     (r"(?<=Bearer )[A-Za-z0-9._~+/=-]{12,}", 0),
-    (r"[?&](token|key|secret|password|ticket|code)=[^&\s]+", re.I),
+    (r"[?&](token|key|secret|password|ticket|code|psk)=[^&\s]+", re.I),
     (r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", 0),
+    (r"\b[0-9a-fA-F]{32,}\b|\b[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b", 0),
+    (r"\b(psk|password|passwd)\s*[=:]\s*\S+", re.I),
     (r"(?<!\d)(1[3-9]\d{9}|\d{17}[\dXx]|\d{15,19})(?!\d)", 0),
     (r"\b(?!(?:127|10|0)\.)(?!192\.168\.)(?:\d{1,3}\.){3}\d{1,3}\b", 0),
     (r"\b(token|secret|api[_-]?key|密钥)\s*(=|:|：|是|为)\s*['\"]?[A-Za-z0-9._~+/=-]{8,}", re.I),
@@ -166,7 +168,7 @@ def antigravity_sidebar(root):
     return index
 
 
-def conversations(since):
+def conversations(since, codex=True):
     """产出 (工具, 项目, 对话 id, turns)。"""
     def recent(pattern):
         return [p for p in glob.glob(pattern, recursive=True) if os.path.getmtime(p) >= since]
@@ -177,7 +179,7 @@ def conversations(since):
         if cid in sidebar:
             project, turns = claude_turns(path)
             yield "claude", project, cid, turns
-    for path in recent(f"{HOME}/.codex/sessions/**/*.jsonl"):
+    for path in recent(f"{HOME}/.codex/sessions/**/*.jsonl") if codex else []:
         project, turns = codex_turns(path)
         yield "codex", project, path[-42:-6], turns
     root = f"{HOME}/.gemini/antigravity"
@@ -208,6 +210,8 @@ def selftest():
     hidden = redact("key sk-abcdefghijklmnopqrstu 邮箱 a.b@x.com 机器 8.8.8.8 手机 13812345678\nvless://id@host:443")
     for leaked in ("sk-abc", "a.b@x.com", "8.8.8.8", "13812345678", "vless://"):
         assert leaked not in hidden, leaked
+    for leaked in ("0123456789abcdef0123456789abcdef", "123e4567-e89b-12d3-a456-426614174000", "psk = abcxyz"):
+        assert leaked not in redact(leaked), leaked
     assert "Hunter2x" not in redact("密码是Hunter2x")
     assert "hunter2" not in redact("password: hunter2")
     assert "abc123" not in redact("abc123", asked_password=True)
@@ -231,6 +235,7 @@ def main():
     ap.add_argument("--days", type=int, default=30)
     ap.add_argument("--exclude", action="append", default=[], help="项目路径里包含它就整个跳过，可重复")
     ap.add_argument("--out", default=f"{HOME}/.local/share/ultron-chats")
+    ap.add_argument("--no-codex", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
@@ -243,7 +248,7 @@ def main():
         shutil.rmtree(args.out)
     os.makedirs(args.out, mode=0o700)
     seen = set()
-    everything = sorted(conversations(since), key=lambda c: next((t for _, _, t in c[3] if t), "") or "")
+    everything = sorted(conversations(since, not args.no_codex), key=lambda c: next((t for _, _, t in c[3] if t), "") or "")
     for tool, project, cid, turns in everything:
         project = project.replace(HOME, "~") or "（无项目）"
         if any(word.lower() in project.lower() for word in args.exclude):
