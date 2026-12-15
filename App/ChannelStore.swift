@@ -73,11 +73,11 @@ enum ChannelTint: String, CaseIterable, Codable, Sendable, Identifiable {
         Color(red: a.r * (1 - t) + b.r * t, green: a.g * (1 - t) + b.g * t, blue: a.b * (1 - t) + b.b * t)
     }
 
-    /// 图标、强调色与色块：饱和色直接用 Duet 色值；浅色块混入深色保证可读。
+    /// 图标与强调色文字：色块本身（`swatch`）与 Duet 完全一致；这里再压深一档，让图标和色名在浅底上对比度不低于约 3:1。
     func foreground(for scheme: ColorScheme) -> Color {
         let base = duetRGB
         if scheme == .dark { return Self.mix(base, (1, 1, 1), 0.10) }
-        return isPastel ? Self.mix(base, (0.25, 0.20, 0.18), 0.45) : Self.mix(base, (0, 0, 0), 0.06)
+        return isPastel ? Self.mix(base, (0.25, 0.20, 0.18), 0.45) : Self.mix(base, (0, 0, 0), 0.22)
     }
 
     func wash(for scheme: ColorScheme) -> Color {
