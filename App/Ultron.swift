@@ -11551,6 +11551,13 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             )
             composedSections.append(instruction)
         }
+        if revisionContext == nil, raw.contains("频道"), !raw.contains(AssistantActions.instructionHeader) {
+            if composedSections.last?.hasPrefix(AssistantActions.instructionHeader) == true {
+                composedSections[composedSections.count - 1] += "\n" + AssistantActions.channelInstruction
+            } else {
+                composedSections.append(AssistantActions.instructionHeader + "\n" + AssistantActions.channelInstruction)
+            }
+        }
         var pendingReactionKeys: [String] = []
         if overrideText == nil,
            let reactionPayload = reactionStore.formattedPendingBlock(forSessionID: targetSessionID) {
@@ -14564,6 +14571,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
             let nextStatus: AssistantActionStatus
             switch action.kind {
+            case .createChannel(let title):
+                enterPendingChannel(
+                    PendingChannel(name: title, icon: "sparkles", tint: .vermilion, note: "", isPrimary: false)
+                )
+                nextStatus = .created
+                Haptics.success()
             case .completeReminder(let title):
                 switch await contextBridge.completeReminder(matchingTitle: title) {
                 case .completed:

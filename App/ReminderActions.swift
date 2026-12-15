@@ -24,6 +24,7 @@ struct AssistantAction: Identifiable, Equatable, Sendable {
         case completeReminder(title: String)
         case deleteReminder(title: String)
         case createReminder(title: String, dueDate: Date?, hasDueTime: Bool)
+        case createChannel(title: String)
     }
 
     let id: String
@@ -32,7 +33,7 @@ struct AssistantAction: Identifiable, Equatable, Sendable {
 
     var title: String {
         switch kind {
-        case .completeReminder(let title), .deleteReminder(let title):
+        case .completeReminder(let title), .deleteReminder(let title), .createChannel(let title):
             return title
         case .createReminder(let title, _, _):
             return title
@@ -78,6 +79,13 @@ enum AssistantActions {
     static let instructionHeader = "[本机操作说明]"
     static let maxActionsPerReply = 5
     static let maxRemindersInPrompt = 20
+    /// 消息里提到「频道」时附上；不能含空行，否则折叠不掉。
+    static let channelInstruction = """
+    用户要新开或创建频道时，你可以办到：知道主题后，在回复末尾输出下面的代码块，App 会让用户点一下确认再打开。主题还不清楚就先问一句。
+    ```ultron-action
+    {"type":"create_channel","title":"频道名"}
+    ```
+    """
 
     /// Extracts `ultron-action` fenced code blocks from an assistant reply and returns the cleaned display text + parsed actions.
     /// Unclosed `ultron-action` blocks during streaming are hidden completely; malformed JSON or unknown action types are ignored.
@@ -364,6 +372,10 @@ enum AssistantActions {
 
         let id = "\(index)-\(shortHash(rawBody))"
         switch rawType {
+        case "create_channel":
+            let name = String(rawTitle.drop(while: { $0 == "#" })).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+            return AssistantAction(id: id, rawBlock: rawBody, kind: .createChannel(title: name))
         case "complete_reminder":
             return AssistantAction(
                 id: id,
@@ -590,7 +602,7 @@ struct ReminderActionCardView: View {
         switch action.kind {
         case .completeReminder:
             return .jade
-        case .createReminder, .deleteReminder:
+        case .createReminder, .deleteReminder, .createChannel:
             return .vermilion
         }
     }
@@ -617,11 +629,15 @@ struct ReminderActionCardView: View {
             return "bell.badge"
         case .deleteReminder:
             return "trash"
+        case .createChannel:
+            return "number"
         }
     }
 
     private var headlineText: String {
         switch action.kind {
+        case .createChannel(let title):
+            return "新建频道：#\(title)"
         case .completeReminder(let title):
             return "勾掉提醒：\(status == nil ? matchedTitle ?? title : title)"
         case .deleteReminder(let title):

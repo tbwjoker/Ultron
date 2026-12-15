@@ -2484,7 +2484,11 @@ print("PASS reply bubbles")
         precondition(!chips.isEmpty && chips.count <= 3 && Set(chips.map(\.id)).count == chips.count, "chips must be deduped")
         precondition(chips == again)
         precondition(chips.allSatisfy { $0.label.count <= FollowUpEngine.maxLabelLength })
-        precondition(chips.map(\.id).contains("confirm-plan") || chips.map(\.id).contains("summarize-3"))
+        precondition(chips.map(\.id).contains("confirm-plan"))
+        precondition(FollowUpEngine.suggestions(for: "看你指的是哪一种：\n1. 新开一段对话，直接发送 /new\n2. 接一个新平台，告诉我就行。").isEmpty, "ordinary reply gets no chips")
+        let channel = AssistantActions.extract("开好了\n```ultron-action\n{\"type\":\"create_channel\",\"title\":\"#hermes\"}\n```")
+        precondition(channel.display == "开好了" && channel.actions.first?.kind == .createChannel(title: "hermes"))
+        precondition(!AssistantActions.channelInstruction.contains("\n\n"))
         var coldRuns: [Double] = []
         for _ in 0..<5 {
             FollowUpEngine.purgeCache()
