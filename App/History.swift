@@ -869,6 +869,8 @@ struct Conversation: Identifiable {
         return rows.compactMap { row in
             guard let id=(row["resolved_id"] as? String) ?? (row["id"] as? String) ?? (row["session_id"] as? String),
                   !id.isEmpty,(row["archived"] as? Bool ?? false)==archived,row["hidden"] as? Bool != true,
+                  // 定时任务每次运行都是独立会话，结果走任务页和推送，不当作频道列在侧栏（与 Duet 一致）；按会话 id 仍可打开。
+                  (row["source"] as? String)?.lowercased() != "cron",
                   seen.insert(id).inserted else {return nil}
             let time=(row["last_active_at"] as? Double) ?? (row["started_at"] as? Double)
             let date=time.flatMap{$0>0 ? Date(timeIntervalSince1970:$0):nil}
