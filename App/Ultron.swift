@@ -2995,12 +2995,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                                 }) { summary in
                                     ClarifyAnswerSummaryCard(summary: summary, palette: palette)
                                 }
-                                if line.id == lastLineID && !line.mine && !isSending {
-                                    Text("Ultron 是 AI，可能会出错。")
-                                        .font(.caption2)
-                                        .foregroundStyle(palette.tertiaryInk)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
                             }
                             // 同一方连续消息贴近（约 6pt），换人时留 16pt
                             .padding(.top, previousLineByID[line.id]?.mine == line.mine ? -10 : 0)
