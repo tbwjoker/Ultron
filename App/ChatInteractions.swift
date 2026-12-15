@@ -958,17 +958,20 @@ struct ThinkingCapsuleView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var framed = false
     /// Duet 实测时间线：先是小点加「正在准备」，弹出后 2.2s 文字淡出，胶囊 0.3s 收窄成三点起伏。
-    @State private var waiting = false
+    @State private var waitingSince: TimeInterval?
+
+    private var waiting: Bool { waitingSince != nil }
 
     var body: some View {
         HStack(spacing: 5) {
-            if waiting {
-                ThinkingWaveDots(palette: palette, reduceMotion: reduceMotion)
-                    .transition(.opacity)
-            } else {
-                PulseDot(color: .clay, size: 8)
-                    .matchedGeometryEffect(id: "thinking-dot", in: dotNamespace)
+            ThinkingWaveDots(
+                palette: palette,
+                reduceMotion: reduceMotion,
+                waitingSince: waitingSince,
+                dotNamespace: dotNamespace
+            )
 
+            if !waiting {
                 Text("正在准备")
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(palette.secondaryInk)
@@ -981,50 +984,85 @@ struct ThinkingCapsuleView: View {
         .padding(.leading, waiting ? 15 : 6)
         .padding(.trailing, waiting ? 15 : 13)
         .padding(.vertical, 14.2) // 总高 46pt，与 Duet 实测一致
+        .clipShape(Capsule())
         .background {
-            // Duet 的胶囊是纯色 5% 灰底，没有描边；出现时略微过冲再回弹。
+            // Duet 的胶囊是纯色 5% 灰底，没有描边；从约 18pt 小圆弹开并略微过冲回落。
             Capsule()
                 .fill(palette.ink.opacity(palette.isDark ? 0.09 : 0.05))
-                .scaleEffect(framed || reduceMotion ? 1 : 0.86, anchor: .leading)
+                .scaleEffect(
+                    x: framed || reduceMotion ? 1 : 0.17,
+                    y: framed || reduceMotion ? 1 : 0.4,
+                    anchor: .leading
+                )
                 .opacity(framed ? 1 : 0)
         }
-        .clipShape(Capsule())
         .padding(.top, 2)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(waiting ? "正在仔细思考" : "正在准备")
         .task {
             try? await Task.sleep(for: .seconds(0.3))
             guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.42, bounce: 0.3)) { framed = true }
+            withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.45, bounce: 0.25)) { framed = true }
             try? await Task.sleep(for: .seconds(2.2))
             guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .snappy(duration: 0.3)) { waiting = true }
+            withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .snappy(duration: 0.3)) {
+                waitingSince = Date.timeIntervalSinceReferenceDate
+            }
         }
     }
 }
 
 /// 三个 7pt 灰点依次起伏（Duet：缩放 .777、60% 黑、错相上抬）。
+/// 准备阶段只显示第一个陶土小点（保留「已读」旁飞入配对），进入等待后原地变灰缩小，右侧淡入另两点。
 private struct ThinkingWaveDots: View {
     let palette: UltronPalette
     let reduceMotion: Bool
+    let waitingSince: TimeInterval?
+    let dotNamespace: Namespace.ID
+
+    private static let dotSize: CGFloat = 7
+    private static let dotScale: CGFloat = 0.777
+
+    private var waiting: Bool { waitingSince != nil }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
-            let now = context.date.timeIntervalSinceReferenceDate
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !waiting || reduceMotion)) { context in
+            let elapsed = waitingSince.map { max(0, context.date.timeIntervalSinceReferenceDate - $0) } ?? 0
+            // 第一点从静止平滑并入波形，避免切入瞬间跳变。
+            let blend = reduceMotion ? 1.0 : min(1.0, elapsed / 0.25)
+            let wave0 = wave(at: elapsed, index: 0)
+
             HStack(spacing: 4.5) {
-                ForEach(0..<3, id: \.self) { idx in
-                    let raw = 0.5 + 0.5 * sin(2 * Double.pi / 1.2 * now - Double(idx) * 0.9)
-                    let wave = reduceMotion ? 0.5 : raw * raw
-                    Circle()
-                        .fill(palette.ink.opacity(0.6))
-                        .frame(width: 7, height: 7)
-                        .scaleEffect(0.777)
-                        .opacity(0.45 + 0.55 * wave)
-                        .offset(y: -3.5 * wave)
+                PulseDot(
+                    color: waiting ? palette.ink.opacity(0.6) : .clay,
+                    size: waiting ? Self.dotSize * Self.dotScale : 8,
+                    active: !waiting
+                )
+                .frame(width: waiting ? Self.dotSize : 17.6, height: 17.6)
+                .matchedGeometryEffect(id: "thinking-dot", in: dotNamespace)
+                .opacity(waiting ? (1.0 - blend + blend * (0.45 + 0.55 * wave0)) : 1.0)
+                .offset(y: waiting ? (-4.5 * wave0 * blend) : 0)
+
+                if waiting {
+                    ForEach(1..<3, id: \.self) { idx in
+                        let w = wave(at: elapsed, index: idx)
+                        Circle()
+                            .fill(palette.ink.opacity(0.6))
+                            .frame(width: Self.dotSize, height: Self.dotSize)
+                            .scaleEffect(Self.dotScale)
+                            .opacity(0.45 + 0.55 * w)
+                            .offset(y: -4.5 * w)
+                            .transition(.opacity)
+                    }
                 }
             }
             .frame(height: 17.6)
         }
+    }
+
+    private func wave(at elapsed: TimeInterval, index: Int) -> Double {
+        let raw = 0.5 + 0.5 * sin(2 * Double.pi / 1.2 * elapsed - Double.pi / 2 - Double(index) * 0.9)
+        return reduceMotion ? 0.5 : raw * raw
     }
 }
 
@@ -1100,7 +1138,7 @@ struct ReadBylineText: View {
 // MARK: - Row Grow-In (Duet wait-bubble morph / expand-rows)
 
 /// 用一块遮罩从起始尺寸长到整行：回复从思考胶囊的大小（约 61×36）长成气泡，
-/// 自己发的消息从高度 0 展开（宽度不变）。遮罩锚在气泡所属的一侧，内容稍晚淡入。
+/// 自己发的消息从高度 0 展开（宽度不变）。宽度先按 easeOut 快速到位，高度随进度慢展；遮罩锚在气泡所属的一侧，内容稍晚淡入。
 struct RowGrowModifier: ViewModifier, Animatable {
     var progress: Double
     var anchor: Alignment
@@ -1115,11 +1153,12 @@ struct RowGrowModifier: ViewModifier, Animatable {
 
     func body(content: Content) -> some View {
         let p = max(0, progress)
+        let wp = 1 - pow(1 - min(1, p * 2.2), 3)
         content
             .opacity(min(1, max(0, (p - 0.4) / 0.4)))
             .mask(alignment: anchor) {
                 GeometryReader { g in
-                    let w = (startWidth ?? g.size.width) + (g.size.width - (startWidth ?? g.size.width)) * p
+                    let w = (startWidth ?? g.size.width) + (g.size.width - (startWidth ?? g.size.width)) * wp
                     let h = startHeight + (g.size.height - startHeight) * p
                     RoundedRectangle(cornerRadius: 19, style: .continuous)
                         .frame(width: max(0, w), height: max(0, h))

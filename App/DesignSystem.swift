@@ -309,8 +309,8 @@ enum UltronMotion {
     static let drawerRowFade = Animation.easeOut(duration: 0.10)
 
     /// Message row float-in spring
-    // 回复长成气泡约 0.4s，对齐 Duet 实测。
-    static let messageIn = Animation.spring(response: 0.42, dampingFraction: 0.78)
+    // 高度约 0.7s 稳定，对齐 Duet 实测。
+    static let messageIn = Animation.spring(response: 0.5, dampingFraction: 0.85)
 
     /// Floating chrome appear/dismiss (scroll-to-bottom button, numeric badges)
     static let chrome = Animation.spring(response: 0.30, dampingFraction: 0.78)
