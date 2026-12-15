@@ -3100,7 +3100,7 @@ enum UltronDeepLink: Equatable, Sendable {
             }
             .contentMargins(.bottom, 146, for: .scrollContent)
             .ultronScrollEdgeSoft(.top)
-            .modifier(BottomScrollAnchorModifier(bottomAligned: !lines.isEmpty))
+            .modifier(BottomScrollAnchorModifier())
             .modifier(ConversationHorizontalPanModifier(
                 enabled: selectedTab == .chat && !showHistory && !isShowingChannelHome && !lines.isEmpty && !isReplyFocusActive && longPressTarget == nil,
                 reveal: timestampReveal,
@@ -15498,14 +15498,12 @@ private struct ScrollBottomTracker: ViewModifier {
 // MARK: - Bottom Size-Change Scroll Anchor (iOS 18+ / macOS 15+)
 
 private struct BottomScrollAnchorModifier: ViewModifier {
-    /// 消息不满一屏时也贴着输入框（空状态页仍在顶部）。
-    let bottomAligned: Bool
-
     func body(content: Content) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
             content
                 .defaultScrollAnchor(.bottom, for: .sizeChanges)
-                .defaultScrollAnchor(bottomAligned ? .bottom : .top, for: .alignment)
+                // 消息不满一屏时从顶部往下排，和 Duet 一致；贴底会让短对话悬在半空，数据到达时锚点切换还可能把内容推出可视区。
+                .defaultScrollAnchor(.top, for: .alignment)
         } else {
             content
         }
