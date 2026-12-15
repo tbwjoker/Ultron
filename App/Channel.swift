@@ -834,6 +834,8 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
 
     private let wsLock = NSLock()
     private var invalidated = false
+    /// 底层 URLSession 已作废：再往上面建任务系统会直接 abort。
+    private var retired = false
     private var pendingHandshakes: [Int: CheckedContinuation<Void, Error>] = [:]
     private var activeSockets: [Int: DirectWebSocket] = [:]
 
@@ -956,7 +958,7 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await transfer(request)
         } catch {
             throw GateError.unavailable
         }
@@ -978,6 +980,36 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         return data
     }
 
+    /// 在锁内建任务，和作废互斥。
+    private func transfer(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        final class Box: @unchecked Sendable { var task: URLSessionDataTask? }
+        let box = Box()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                wsLock.lock()
+                guard !retired else {
+                    wsLock.unlock()
+                    continuation.resume(throwing: GateError.unavailable)
+                    return
+                }
+                let task = session.dataTask(with: request) { data, response, error in
+                    if let data, let response {
+                        continuation.resume(returning: (data, response))
+                    } else {
+                        continuation.resume(throwing: error ?? GateError.unavailable)
+                    }
+                }
+                box.task = task
+                let cancelled = Task.isCancelled
+                wsLock.unlock()
+                task.resume()
+                if cancelled { task.cancel() }
+            }
+        } onCancel: {
+            wsLock.withLock { box.task }?.cancel()
+        }
+    }
+
     func openWebSocket(bearer: String, ticket: String) async throws -> DirectWebSocket {
         guard !bearer.isEmpty, !ticket.isEmpty else {
             throw GateError.unavailable
@@ -997,7 +1029,9 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         request.timeoutInterval = 20
         request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
 
-        let wsTask = session.webSocketTask(with: request)
+        guard let wsTask = wsLock.withLock({ retired ? nil : session.webSocketTask(with: request) }) else {
+            throw GateError.unavailable
+        }
         wsTask.maximumMessageSize = Self.maxBytes
         let taskID = wsTask.taskIdentifier
 
@@ -1063,6 +1097,7 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
         let sockets: [DirectWebSocket]
         wsLock.lock()
         invalidated = true
+        retired = true
         handshakes = Array(pendingHandshakes.values)
         pendingHandshakes.removeAll()
         sockets = Array(activeSockets.values)
@@ -1080,6 +1115,7 @@ final class DirectMTLSChannel: NSObject, URLSessionDelegate, URLSessionTaskDeleg
 
     /// Retires the underlying URLSession for future requests without terminating an already-active WebSocket immediately.
     func detachForNetworkChange() {
+        wsLock.withLock { retired = true }
         session.finishTasksAndInvalidate()
     }
 

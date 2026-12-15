@@ -1533,6 +1533,10 @@ final class Fixture {
             )
         )
         precondition(httpsPinnedChannel.baseURL.absoluteString == "https://hermes.example.com")
+        // 作废后的通道发请求 / 开 WebSocket 只能报错，不能让系统 abort
+        httpsPinnedChannel.detachForNetworkChange()
+        do { _ = try await httpsPinnedChannel.call("/api/status"); fatalError("expected unavailable") } catch GateError.unavailable {}
+        do { _ = try await httpsPinnedChannel.openWebSocket(bearer: "b", ticket: "t"); fatalError("expected unavailable") } catch GateError.unavailable {}
         httpsPinnedChannel.invalidate()
 
         for badOptionalCfg in [
