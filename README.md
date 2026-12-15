@@ -1,6 +1,6 @@
 # Ultron
 
-用 SwiftUI 写的个人 AI 助理客户端，连接**自己托管的 [Hermes Agent](https://hermes-agent.nousresearch.com/)**。支持 iPhone、iPad 和 Apple Silicon Mac。
+**对 Claude Duet 的一次模仿**：用 SwiftUI 写的个人 AI 助理客户端，界面和交互照着 Duet 实际使用时的样子还原，后端换成**自己托管的 [Hermes Agent](https://hermes-agent.nousresearch.com/)**。支持 iPhone、iPad 和 Apple Silicon Mac。
 
 > **状态：已结案（2026-12-15），不再维护。** 代码按现状公开，供参考或自行修改，不保证能直接用，也不接受功能请求。
 
@@ -10,7 +10,7 @@
 
 ## 它做什么
 
-一个想做成 Claude Duet / ChatGPT Dots 那样“会主动找你”的私人助理，但数据和模型都在自己的服务器上：
+目标是做成 Claude Duet / ChatGPT Dots 那样“会主动找你”的私人助理，但数据和模型都在自己的服务器上。这是模仿作品，不是 Duet 的官方客户端或兼容实现：
 
 - **对话**：经 HTTPS（可选 mTLS 客户端证书）直连 Hermes 网关，Authentik OIDC（PKCE）登录；频道、历史会话、记忆、协作文档。
 - **审批与追问**：网关发出的 `approval.request`、`clarify.request` 在对话里显示为卡片，点一下回复。
@@ -72,7 +72,7 @@ open PersonalAssistant.xcodeproj
 - **真机验证不完整**：审批卡、提醒事项写入等在模拟器里跑通，没有全部在真机对真实后端验证过。
 - 消息单帧上限 4 MiB；不展示模型内部推理原文。
 - 云端桌面接管、浏览器查看器、手机数据由服务端主动请求这几项没做。
-- 界面大量参照 Claude Duet 的观感，是靠截图和实机观察还原，细节不会完全一致。
+- 界面、配色、交互是对 Claude Duet 的模仿，靠实际使用和截图观察还原，细节不会完全一致；也不包含 Duet 的任何代码或资源。
 
 ## 为什么结案
 
