@@ -4,9 +4,9 @@
 
 > **状态：已结案（2026-12-15），不再维护。** 代码按现状公开，供参考或自行修改，不保证能直接用，也不接受功能请求。
 
-<img src="Preview.png" width="260" alt="对话（示例数据）"> <img src="History.png" width="260" alt="最近对话（示例数据）">
+<img src="docs/screenshots/chat.png" width="200" alt="对话"> <img src="docs/screenshots/tasks.png" width="200" alt="任务页"> <img src="docs/screenshots/document.png" width="200" alt="协作文档"> <img src="docs/screenshots/notes.png" width="200" alt="文档与记忆">
 
-*截图是早期模拟器里的示例数据，界面与当前源码有出入。*
+*截图来自 build 48 的内置预览场景，里面都是示例数据。*
 
 ## 它做什么
 
