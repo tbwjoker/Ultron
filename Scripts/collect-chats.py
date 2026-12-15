@@ -4,7 +4,8 @@
 # ///
 """把本机 Claude Code / Codex / Antigravity 对话整理成脱敏后的 Markdown，供 Hermes 检索。
 
-只取用户说的话和每轮最终回答，不取工具输出。只写本机目录，不联网。
+只收 Claude 和 Antigravity 侧栏里还在的对话（Codex 收未归档的），只取用户说的话和每轮最终回答，
+不取工具输出。只写本机目录，不联网。
 用法：uv run Scripts/collect-chats.py [--days 30] [--exclude 关键词]... [--out 目录] [--selftest]
 """
 import argparse
@@ -131,18 +132,36 @@ def antigravity_turns(path):
     return turns
 
 
-def antigravity_index(root):
-    """对话 id -> (项目目录, 是否子代理)。"""
+def live_ids(accounts):
+    """当前账号侧栏里未归档会话的 CLI 会话 id；最近有活动的账号目录算当前账号。"""
+    if not accounts:
+        return set()
+    current = max(accounts, key=lambda sessions: max(d.get("lastActivityAt", 0) for d in sessions))
+    return {i for d in current if not d.get("isArchived")
+            for i in [d.get("cliSessionId"), *(d.get("priorCliSessionIds") or [])] if i}
+
+
+def claude_sidebar():
+    accounts = collections.defaultdict(list)
+    for path in glob.glob(f"{HOME}/Library/Application Support/Claude*/claude-code-sessions/*/*/local_*.json"):
+        with open(path) as f:
+            accounts[os.path.dirname(path)].append(json.load(f))
+    return live_ids(list(accounts.values()))
+
+
+def antigravity_sidebar(root):
+    """对话 id -> 项目目录。只含 App 里建的顶层对话，不含 CLI 派活和子代理。"""
     import sqlite3
     db = f"{root}/conversation_summaries.db"
     if not os.path.exists(db):
         return {}
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    rows = con.execute("select conversation_id, workspace_uris, parent_conversation_id from conversation_summaries")
+    rows = con.execute("select conversation_id, workspace_uris from conversation_summaries "
+                       "where ifnull(source, '') = '' and ifnull(parent_conversation_id, '') = ''")
     index = {}
-    for cid, uris, parent in rows:
+    for cid, uris in rows:
         found = re.search(r"file://([^\"\],\s]+)", uris or "")
-        index[cid] = (urllib.parse.unquote(found.group(1)) if found else "", bool(parent))
+        index[cid] = urllib.parse.unquote(found.group(1)) if found else ""
     con.close()
     return index
 
@@ -152,25 +171,19 @@ def conversations(since):
     def recent(pattern):
         return [p for p in glob.glob(pattern, recursive=True) if os.path.getmtime(p) >= since]
 
+    sidebar = claude_sidebar()
     for path in recent(f"{HOME}/.claude/projects/*/*.jsonl"):
-        project, turns = claude_turns(path)
-        yield "claude", project, os.path.basename(path)[:-6], turns
-    for path in recent(f"{HOME}/.codex/*sessions/**/*.jsonl"):
+        cid = os.path.basename(path)[:-6]
+        if cid in sidebar:
+            project, turns = claude_turns(path)
+            yield "claude", project, cid, turns
+    for path in recent(f"{HOME}/.codex/sessions/**/*.jsonl"):
         project, turns = codex_turns(path)
         yield "codex", project, path[-42:-6], turns
-    for name in ("antigravity", "antigravity-cli"):
-        root = f"{HOME}/.gemini/{name}"
-        index = antigravity_index(root)
-        for path in recent(f"{root}/brain/*/.system_generated/logs/transcript.jsonl"):
-            cid = path.split("/brain/")[1].split("/")[0]
-            project, is_child = index.get(cid, ("", False))
-            if is_child:
-                continue
-            turns = antigravity_turns(path)
-            # shortcut: CLI 里只有一轮的基本是 agy -p 派活，按此跳过；真人单轮提问会一起丢掉
-            if name == "antigravity-cli" and sum(who == "我" for who, _, _ in turns) < 2:
-                continue
-            yield name, project, cid, turns
+    root = f"{HOME}/.gemini/antigravity"
+    for cid, project in antigravity_sidebar(root).items():
+        for path in recent(f"{root}/brain/{cid}/.system_generated/logs/transcript.jsonl"):
+            yield "antigravity", project, cid, antigravity_turns(path)
 
 
 def render(turns, seen, since=""):
@@ -207,6 +220,9 @@ def selftest():
     assert render([("我", "旧", "2026-01-01")], set(), "2026-02-01") == []
     assert "token" in redact("这个 token 过期逻辑在 auth.py")
     assert "abcdef123456" not in redact("token=abcdef123456")
+    old = [{"cliSessionId": "a", "lastActivityAt": 1}]
+    new = [{"cliSessionId": "b", "priorCliSessionIds": ["b0"], "lastActivityAt": 2}, {"cliSessionId": "c", "isArchived": True}]
+    assert live_ids([old, new]) == {"b", "b0"} and live_ids([]) == set()
     print("selftest ok")
 
 
