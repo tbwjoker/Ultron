@@ -7,6 +7,8 @@ import UIKit
 
 extension Color {
     static let vermilion = Color(red: 0.725, green: 0.361, blue: 0.251)
+    /// 等待小点用的浅陶土色（Duet 的 --cds-clay #d97757）；vermilion 是文字用的深一档。
+    static let clay = Color(red: 0.851, green: 0.467, blue: 0.341)
     static let jade = Color(red: 0.23, green: 0.43, blue: 0.395)
     static let amberWarm = Color(red: 0.78, green: 0.49, blue: 0.16)
 }

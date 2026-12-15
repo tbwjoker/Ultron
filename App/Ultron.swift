@@ -4584,7 +4584,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             case .sending, .read:
                 HStack(spacing: 2) {
                     if holdsDot {
-                        PulseDot(color: .vermilion, size: 5)
+                        PulseDot(color: .clay, size: 5)
                             .matchedGeometryEffect(id: "thinking-dot", in: thinkingDotNS)
                     }
                     Text(receipt == .read ? "已读" : "发送中…")

@@ -961,7 +961,7 @@ struct ThinkingCapsuleView: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            PulseDot(color: .vermilion, size: 7)
+            PulseDot(color: .clay, size: 8)
                 .matchedGeometryEffect(id: "thinking-dot", in: dotNamespace)
 
             Text(label)
@@ -970,16 +970,17 @@ struct ThinkingCapsuleView: View {
                 .id(label)
                 .transition(reduceMotion ? .opacity : .push(from: .bottom))
                 .opacity(framed ? 1 : 0)
-                .offset(y: framed || reduceMotion ? 0 : 4)
+                // Duet 的文字是从点那一侧横着滑出来的，不是从下面冒出来。
+                .offset(x: framed || reduceMotion ? 0 : -10)
         }
         .padding(.leading, 6)
         .padding(.trailing, 13)
         .padding(.vertical, 4)
         .background {
+            // Duet 的胶囊是纯色 5% 灰底，没有描边；出现时略微过冲再回弹。
             Capsule()
-                .fill(palette.surface.opacity(palette.isDark ? 0.80 : 0.94))
-                .overlay(Capsule().stroke(palette.hairline.opacity(0.95), lineWidth: 0.7))
-                .scaleEffect(framed || reduceMotion ? 1 : 0.4, anchor: .leading)
+                .fill(palette.ink.opacity(palette.isDark ? 0.09 : 0.05))
+                .scaleEffect(framed || reduceMotion ? 1 : 0.86, anchor: .leading)
                 .opacity(framed ? 1 : 0)
         }
         .clipShape(Capsule())
@@ -988,7 +989,7 @@ struct ThinkingCapsuleView: View {
         .accessibilityLabel(label)
         .task {
             try? await Task.sleep(for: .seconds(0.3))
-            withAnimation(.easeOut(duration: 0.22)) { framed = true }
+            withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.42, bounce: 0.3)) { framed = true }
             try? await Task.sleep(for: .seconds(1.8))
             guard !Task.isCancelled else { return }
             withAnimation(.snappy(duration: 0.3)) { label = "正在仔细思考" }
