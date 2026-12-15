@@ -2478,9 +2478,9 @@ print("PASS reply bubbles")
         bullets += "要不要我按这个顺序帮你排进明天上午？"
         FollowUpEngine.purgeCache()
         var chips: [FollowUpChip] = []
-        let cold = elapsedMs { chips = FollowUpEngine.suggestions(for: bullets, channelName: "项目", hasTodaySchedule: true) }
+        let cold = elapsedMs { chips = FollowUpEngine.suggestions(for: bullets, channelName: "项目") }
         var again: [FollowUpChip] = []
-        let warm = elapsedMs { again = FollowUpEngine.suggestions(for: bullets, channelName: "项目", hasTodaySchedule: true) }
+        let warm = elapsedMs { again = FollowUpEngine.suggestions(for: bullets, channelName: "项目") }
         precondition(!chips.isEmpty && chips.count <= 3 && Set(chips.map(\.id)).count == chips.count, "chips must be deduped")
         precondition(chips == again)
         precondition(chips.allSatisfy { $0.label.count <= FollowUpEngine.maxLabelLength })
@@ -2488,7 +2488,7 @@ print("PASS reply bubbles")
         var coldRuns: [Double] = []
         for _ in 0..<5 {
             FollowUpEngine.purgeCache()
-            coldRuns.append(elapsedMs { _ = FollowUpEngine.suggestions(for: bullets, channelName: "项目", hasTodaySchedule: true) })
+            coldRuns.append(elapsedMs { _ = FollowUpEngine.suggestions(for: bullets, channelName: "项目") })
         }
         let coldMedian = coldRuns.sorted()[2]
         // Unoptimized (-Onone) probe build ceiling; optimized builds measure ~0.13-0.18 ms (target < 0.5 ms).

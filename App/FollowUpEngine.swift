@@ -47,18 +47,17 @@ enum FollowUpEngine {
     /// Results are memoized, so re-rendering the same reply performs zero analysis.
     static func suggestions(
         for replyText: String,
-        channelName: String? = nil,
-        hasTodaySchedule: Bool = false
+        channelName: String? = nil
     ) -> [FollowUpChip] {
         let window = AnalysisWindow(replyText)
         var hasher = Hasher()
         hasher.combine(window.head)
         hasher.combine(window.tail)
-        let key = "\(hasher.finalize())|\(replyText.utf8.count)|\(channelName ?? "")|\(hasTodaySchedule ? 1 : 0)" as NSString
+        let key = "\(hasher.finalize())|\(replyText.utf8.count)|\(channelName ?? "")" as NSString
         if let hit = cache.object(forKey: key) {
             return hit.chips
         }
-        let computed = computeSuggestions(window: window, channelName: channelName, hasTodaySchedule: hasTodaySchedule)
+        let computed = computeSuggestions(window: window, channelName: channelName)
         cache.setObject(ChipBox(computed), forKey: key)
         return computed
     }
@@ -88,18 +87,9 @@ enum FollowUpEngine {
         "方案一", "方案二", "方案 1", "方案 2", "方案a", "方案b", "对比", "优缺点", "选项", "两种做法"
     ]
     private static let draftKeywords = [
-        "文案", "草稿", "回复如下", "可以这样回复", "可以这样说", "直接发送", "邮件正文",
-        "婉拒", "致谢", "邀请函", "通知如下", "消息草稿", "发给对方"
+        "文案", "草稿", "回复如下", "可以这样回复", "可以这样说", "邮件正文", "通知如下", "消息草稿"
     ]
-    private static let scheduleKeywords = [
-        "日程", "空闲", "时段", "安排", "会议", "明早", "今晚", "今明", "上午", "下午",
-        "时间表", "节奏", "晨报", "周报", "提醒事项"
-    ]
-    private static let debugKeywords = ["报错", "异常", "排查", "修复步骤", "命令", "脚本", "配置项", "接口返回"]
-    private static let proposalKeywords = [
-        "是否需要", "要不要", "需要我帮你", "你更倾向", "你想先", "可以按这个",
-        "如果你确认", "确认一下", "你看这样", "选哪一个", "选哪个"
-    ]
+    private static let proposalKeywords = ["是否需要", "要不要", "需要我帮你", "可以按这个", "如果你确认", "你看这样"]
     private static let greetingKeywords = ["你好", "您好", "感谢", "抱歉", "不好意思", "辛苦"]
 
     /// Keyword tables pre-encoded once as lowercased UTF-8 so every scan is a raw `memmem` byte search
@@ -107,8 +97,6 @@ enum FollowUpEngine {
     private static let checklistBytes = utf8Table(checklistKeywords)
     private static let comparisonBytes = utf8Table(comparisonKeywords)
     private static let draftBytes = utf8Table(draftKeywords)
-    private static let scheduleBytes = utf8Table(scheduleKeywords)
-    private static let debugBytes = utf8Table(debugKeywords + ["```"])
     private static let proposalBytes = utf8Table(proposalKeywords)
     private static let greetingBytes = utf8Table(greetingKeywords)
 
@@ -164,8 +152,7 @@ enum FollowUpEngine {
 
     private static func computeSuggestions(
         window: AnalysisWindow,
-        channelName: String?,
-        hasTodaySchedule: Bool
+        channelName: String?
     ) -> [FollowUpChip] {
         let trimmed = window.trimmed
         guard trimmed.prefix(4).count >= 4 else { return [] }
@@ -190,20 +177,11 @@ enum FollowUpEngine {
         let bulletCount = lines.reduce(into: 0) { count, line in
             if count < 2, isListLine(line) { count += 1 }
         }
-        let hasChecklist = bulletCount >= 2 || has(checklistBytes)
+        let hasChecklist = bulletCount >= 2 && has(checklistBytes)
         let hasComparison = has(comparisonBytes)
-        let hasQuestion: Bool = {
-            if tailText.hasSuffix("?") || tailText.hasSuffix("？") { return true }
-            if let lastLine = tailLines.last, lastLine.contains("？") || lastLine.contains("?") { return true }
-            return has(proposalBytes)
-        }()
+        let hasProposal = has(proposalBytes)
         let hasDraftCopy = has(draftBytes)
             || (has(greetingBytes) && lines.contains { $0.hasPrefix("> ") || $0.hasPrefix("「") || $0.hasPrefix("“") })
-        let hasScheduleSignals = has(scheduleBytes)
-        let hasCodeOrDebug = has(debugBytes)
-        let isLongReply = hasMore(trimmed, than: 260)
-        let isMediumReply = hasMore(trimmed, than: 120)
-        let isTaskWorthy = hasMore(trimmed, than: 35)
 
         var chips: [FollowUpChip] = []
         var seenIDs = Set<String>()
@@ -230,14 +208,14 @@ enum FollowUpEngine {
             )
         }
 
-        // 2. Questions, options, or pending proposals -> one-tap decision
+        // 2. A choice or a pending proposal -> one-tap decision
         if hasComparison {
             appendChip(
                 "pick-best",
                 label: "帮我直接选最优",
                 action: .sendPrompt("结合我的情况，直接告诉我你最推荐哪一个，以及一句理由。")
             )
-        } else if hasQuestion {
+        } else if hasProposal {
             appendChip(
                 "confirm-plan",
                 label: "好的，按这个来",
@@ -245,83 +223,13 @@ enum FollowUpEngine {
             )
         }
 
-        // 3. Long reply -> crisp 3-bullet distillation
-        if isLongReply {
-            appendChip(
-                "summarize-3",
-                label: "提炼成 3 条要点",
-                action: .sendPrompt("帮我提炼成 3 条要点，结论先行。")
-            )
-        }
-
-        // 4. Schedule / time planning -> slot into today's free blocks or compact timeline
-        if hasScheduleSignals {
-            if hasTodaySchedule {
-                appendChip(
-                    "slot-today",
-                    label: "排进今天空闲时段",
-                    action: .sendPrompt("结合我今天的日程空档，帮我排进合适的空闲时段。")
-                )
-            } else {
-                appendChip(
-                    "timeline-list",
-                    label: "整理成时间清单",
-                    action: .sendPrompt("按时间顺序列成一份精简清单，只留关键节点。")
-                )
-            }
-        }
-
-        // 5. Actionable checklist / steps -> direct local task creation
-        if hasChecklist || hasScheduleSignals {
+        // 3. An explicit checklist -> local task. Most replies get no chips at all.
+        if hasChecklist {
             let draft = extractTaskDraft(from: headText, lines: headLines, channelName: channelName)
             appendChip(
                 "create-task",
                 label: "转为一条任务",
                 action: .createTask(title: draft.title, note: draft.note)
-            )
-        }
-
-        // 6. Code / technical troubleshooting -> minimal verification path
-        if hasCodeOrDebug {
-            appendChip(
-                "minimal-verify",
-                label: "给最小可验证步骤",
-                action: .sendPrompt("请给我最小可验证步骤，只保留必须执行的动作。")
-            )
-        }
-
-        // 7. Fill remaining slots to always deliver 2–3 calm, useful follow-ups
-        if chips.count < 2 {
-            if isMediumReply {
-                appendChip(
-                    "summarize-3",
-                    label: "提炼成 3 条要点",
-                    action: .sendPrompt("帮我提炼成 3 条要点，结论先行。")
-                )
-            }
-            if !seenIDs.contains("create-task"), isTaskWorthy {
-                let draft = extractTaskDraft(from: headText, lines: headLines, channelName: channelName)
-                appendChip(
-                    "create-task",
-                    label: "转为一条任务",
-                    action: .createTask(title: draft.title, note: draft.note)
-                )
-            }
-        }
-
-        if chips.count < 2 {
-            appendChip(
-                "another-angle",
-                label: "再换个角度看看",
-                action: .sendPrompt("换个角度再帮我梳理一次，重点看容易忽略的地方。")
-            )
-        }
-
-        if chips.count < 2 {
-            appendChip(
-                "add-context",
-                label: "补充一点背景",
-                action: .prefillInput("补充一下背景：")
             )
         }
 

@@ -1123,11 +1123,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         }.count
     }
 
-    private var hasTodayScheduleContext: Bool {
-        contextBridge.calendarAccess == .authorized
-            && (contextBridge.snapshot?.todayEvents.isEmpty == false)
-    }
-
     private func hasSemanticDot(for tab: MainTab) -> Bool {
         switch tab {
         case .chat:
@@ -7833,8 +7828,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         cachedFollowUpLineID = last.id
         cachedFollowUpChips = FollowUpEngine.suggestions(
             for: suggestionSource,
-            channelName: currentTitle,
-            hasTodaySchedule: hasTodayScheduleContext
+            channelName: currentTitle
         )
     }
 
