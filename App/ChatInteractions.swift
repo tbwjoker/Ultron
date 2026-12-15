@@ -1077,3 +1077,23 @@ struct TypingIndicatorBubble: View {
         return raw * raw
     }
 }
+
+// MARK: - Read Byline Pulse (Duet byline-sent-pulse)
+
+/// 「已读」出现时先用强调色亮一下（0.9s 淡回原色），并轻轻弹一下（0.28s）。
+struct ReadBylineText: View {
+    let palette: UltronPalette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var settled = false
+    @State private var bumped = true
+
+    var body: some View {
+        Text("已读")
+            .foregroundStyle(settled ? palette.tertiaryInk : Color(red: 0.09, green: 0.34, blue: 0.67))
+            .scaleEffect(bumped && !reduceMotion ? 1.08 : 1)
+            .onAppear {
+                withAnimation(.easeOut(duration: 0.9)) { settled = true }
+                withAnimation(.spring(duration: 0.28, bounce: 0.4)) { bumped = false }
+            }
+    }
+}

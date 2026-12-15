@@ -4587,7 +4587,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         PulseDot(color: .clay, size: 5)
                             .matchedGeometryEffect(id: "thinking-dot", in: thinkingDotNS)
                     }
-                    Text(receipt == .read ? "已读" : "发送中…")
+                    if receipt == .read {
+                        ReadBylineText(palette: palette)
+                    } else {
+                        Text("发送中…")
+                    }
                 }
                 .foregroundStyle(palette.tertiaryInk)
             case .deliveredThinking:
