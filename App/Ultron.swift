@@ -846,6 +846,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
     @State private var archivingConversationID: String?
     @State private var activeTurnTask: Task<Void, Never>?
     @State private var activeTurnGeneration = 0
+    /// 引用类型：每个增量写进来不会让根视图重算。
+    @State private var streamTail = StreamTailBox()
     @State private var activeReplyQuote: ReplyQuoteContext?
     @State private var longPressTarget: MessageLongPressTarget?
     @State private var selectableTextItem: SelectableTextItem?
@@ -1396,6 +1398,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 if !last.steps.isEmpty {
                     return "正在处理"
                 }
+                return "正在撰写"
             }
             return "正在仔细思考"
         }
@@ -1407,8 +1410,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
 
     private var centerMarkMode: MarkMode {
         if isSending {
-            let hasReplyText = (lines.last?.mine == false) && !(lines.last?.text.isEmpty ?? true)
-            return hasReplyText ? .streaming : .thinking
+            return lines.last?.mine == false ? .streaming : .thinking
         }
         switch syncState {
         case .syncing(let silent) where !silent:
@@ -3128,7 +3130,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
             .onChange(of: lines.last?.text) { _, _ in
                 if scrollBox.pinnedToBottom && !scrollBox.userDragging {
-                    scrollToBottom(scroll, animated: false)
+                    scrollToBottom(scroll, animated: isSending)
                 } else if !scrollBox.metrics.isNearBottom && lines.last?.mine == false {
                     if !hasUnreadBelowBottom {
                         UltronMotion.perform(UltronMotion.chrome, reduceMotion: reduceMotion) {
@@ -3140,6 +3142,11 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
             .onChange(of: lines.last?.steps.count) { _, _ in
                 if scrollBox.pinnedToBottom && !scrollBox.userDragging {
+                    scrollToBottom(scroll, animated: true)
+                }
+            }
+            .onChange(of: cachedFollowUpLineID) { _, id in
+                if id != nil, scrollBox.pinnedToBottom, !scrollBox.userDragging {
                     scrollToBottom(scroll, animated: true)
                 }
             }
@@ -3823,6 +3830,8 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             ? (chipDocs.first?.title ?? assistantMemo.displayText)
             : cleanProse
 
+        let bubbles = ReplyBubbles.split(cleanProse)
+
         VStack(alignment: .leading, spacing: 10) {
             if let rev = revisionHeader {
                 documentThreadHeader(
@@ -3854,8 +3863,12 @@ private enum ContextChipPreviewTarget: String, Identifiable {
             }
 
             if showBubbleContent {
+                VStack(alignment: .leading, spacing: 6) {
+                // 每段按序号固定身份，新段落出现时旧气泡不换内容（否则动画里两段重叠）
+                ForEach(0..<max(bubbles.count, 1), id: \.self) { index in
+                let isLastBubble = index >= bubbles.count - 1
                 VStack(alignment: .leading, spacing: 10) {
-                    if !streamingThis && chipDocs.isEmpty && !linkedTasks.isEmpty {
+                    if isLastBubble && !streamingThis && chipDocs.isEmpty && !linkedTasks.isEmpty {
                         FlowChipLayout(horizontalSpacing: 10, verticalSpacing: 6) {
                             ForEach(linkedTasks) { task in
                                 inlineTaskLinkChip(task: task)
@@ -3863,10 +3876,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         }
                     }
 
-                    if !cleanProse.isEmpty {
+                    if bubbles.indices.contains(index) {
                         AssistantBubbleContent(
-                            text: cleanProse,
-                            plain: streamingThis,
+                            text: bubbles[index],
                             palette: palette,
                             showCopyFeedback: { showToast($0) }
                         )
@@ -3877,7 +3889,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             .foregroundStyle(palette.secondaryInk)
                     }
 
-                    if streamingThis, let streamingDoc = split.streamingDoc {
+                    if isLastBubble, streamingThis, let streamingDoc = split.streamingDoc {
                         StreamingDocumentPillView(
                             title: streamingDoc.title,
                             kind: streamingDoc.kind,
@@ -3886,7 +3898,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .leading)))
                     }
 
-                    if !streamingThis && !chipDocs.isEmpty {
+                    if isLastBubble && !streamingThis && !chipDocs.isEmpty {
                         FlowChipLayout(horizontalSpacing: 12, verticalSpacing: 6) {
                             ForEach(linkedTasks) { task in
                                 inlineTaskLinkChip(task: task)
@@ -3901,18 +3913,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         }
                     }
                 }
-                .foregroundStyle(palette.ink)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(
-                    palette.aiBubbleSurface,
-                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-                )
+                .modifier(AssistantBubbleSurface(palette: palette))
+                }
+                }
                 .background(RowFrameObserver(lineID: line.id, registry: rowFrameRegistry))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .stroke(palette.aiBubbleBorder, lineWidth: 0.6)
-                )
                 .overlay(alignment: .bottomLeading) {
                     if let reaction {
                         MessageReactionBadge(emoji: reaction, palette: palette) {
@@ -3986,7 +3990,9 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 #endif
                 .padding(.trailing, 12)
                 .padding(.bottom, reaction != nil ? 12 : 0)
-            } else if streamingThis {
+            }
+
+            if streamingThis {
                 TypingIndicatorBubble(palette: palette)
                     .transition(
                         reduceMotion
@@ -4109,7 +4115,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 if !cleanProse.isEmpty {
                     AssistantBubbleContent(
                         text: cleanProse,
-                        plain: false,
                         palette: palette,
                         showCopyFeedback: { showToast($0) }
                     )
@@ -6424,6 +6429,10 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         activeTurnGeneration += 1
         activeTurnTask?.cancel()
         activeTurnTask = nil
+        if let tail = streamTail.pending, let index = lines.firstIndex(where: { $0.id == tail.0 }) {
+            lines[index].text = tail.1
+        }
+        streamTail.pending = nil
         clearActiveDispatchedTask()
         clearActiveRevision()
         clearPendingServerRequests()
@@ -11777,8 +11786,6 @@ private enum ContextChipPreviewTarget: String, Identifiable {
         activeTurnTask = Task {
             var replyIndex = lines.count
             var pendingStreamText: String? = nil
-            var lastStreamPublish: ContinuousClock.Instant? = nil
-            var streamFlushTask: Task<Void, Never>? = nil
             var didStartTurn = false
             var handedOffOpenRequests = false
             var didBindPendingChannel = (stagedChannel == nil)
@@ -11859,11 +11866,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                 }
             }
 
-            @MainActor func applyStreamTextNow(_ text: String) {
-                streamFlushTask?.cancel()
-                streamFlushTask = nil
-                pendingStreamText = nil
-                lastStreamPublish = ContinuousClock.now
+            @MainActor func publishStreamText(_ text: String) {
                 if lines.count == replyIndex {
                     let replyLine = Line(mine: false, text: text)
                     lineTimestamps[replyLine.id] = Date()
@@ -11876,58 +11879,34 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                         clearAcceptedDraft()
                         lines.append(replyLine)
                     }
-                    updateRevisionStreamStatusIfNeeded(forLineID: replyLine.id, text: text)
-                } else if lines.indices.contains(replyIndex) {
-                    lines[replyIndex].text = text
+                } else if lines.indices.contains(replyIndex), lines[replyIndex].text != text {
+                    UltronMotion.perform(UltronMotion.messageIn, reduceMotion: reduceMotion) {
+                        lines[replyIndex].text = text
+                    }
+                }
+            }
+
+            /// 写完一段才刷新界面；没写完的部分留在 pendingStreamText / streamTail。
+            @MainActor func receiveStreamText(_ text: String) {
+                publishStreamText(ReplyBubbles.completed(text))
+                pendingStreamText = text
+                if lines.indices.contains(replyIndex) {
+                    streamTail.pending = (lines[replyIndex].id, text)
                     updateRevisionStreamStatusIfNeeded(forLineID: lines[replyIndex].id, text: text)
                 }
             }
 
             @MainActor func flushPendingStreamText() {
-                streamFlushTask?.cancel()
-                streamFlushTask = nil
-                if let pending = pendingStreamText {
-                    pendingStreamText = nil
-                    lastStreamPublish = ContinuousClock.now
-                    if lines.count == replyIndex {
-                        let replyLine = Line(mine: false, text: pending)
-                        lineTimestamps[replyLine.id] = Date()
-                        if let dispatchedTaskID {
-                            taskThreadIDByLineID[replyLine.id] = dispatchedTaskID
-                        }
-                        acknowledgedUserLineID = userLine.id
-                        pendingUserLineID = nil
-                        clearAcceptedDraft()
-                        lines.append(replyLine)
-                        updateRevisionStreamStatusIfNeeded(forLineID: replyLine.id, text: pending)
-                    } else if lines.indices.contains(replyIndex) {
-                        lines[replyIndex].text = pending
-                        updateRevisionStreamStatusIfNeeded(forLineID: lines[replyIndex].id, text: pending)
-                    }
-                }
-            }
-
-            @MainActor func scheduleThrottledStreamText(_ text: String) {
-                let now = ContinuousClock.now
-                let shouldPublishImmediately = (lines.count == replyIndex)
-                    || lastStreamPublish == nil
-                    || (now - lastStreamPublish! >= .milliseconds(35))
-                if shouldPublishImmediately {
-                    applyStreamTextNow(text)
-                    return
-                }
-                pendingStreamText = text
-                guard streamFlushTask == nil else { return }
-                streamFlushTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(35))
-                    guard !Task.isCancelled else { return }
-                    flushPendingStreamText()
+                guard let pending = pendingStreamText else { return }
+                pendingStreamText = nil
+                streamTail.pending = nil
+                publishStreamText(pending)
+                if lines.indices.contains(replyIndex) {
+                    updateRevisionStreamStatusIfNeeded(forLineID: lines[replyIndex].id, text: pending)
                 }
             }
 
             defer {
-                streamFlushTask?.cancel()
-                streamFlushTask = nil
                 clearActiveDispatchedTask(matchingGeneration: turnGen)
                 if turnGen == activeTurnGeneration {
                     flushPendingStreamText()
@@ -12059,7 +12038,7 @@ private enum ContextChipPreviewTarget: String, Identifiable {
                             didTriggerFirstDeltaHaptic = true
                             Haptics.selection()
                         }
-                        scheduleThrottledStreamText(text)
+                        receiveStreamText(text)
                     },
                     onAccepted: {
                         guard turnGen == activeTurnGeneration else { return }
@@ -16504,20 +16483,37 @@ private struct VoiceWarmGlowRing: View {
     }
 }
 
+private struct AssistantBubbleSurface: ViewModifier {
+    let palette: UltronPalette
+
+    func body(content: Content) -> some View {
+        content
+            .foregroundStyle(palette.ink)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(palette.aiBubbleSurface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(palette.aiBubbleBorder, lineWidth: 0.6)
+            )
+    }
+}
+
+private final class StreamTailBox {
+    var pending: (UUID, String)?
+}
+
 // MARK: - Warm-Stone AI Bubble Markdown Content (Cached via MarkdownRenderCache, Equatable, Single Outer ContextMenu)
 
 private struct AssistantBubbleContent: View, Equatable {
     let text: String
-    let plain: Bool
     let palette: UltronPalette
     var showCopyFeedback: ((String) -> Void)? = nil
 
     /// Ignore copy-feedback closure so SwiftUI skips unchanged message bubbles via `.equatable()`.
     static func == (lhs: AssistantBubbleContent, rhs: AssistantBubbleContent) -> Bool {
-        lhs.plain == rhs.plain && lhs.palette == rhs.palette && lhs.text == rhs.text
+        lhs.palette == rhs.palette && lhs.text == rhs.text
     }
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var innerCardSurface: Color {
         palette.isDark
@@ -16544,39 +16540,27 @@ private struct AssistantBubbleContent: View, Equatable {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if plain {
-                Text(verbatim: text)
-                    .font(.callout)
-                    .lineSpacing(1.5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .transition(.opacity)
-            } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(Array(MarkdownPart.parse(text).enumerated()), id: \.offset) { _, part in
-                        switch part {
-                        case .paragraph(let value):
-                            proseView(value)
-                        case .code(let language, let code):
-                            AssistantCodeBlockCard(
-                                language: language,
-                                code: code,
-                                background: innerCardSurface,
-                                headerTint: cardHeaderTint,
-                                palette: palette,
-                                onCopy: {
-                                    MessageBody.copy(code)
-                                    showCopyFeedback?("代码已复制")
-                                }
-                            )
-                        case .table(let rows):
-                            tableView(rows)
+            ForEach(Array(MarkdownPart.parse(text).enumerated()), id: \.offset) { _, part in
+                switch part {
+                case .paragraph(let value):
+                    proseView(value)
+                case .code(let language, let code):
+                    AssistantCodeBlockCard(
+                        language: language,
+                        code: code,
+                        background: innerCardSurface,
+                        headerTint: cardHeaderTint,
+                        palette: palette,
+                        onCopy: {
+                            MessageBody.copy(code)
+                            showCopyFeedback?("代码已复制")
                         }
-                    }
+                    )
+                case .table(let rows):
+                    tableView(rows)
                 }
-                .transition(.opacity)
             }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: plain)
     }
 
     @ViewBuilder

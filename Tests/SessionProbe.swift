@@ -284,6 +284,10 @@ final class Fixture {
         let old=try JSONDecoder().decode(Credentials.self,from:Data(#"{"access_token":"x","refresh_token":"y","provider":"self-hosted","expires_at":123}"#.utf8))
         precondition(old.lastSession==nil)
         print("PASS markdown table, code and prior keychain format")
+precondition(ReplyBubbles.split("第一段\n\n清单：\n\n- a\n\n- b\n\n```\nx\n\ny\n```\n\n尾") == ["第一段","清单：\n\n- a\n\n- b","```\nx\n\ny\n```","尾"])
+precondition(ReplyBubbles.completed("一\n\n二还在写") == "一" && ReplyBubbles.completed("只有半段") == "" && ReplyBubbles.completed("```\na\n\nb") == "")
+precondition(ReplyBubbles.split("上\n\n---\n\n下") == ["上","下"])
+print("PASS reply bubbles")
 
         // Activity lineage & thinking redaction tests
         let lineageGateway=Gateway()
