@@ -704,7 +704,6 @@ struct ChannelCustomizeSheetView: View {
         HStack(spacing: 0) {
             ForEach(displayedTints) { option in
                 let isSelected = option == tint
-                let swatchColor = option.foreground(for: scheme)
                 Button {
                     Haptics.soft()
                     isNameFocused = false
@@ -718,7 +717,7 @@ struct ChannelCustomizeSheetView: View {
                             .frame(width: 31, height: 31)
 
                         Circle()
-                            .fill(swatchColor)
+                            .fill(option.userBubbleBackground(for: .light))
                             .frame(width: 24, height: 24)
                     }
                     .frame(maxWidth: .infinity)

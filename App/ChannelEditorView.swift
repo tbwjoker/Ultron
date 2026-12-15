@@ -444,7 +444,7 @@ struct ChannelEditorView: View {
                                     .opacity(isSelected ? 1 : 0)
 
                                 Circle()
-                                    .fill(swatchColor)
+                                    .fill(option.userBubbleBackground(for: .light))
                                     .frame(width: 23, height: 23)
                                     .overlay(
                                         Circle()

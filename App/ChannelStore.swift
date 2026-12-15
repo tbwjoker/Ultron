@@ -119,31 +119,31 @@ enum ChannelTint: String, CaseIterable, Codable, Sendable, Identifiable {
         case .vermilion:
             return dark
                 ? Color(red: 0.258, green: 0.180, blue: 0.152)
-                : Color(red: 0.948, green: 0.868, blue: 0.828)
+                : Color(red: 0.996, green: 0.808, blue: 0.729)
         case .coral:
             return dark
                 ? Color(red: 0.262, green: 0.194, blue: 0.164)
-                : Color(red: 0.958, green: 0.888, blue: 0.842)
+                : Color(red: 0.945, green: 0.882, blue: 0.839)
         case .amber:
             return dark
                 ? Color(red: 0.248, green: 0.208, blue: 0.146)
-                : Color(red: 0.954, green: 0.914, blue: 0.826)
+                : Color(red: 0.914, green: 0.773, blue: 0.482)
         case .jade:
             return dark
                 ? Color(red: 0.156, green: 0.228, blue: 0.204)
-                : Color(red: 0.864, green: 0.922, blue: 0.896)
+                : Color(red: 0.600, green: 0.855, blue: 0.753)
         case .slate:
             return dark
                 ? Color(red: 0.158, green: 0.208, blue: 0.252)
-                : Color(red: 0.868, green: 0.908, blue: 0.940)
+                : Color(red: 0.867, green: 0.902, blue: 0.914)
         case .indigo:
             return dark
                 ? Color(red: 0.178, green: 0.188, blue: 0.260)
-                : Color(red: 0.882, green: 0.892, blue: 0.946)
+                : Color(red: 0.714, green: 0.827, blue: 0.969)
         case .plum:
             return dark
                 ? Color(red: 0.232, green: 0.182, blue: 0.226)
-                : Color(red: 0.926, green: 0.884, blue: 0.918)
+                : Color(red: 0.945, green: 0.882, blue: 0.882)
         case .stone:
             return dark
                 ? Color(red: 0.214, green: 0.204, blue: 0.192)
@@ -151,11 +151,11 @@ enum ChannelTint: String, CaseIterable, Codable, Sendable, Identifiable {
         case .blush:
             return dark
                 ? Color(red: 0.264, green: 0.182, blue: 0.198)
-                : Color(red: 0.958, green: 0.882, blue: 0.892)
+                : Color(red: 0.953, green: 0.749, blue: 0.824)
         case .lavender:
             return dark
                 ? Color(red: 0.204, green: 0.190, blue: 0.266)
-                : Color(red: 0.904, green: 0.892, blue: 0.952)
+                : Color(red: 0.796, green: 0.776, blue: 0.949)
         }
     }
 

@@ -6,7 +6,7 @@ import UIKit
 // MARK: - Brand Accents
 
 extension Color {
-    static let vermilion = Color(red: 0.77, green: 0.296, blue: 0.18)
+    static let vermilion = Color(red: 0.725, green: 0.361, blue: 0.251)
     static let jade = Color(red: 0.23, green: 0.43, blue: 0.395)
     static let amberWarm = Color(red: 0.78, green: 0.49, blue: 0.16)
 }
@@ -22,21 +22,21 @@ struct UltronPalette: Equatable, Sendable {
     var paper: Color {
         isDark
             ? Color(red: 0.039, green: 0.039, blue: 0.039)
-            : Color(red: 0.980, green: 0.976, blue: 0.965)
+            : Color(red: 0.976, green: 0.976, blue: 0.969)
     }
 
     /// The plane behind the conversation card when the channel drawer is open
     var drawerPlane: Color {
         isDark
             ? Color(red: 0.039, green: 0.039, blue: 0.039)
-            : Color(red: 0.894, green: 0.882, blue: 0.871)
+            : Color(red: 0.902, green: 0.898, blue: 0.886)
     }
 
     /// Current row on the drawer plane
     var drawerSelection: Color {
         isDark
             ? Color(red: 0.150, green: 0.144, blue: 0.137)
-            : Color(red: 0.800, green: 0.788, blue: 0.776)
+            : Color(red: 0.820, green: 0.816, blue: 0.800)
     }
 
     /// Elevated card, matte list rows, sheets
@@ -50,28 +50,28 @@ struct UltronPalette: Equatable, Sendable {
     var surfaceSoft: Color {
         isDark
             ? Color(red: 0.182, green: 0.175, blue: 0.167)
-            : Color(red: 0.949, green: 0.943, blue: 0.928)
+            : Color(red: 0.929, green: 0.929, blue: 0.925)
     }
 
-    /// Gentle warm blush-apricot bubble for user messages (#F4DCDA light / warm dark rose-brown dark, 1:1 Claude Duet)
+    /// Gentle warm blush-apricot bubble for user messages (#FECEBA light, sampled from a Duet recording)
     var userBubble: Color {
         isDark
             ? Color(red: 0.275, green: 0.184, blue: 0.180)
-            : Color(red: 0.957, green: 0.863, blue: 0.855)
+            : Color(red: 0.996, green: 0.808, blue: 0.729)
     }
 
-    /// Ultra-soft warm-stone rounded bubble surface for AI replies (#F2F1EC light / #1E1E1D dark).
+    /// Ultra-soft warm-stone rounded bubble surface for AI replies (#F0EFED light / #1E1E1D dark).
     var aiBubbleSurface: Color {
         isDark
             ? Color(red: 0.118, green: 0.118, blue: 0.114)
-            : Color(red: 0.949, green: 0.945, blue: 0.925)
+            : Color(red: 0.941, green: 0.937, blue: 0.929)
     }
 
     /// Nearly invisible stroke around AI replies for Duet's borderless stone air-cushion feel
     var aiBubbleBorder: Color {
         isDark
             ? Color.white.opacity(0.095)
-            : Color.black.opacity(0.03)
+            : Color.clear
     }
 
     /// Code block & table surface
@@ -85,21 +85,21 @@ struct UltronPalette: Equatable, Sendable {
     var ink: Color {
         isDark
             ? Color(red: 0.935, green: 0.925, blue: 0.906)
-            : Color(red: 0.135, green: 0.128, blue: 0.120)
+            : Color(red: 0.082, green: 0.078, blue: 0.067)
     }
 
     /// Secondary warm gray
     var secondaryInk: Color {
         isDark
             ? Color(red: 0.655, green: 0.635, blue: 0.605)
-            : Color(red: 0.440, green: 0.422, blue: 0.398)
+            : Color(red: 0.329, green: 0.325, blue: 0.314)
     }
 
     /// Subtle metadata & placeholders
     var tertiaryInk: Color {
         isDark
             ? Color(red: 0.470, green: 0.452, blue: 0.428)
-            : Color(red: 0.590, green: 0.572, blue: 0.546)
+            : Color(red: 0.482, green: 0.478, blue: 0.455)
     }
 
     /// Crisp 1px-feeling hairline stroke
@@ -222,7 +222,7 @@ struct UltronPalette: Equatable, Sendable {
     var duetLinkBlue: Color {
         isDark
             ? Color(red: 0.47, green: 0.67, blue: 0.95)
-            : Color(red: 0.196, green: 0.408, blue: 0.710)
+            : Color(red: 0.286, green: 0.435, blue: 0.604)
     }
 
     /// Whisper-light warm rose-terracotta tint for the Duet wavy "新回复" divider
